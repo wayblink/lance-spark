@@ -64,6 +64,18 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 
 The result includes the requested table columns and a nullable `_distance` float column. If `with_row_id => true`, or if `_rowid` is listed in `columns`, the result also includes Lance row ids.
 
+## Segment-local vector indexes
+
+An `ivf_rq` index is stored as independent segments, each covering a contiguous run of fragments and
+carrying its own IVF centroids and RaBitQ rotation. There is no shared model across segments, so
+`nprobes` and `refine_factor` apply **per segment**: with the single-partition IVF those indexes use
+today, `nprobes` does not filter anything and recall is decided by `refine_factor`, which over-fetches
+candidates and re-scores them against the stored vectors.
+
+Use `refine_factor >= 10` for `num_bits >= 4` and `>= 30` for `1`-bit codes. With 8-bit codes and
+`refine_factor = 10` the distributed result reproduces an exact `bypass_vector_index = true` scan row
+for row; narrower candidate sets trade recall for less re-reading.
+
 ## Execution
 
 By default, Spark plans `VECTOR_SEARCH` with one input partition and calls the Lance namespace

@@ -14,7 +14,7 @@
                   az, hf, shared-memory, memory, file-object-store, oss, abfss
    ```
 
-   `docs/src/config.md` 里那些 `hdfs://namenode:8020/lance` 的示例**在当前构建上跑不通**，不能作为依据。原计划 P2「HDFS + Kerberos」必须整体替换。
+   `docs/src/config.md` 里那些 `hdfs://namenode:8020/lance` 的示例**在 Central 发布的这个构建上跑不通**。但注意：HDFS 是否可用取决于 **bundle 怎么编**——`iceberg-tools/vector-benchmark/README.md` 明确记录，公司镜像 `sparkann-e2e:20261022b` 里的 bundle「native library carries the HDFS object store provider」，而「the bundle in the company base image does not」。所以准确表述是：**发布的 0.9.0-beta.2 不含 hdfs provider；要 HDFS 必须自建带该 feature 的 bundle**。当前方案先用 S3，不依赖自建。
 
 2. **内网 S3 兼容存储可用，并且跑通了全链路**。`~/.aws` 里配置了 endpoint `http://oss.i.shaipower.com`（profile `shai`，另有 `basemind`），桶 `shidapeng` 可写。用 `dir` 命名空间 + `s3://shidapeng/...` 跑烟测：**10 passed, 0 failed**。
 

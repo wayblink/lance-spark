@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""SIFT benchmark for the lance-spark ivf_rq index, on the same data iceberg-index measured.
+"""SIFT benchmark for lance-spark's ivf_rq, aligned with iceberg-index's VectorBenchmark.
 
-Why it reads parquet instead of the Iceberg table: the table's `data/` directory holds two copies of
-the same 10M rows (20,000,000 rows, 10,000,000 distinct `pk`, all in [0, 10M)), and the pod's JDK 11
-cannot load the JDK-17 Iceberg jars. Deduplicating at *file* granularity (group files by their pk
-range, keep one per range) avoids both problems without a 20M-row shuffle, and the resulting rows
-are exactly the ones the reference benchmark used.
+The reference harness (iceberg-tools/vector-benchmark/VectorBenchmark.java) measures a *user-visible*
+query: it takes the first `warmup + queries` queries by `pk = 0, 1, 2, ...`, computes the exact answer
+once per query with an ordering the rewrite rule cannot recognise, then times the indexed answer
+`repeats` times per query and counts hits against that exact answer. This script does the same thing
+on the Lance side, so the two reports can be read side by side:
 
-Protocol, chosen to match `iceberg/reports/vector-index-benchmark.html`:
-  * L2 distance, k = 10
-  * ground truth: `sift10m_gt`, ids filtered to < 10,000,000 (the gt was computed over 11M rows)
-  * index side: VECTOR_SEARCH(..., k => 10, refine_factor => R)
-  * sweep num_bits x refine_factor, record recall@10, latency, index size and segment count
+| reference harness | here |
+|---|---|
+| `SELECT vector FROM query WHERE pk = q` | same selection, q = 0 .. warmup+queries-1 |
+| truth: `ORDER BY vec_distance(col,q) + 0.0d, pk LIMIT k` | `VECTOR_SEARCH(..., bypass_vector_index => true)` ordered by `_distance, id` |
+| index: `ORDER BY vec_distance(col,q) LIMIT k` (+ over-sample) | `VECTOR_SEARCH(..., refine_factor => R)` |
+| latency: wall ms around `collectAsList()` | same |
+| warmup 3, repeats 2, k 10 | same defaults |
 
-    python3 sift_bench.py --prefix s3://bucket/lance-bench --jars /path/bundle.jar \
-        --bits 1,4,8 --refines 1,10,30,100 --queries 20
+Two deliberate differences, both reported explicitly:
+  * `over-sample` is a global multiplier in the reference; `refine_factor` over-fetches per segment,
+    which is what a segment-local index can do.
+  * The reference runs on the Iceberg Parquet table; this runs on a Lance copy of the same 10M rows
+    (the Iceberg table's `data/` holds two copies, deduplicated at file granularity here).
+
+    python3 sift_bench.py --prefix s3://bucket/lance-bench --jars /path/bundle.jar
+
+Writes JSON to --out (default ~/sift-bench-result.json).
 """
 
 import argparse
@@ -27,7 +36,6 @@ import time
 CATALOG = "bench"
 NS = "default"
 DIM = 128
-
 SOURCE = (
     "hdfs://hdfs-namenode-0001.host.platform.basemind.com:8020"
     "/spark-warehouse/sparkann.db/{table}/data"
@@ -38,17 +46,14 @@ def log(message):
     print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
 
 
-def plan_files(spark, table, expected_rows, limit):
-    """Pick one file per duplicate pk-range so the union is the logical table.
+# ---------------------------------------------------------------- source
 
-    The data directory held two copies of the same rows (20M rows, 10M distinct pk), so duplicates are
-    whole files with identical pk ranges. Keeping one file per range keeps the read at 10M rows and
-    avoids a 20M-row shuffle.
-    """
+
+def plan_base(spark, table, expected_rows):
+    """Keep one file per duplicate pk range, so the union is the logical table."""
     from pyspark.sql import functions as F
 
     frame = spark.read.parquet(SOURCE.format(table=table))
-    total_rows = frame.count()
     stats = (
         frame.select(F.input_file_name().alias("f"), "pk")
         .groupBy("f")
@@ -61,21 +66,15 @@ def plan_files(spark, table, expected_rows, limit):
         groups.setdefault((row["mn"], row["mx"], row["n"]), []).append(row["f"])
     selected = [sorted(paths)[0] for _, paths in sorted(groups.items())]
     covered = sum(int(by_file[path]["n"]) for path in selected)
-
     ranges = sorted((int(by_file[p]["mn"]), int(by_file[p]["mx"])) for p in selected)
     for (_, previous_max), (next_min, _) in zip(ranges, ranges[1:]):
         if next_min != previous_max + 1:
-            raise SystemExit(f"{table}: retained pk ranges are not contiguous at {next_min}")
-
-    log(
-        f"{table}: {total_rows} rows in {len(stats)} files; {len(groups)} distinct pk ranges; "
-        f"keeping {len(selected)} files covering {covered} rows"
-    )
+            raise SystemExit(f"{table}: pk ranges are not contiguous at {next_min}")
+    log(f"{table}: {len(stats)} files, {len(groups)} distinct pk ranges, keeping {len(selected)} "
+        f"covering {covered} rows")
     if expected_rows and covered != expected_rows:
         raise SystemExit(f"{table}: deduplicated rows {covered} != expected {expected_rows}")
-
-    kept = spark.read.parquet(*selected)
-    return kept.where(F.col("pk") < limit) if limit else kept
+    return spark.read.parquet(*selected)
 
 
 def build_table(spark, base, table, partitions):
@@ -97,70 +96,103 @@ def build_table(spark, base, table, partitions):
     return rows
 
 
-def build_index(spark, table, index, bits, segments):
-    """Build one index. `segments` is optional: omitted, the connector splits by parallelism."""
-    options = f"num_bits = {bits}" + (f", num_segments = {segments}" if segments else "")
-    log(f"building ivf_rq ({options})")
-    started = time.time()
-    # CREATE INDEX replaces an existing index of the same name, so no explicit DROP is needed (and
-    # DROP fails when the index does not exist yet).
-    result = spark.sql(
-        f"ALTER TABLE {table} CREATE INDEX {index} USING ivf_rq (vector) WITH ({options})"
-    ).collect()
-    log(f"built in {time.time() - started:.0f}s, fragments_indexed={result[0][0]}")
-    return time.time() - started
+def load_gt(spark, limit):
+    """The reference benchmark's shipped ground truth, for a cross-check only."""
+    from pyspark.sql import functions as F
 
-
-def index_size(spark, table):
-    """Sum the on-object-store bytes of the index directory via the dataset's own listing."""
-    rows = spark.sql(f"SHOW INDEXES IN {table}").collect()
-    return [dict(row.asDict()) for row in rows]
-
-
-def load_truth(spark, limit):
+    frame = spark.read.parquet(SOURCE.format(table="sift10m_gt")).dropDuplicates(["pk"])
     truth = {}
-    for row in spark.read.parquet(SOURCE.format(table="sift10m_gt")).collect():
+    for row in frame.collect():
         ids = [int(i) for i in row["gt_ids"] if int(i) < limit][:10]
         if ids:
             truth[int(row["pk"])] = ids
-    log(f"ground truth for {len(truth)} queries (ids filtered to < {limit})")
     return truth
 
 
-def load_queries(spark, truth, count):
-    rows = spark.read.parquet(SOURCE.format(table="sift10m_query")).collect()
-    picked = [r for r in rows if int(r["pk"]) in truth]
-    step = max(1, len(picked) // count)
-    return [(int(r["pk"]), [float(v) for v in r["vector"]]) for r in picked[::step][:count]]
+def load_queries(spark, warmup, queries):
+    """First `warmup + queries` queries by pk, exactly like the reference harness."""
+    frame = spark.read.parquet(SOURCE.format(table="sift10m_query")).dropDuplicates(["pk"])
+    rows = frame.where(frame["pk"] < warmup + queries).orderBy("pk").collect()
+    selected = [(int(row["pk"]), [float(v) for v in row["vector"]]) for row in rows]
+    log(f"queries selected: {len(selected)} (pk {selected[0][0]}..{selected[-1][0]}), "
+        f"warmup {warmup}")
+    return selected
 
 
-def search(spark, table, vector, refine):
-    literal = "array(" + ", ".join(f"{v!r}" for v in vector) + ")"
+# ---------------------------------------------------------------- measurement
+
+
+def vector_literal(vector):
+    return "array(" + ", ".join(repr(float(v)) for v in vector) + ")"
+
+
+def exact_ids(spark, table, vector, k):
     sql = f"""SELECT id FROM VECTOR_SEARCH(
-                table => '{table}', query_vector => {literal},
-                vector_column => 'vector', k => 10, refine_factor => {refine})
-              ORDER BY _distance LIMIT 10"""
+                table => '{table}', query_vector => {vector_literal(vector)},
+                vector_column => 'vector', k => {k}, bypass_vector_index => true)
+              ORDER BY _distance, id LIMIT {k}"""
     started = time.time()
     rows = spark.sql(sql).collect()
-    return [int(r["id"]) for r in rows], (time.time() - started) * 1000.0
+    return [int(row["id"]) for row in rows], (time.time() - started) * 1000.0
+
+
+def indexed_ids(spark, table, vector, k, refine):
+    sql = f"""SELECT id FROM VECTOR_SEARCH(
+                table => '{table}', query_vector => {vector_literal(vector)},
+                vector_column => 'vector', k => {k}, refine_factor => {refine})
+              ORDER BY _distance, id LIMIT {k}"""
+    started = time.time()
+    rows = spark.sql(sql).collect()
+    return [int(row["id"]) for row in rows], (time.time() - started) * 1000.0
+
+
+def build_index(spark, table, index, bits, segments):
+    options = f"num_bits = {bits}" + (f", num_segments = {segments}" if segments else "")
+    log(f"building ivf_rq ({options})")
+    started = time.time()
+    result = spark.sql(
+        f"ALTER TABLE {table} CREATE INDEX {index} USING ivf_rq (vector) WITH ({options})"
+    ).collect()
+    seconds = time.time() - started
+    log(f"built in {seconds:.0f}s, fragments_indexed={result[0][0]}")
+    return seconds
+
+
+def index_metadata(spark, table, index):
+    for row in spark.sql(f"SHOW INDEXES IN {table}").collect():
+        record = row.asDict()
+        if record.get("name") == index:
+            return record
+    return {}
+
+
+def summarise(samples):
+    ordered = sorted(samples)
+    return {
+        "median_ms": round(statistics.median(ordered), 1),
+        "p95_ms": round(ordered[max(0, int(len(ordered) * 0.95) - 1)], 1),
+        "samples": len(ordered),
+    }
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--prefix", required=True)
-    parser.add_argument("--master", default="local[4]", help="Spark master; the pod defaults to k8s")
-    parser.add_argument("--driver-memory", default="10g", help="driver heap; the pod has 32 GiB")
     parser.add_argument("--jars", required=True)
+    parser.add_argument("--master", default="", help="empty: let spark-submit decide (cluster mode)")
+    parser.add_argument("--driver-memory", default="10g")
     parser.add_argument("--table", default=f"{CATALOG}.{NS}.sift10m")
     parser.add_argument("--index", default="sift_vec")
     parser.add_argument("--limit", type=int, default=10_000_000)
     parser.add_argument("--partitions", type=int, default=16)
-    parser.add_argument("--segments", type=int, default=None, help="default: one per build task")
-    parser.add_argument("--bits", default="1,4,8")
-    parser.add_argument("--refines", default="1,10,30,100")
-    parser.add_argument("--queries", type=int, default=20)
+    parser.add_argument("--segments", type=int, default=8)
+    parser.add_argument("--topk", type=int, default=10)
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--queries", type=int, default=15)
+    parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--bits", default="1,3,4")
+    parser.add_argument("--refines", default="1,3,10,30,100")
     parser.add_argument("--skip-write", action="store_true")
-    parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--out", default="")
     parser.add_argument("--storage-endpoint", default="http://oss.i.shaipower.com")
     parser.add_argument("--conf", action="append", default=[])
@@ -172,8 +204,7 @@ def main():
     from pyspark.sql import SparkSession
 
     builder = (
-        SparkSession.builder.appName("sift-bench")
-        .master(args.master)
+        SparkSession.builder.appName("sift-bench-aligned")
         .config("spark.driver.memory", args.driver_memory)
         .config("spark.driver.maxResultSize", "2g")
         .config("spark.ui.enabled", "false")
@@ -185,60 +216,98 @@ def main():
         .config("spark.sql.catalog." + CATALOG + ".storage.endpoint", args.storage_endpoint)
         .config("spark.sql.catalog." + CATALOG + ".storage.region", "us-east-1")
         .config("spark.sql.catalog." + CATALOG + ".storage.allow_http", "true")
-        # The pod's memory limit is 32 GiB; keep the native caches well under it.
-        .config("spark.executorEnv.LANCE_INDEX_CACHE_SIZE", str(2 * 1024**3))
-        .config("spark.executorEnv.LANCE_METADATA_CACHE_SIZE", str(512 * 1024**2))
-        .config("spark.executorEnv.LANCE_ALLOCATOR_SIZE", str(2 * 1024**3))
+        .config("spark.executorEnv.LANCE_INDEX_CACHE_SIZE", str(4 * 1024**3))
+        .config("spark.executorEnv.LANCE_METADATA_CACHE_SIZE", str(1 * 1024**3))
+        .config("spark.executorEnv.LANCE_ALLOCATOR_SIZE", str(4 * 1024**3))
         .config("spark.driver.extraJavaOptions", "--add-opens=java.base/java.nio=ALL-UNNAMED")
         .config("spark.executor.extraJavaOptions", "--add-opens=java.base/java.nio=ALL-UNNAMED")
     )
+    if args.master:
+        builder = builder.master(args.master)
     for pair in args.conf:
         key, _, value = pair.partition("=")
         builder = builder.config(key.strip(), value.strip())
     spark = builder.getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
+    log(
+        "s3 credentials: env={} catalog={}".format(
+            "set" if os.environ.get("AWS_ACCESS_KEY_ID") else "missing",
+            "set"
+            if spark.conf.get(
+                f"spark.sql.catalog.{CATALOG}.storage.access_key_id", ""
+            )
+            else "missing",
+        )
+    )
 
-    results = {"table": args.table, "rows": args.limit, "arms": []}
+    result = {
+        "table": args.table,
+        "rows": args.limit,
+        "topk": args.topk,
+        "warmup": args.warmup,
+        "queries": args.queries,
+        "repeats": args.repeats,
+        "segments": args.segments,
+        "arms": [],
+    }
     try:
-        truth = load_truth(spark, args.limit)
-        queries = load_queries(spark, truth, args.queries)
-        log(f"{len(queries)} queries selected")
-
         if not args.skip_write:
-            base = plan_files(spark, "sift10m_base", args.limit, args.limit)
-            results["rows"] = build_table(spark, base, args.table, args.partitions)
+            base = plan_base(spark, "sift10m_base", args.limit)
+            result["rows"] = build_table(spark, base, args.table, args.partitions)
 
+        queries = load_queries(spark, args.warmup, args.queries)
+        gt = load_gt(spark, args.limit)
+
+        # Truth and the scan baseline come from the exact search, one sample per query.
+        truth, scan_ms, gt_hits, gt_total = {}, [], 0, 0
+        for pk, vector in queries:
+            ids, ms = exact_ids(spark, args.table, vector, args.topk)
+            truth[pk] = ids
+            scan_ms.append(ms)
+            if pk in gt:
+                gt_total += 1
+                gt_hits += len(set(ids) & set(gt[pk]))
+        log(f"exact scan: median {statistics.median(scan_ms):.1f} ms")
+        if gt_total:
+            log(f"cross-check vs sift10m_gt: {gt_hits}/{gt_total} queries agree on >=1 id")
+        result["exact_scan"] = summarise(scan_ms)
+        result["gt_crosscheck"] = {"queries": gt_total, "agreeing": gt_hits}
+
+        measured = [pk for pk, _ in queries][args.warmup:]
         for bits in [int(v) for v in args.bits.split(",") if v]:
-            if not args.skip_build:
-                build_index(spark, args.table, args.index, bits, args.segments)
+            build_seconds = build_index(spark, args.table, args.index, bits, args.segments)
+            meta = index_metadata(spark, args.table, args.index)
             for refine in [int(v) for v in args.refines.split(",") if v]:
                 latencies, recalls = [], []
                 for pk, vector in queries:
-                    ids, ms = search(spark, args.table, vector, refine)
-                    latencies.append(ms)
-                    expected = truth[pk]
-                    recalls.append(len(set(ids) & set(expected)) / len(expected))
+                    if pk not in measured:
+                        continue
+                    for repeat in range(1, args.repeats + 1):
+                        ids, ms = indexed_ids(spark, args.table, vector, args.topk, refine)
+                        latencies.append(ms)
+                        recalls.append(len(set(ids) & set(truth[pk])) / len(truth[pk]))
                 arm = {
                     "num_bits": bits,
                     "refine_factor": refine,
-                    "recall_at_10": round(statistics.fmean(recalls), 4),
-                    "latency_ms_median": round(statistics.median(latencies), 1),
-                    "latency_ms_p95": round(
-                        sorted(latencies)[max(0, int(len(latencies) * 0.95) - 1)], 1
-                    ),
-                    "queries": len(queries),
+                    "recall_at_k": round(statistics.fmean(recalls), 4),
+                    "build_seconds": round(build_seconds, 1),
+                    "index_bytes": meta.get("size_bytes"),
+                    "segments": meta.get("num_segments"),
+                    **summarise(latencies),
                 }
-                results["arms"].append(arm)
+                result["arms"].append(arm)
                 log(
-                    "bits={num_bits} refine={refine_factor}: recall={recall_at_10} "
-                    "median={latency_ms_median}ms p95={latency_ms_p95}ms".format(**arm)
+                    "bits={num_bits} refine={refine_factor}: recall={recall_at_k} "
+                    "median={median_ms}ms p95={p95_ms}ms".format(**arm)
                 )
-        results["indexes"] = index_size(spark, args.table)
     finally:
-        out = args.out or os.path.expanduser("~/lance-tools/sift-bench-result.json")
+        out = args.out or os.path.expanduser("~/sift-bench-result.json")
         with open(out, "w", encoding="utf-8") as handle:
-            json.dump(results, handle, indent=2)
+            json.dump(result, handle, indent=2)
         log(f"results written to {out}")
+        # The driver pod's filesystem is ephemeral in cluster mode; print the payload so
+        # `kubectl logs` carries it.
+        print("RESULT_JSON " + json.dumps(result, separators=(",", ":")), flush=True)
         spark.stop()
 
 

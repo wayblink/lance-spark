@@ -286,6 +286,73 @@ hub.i.basemind.com/spark/sparkann-e2e:lance-spark-ivfrq-py-20261111
 BENCH_ARGS="--bits 4 --refines 1,10,30 --queries 15 --warmup 3 --repeats 2 --segments 8" \
   ~/lance-tools/submit_sift_bench.sh lance-sift10m-b4 s3://shidapeng/lance-bench</code></pre>
 
+<h2>10. 性能优势来自哪里（归因分析）</h2>
+
+<div class="lead">
+<b>结论：优势主要来自执行形态，而不是索引结构。</b>我们这套索引在"读多少"上其实更费——每段只有单分区 IVF，
+查询要探每个段，等价于把<b>全部量化码线性扫一遍</b>（4 bit 约 640 MB/查询）；参考实现有 nlist 列表、nprobes 只探一部分。
+在"更费"的结构下仍然更快，说明差异不在索引选型，而在一次查询的组织方式。
+</div>
+
+<h3>10.1 三条证据</h3>
+<table>
+  <tr><th>观察</th><th>数据</th><th>说明</th></tr>
+  <tr>
+    <td>放宽候选几乎不花钱</td>
+    <td>集群 4 bit：refine 1 → <b>1886.7 ms</b>，10 → <b>2267.4 ms</b>，30 → <b>1970.3 ms</b></td>
+    <td>候选从 10 条放到 300 条，延迟在同一噪声带内。瓶颈不在候选数与精确重排，而在扫描与固定开销。</td>
+  </tr>
+  <tr>
+    <td>我们的结构更"费"：每查询扫全部码</td>
+    <td>10M × 4 bit × 128 维 = <b>约 640 MB</b> 码/查询；索引总计 0.88 GB</td>
+    <td>nlist = 1 的段必须整段扫描，8 段即全表。参考实现的 IVF + nprobes=32 只读其中一部分列表。</td>
+  </tr>
+  <tr>
+    <td>时间的主体是固定开销，不是扫描</td>
+    <td>用集群 1 bit（0.16 GB）与 4 bit（0.64 GB）两点拟合：斜率 <b>≈ 1.0 GB/s</b>、截距 <b>≈ 1.6 s</b>，即 4 bit 查询中约 <b>72%</b> 与码量无关</td>
+    <td>两点线性拟合，只是量级估计；单 pod 三点（1/4/8 bit）显示非线性（0.39 → 1.52 s/GB），说明解码成本随位宽不同，模型粗。</td>
+  </tr>
+</table>
+
+<h3>10.2 固定开销是从哪来的：一次 scan 与每文件往返的差别</h3>
+<p>
+本次路径：driver 只做规划（列段、切 task）；每个段一个 task，在 executor 上
+<code>dataset.newScan(nearest(…).indexSegments(uuid))</code> —— <b>读码、打分、过取、按真实向量精确重排、取输出列</b>
+都在同一次 Lance scan 内完成，返回的已经是带列的候选行；driver 只做全局 <code>Sort + Limit</code>。
+</p>
+<p>
+参考实现的等价环节按"每个索引文件"组织：索引文件读一次、候选按数据文件回表一次。他们自己的缺口评估里记录了
+<b>"回表每文件约 1 s、至今未解释"</b>，而 10M/10 个索引文件就是<b>秒级</b>固定成本——这与我们拟合出的
+1.6 s 截距在数量级上吻合。换句话说：双方都在做"过取 + 精确重排"，差别在于<b>我们把重排所需的数据读取摊进了
+同一次顺序扫描</b>，而不是按文件发起多次随机读。
+</p>
+<p>
+另外两点结构性差异：索引随 dataset 版本一起提交（格式内），executor 只打开一个 dataset，不需要 sidecar 注册表与
+驻留协调——所以 1 GB 索引缓存就装得下整份码；以及并行形状可控（<code>num_segments</code>，本次 8 段 / 4 executor 两波）。
+</p>
+
+<h3>10.3 不能归因于本实现的部分</h3>
+<ul>
+  <li><b>硬件与并行度</b>：参考报告未在同一格披露 executor 数，2.2× 里有一部分可能来自资源差异。</li>
+  <li><b>整条查询栈都更快</b>：两侧精确扫描是 2.64 s（并行 top-k 归并）对 18.5 s（全量排序）。既然"不建索引"也快 7×，
+      那么"索引对索引"的差距里混入了实现栈差异，不能全部记在索引头上。</li>
+  <li><b>查询样本</b>15 条，p95 不稳；两侧 warmup 后测量，未分冷热。</li>
+</ul>
+
+<h3>10.4 一次实验就能分辨（尚未做）</h3>
+<ul>
+  <li><b>变段数</b>：<code>num_segments</code> = 1 / 8 / 16 各跑一轮。若延迟近似随段数反比下降，则并行形状是主因。</li>
+  <li><b>同机对照</b>：在<b>同一个镜像</b>里跑参考 harness（他们的 jar 就在 <code>~/iceberg-e2e/jars-20261027</code>），
+      把"硬件差异"这一项彻底消掉。这是唯一能把 2.2× 说成定论的做法。</li>
+</ul>
+
+<h3>10.5 对 iceberg-index 的可执行结论</h3>
+<p>
+他们的 B1（回表每文件约 1 s）是主要残项；而"放宽候选"本来就便宜（他们报告也得出同样结论）。所以下一步该做的是
+<b>减少每查询的文件级固定成本</b>——合并索引文件、减少每次查询触及的文件数——而不是继续放大 over-sample。
+本次结果正好提供了这个方向的旁证：在每次查询扫满全部量化码的"笨"结构下，只要不按文件往返，端到端仍然更快。
+</p>
+
 <h2>附录：原始测量</h2>
 <p class="small">集群 4 bit（<code>RESULT_JSON</code>，driver 日志）：</p>
 <pre style="background:#f6f8fa;padding:12px 14px;border-radius:6px;overflow-x:auto;font-size:12px"><code>{"table":"bench.default.sift10m","rows":10000000,"topk":10,"warmup":3,"queries":15,

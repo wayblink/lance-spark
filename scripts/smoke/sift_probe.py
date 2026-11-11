@@ -8,6 +8,7 @@ same bytes. Writes only a probe table under the given prefix and drops it.
 """
 
 import argparse
+import glob
 import os
 import sys
 import time
@@ -20,10 +21,29 @@ DIM = 128
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
+        "--source-table",
+        default="hms.sparkann.sift10m_base",
+        help="Iceberg table to read; pass an empty string to read --base as plain parquet",
+    )
+    parser.add_argument(
         "--base",
         default=(
             "hdfs://hdfs-namenode-0001.host.platform.basemind.com:8020"
             "/spark-warehouse/sparkann.db/sift10m_base"
+        ),
+    )
+    parser.add_argument(
+        "--iceberg-jars",
+        default=os.path.expanduser("~/iceberg-e2e/jars-20261027/*.jar"),
+        help="glob of Iceberg jars put on the connector classpath",
+    )
+    parser.add_argument(
+        "--metastore-uri", default="thrift://10.130.17.34:9083", help="Hive metastore thrift URI"
+    )
+    parser.add_argument(
+        "--warehouse",
+        default=(
+            "hdfs://hdfs-namenode-0001.host.platform.basemind.com:8020/spark-warehouse"
         ),
     )
     parser.add_argument("--prefix", required=True, help="catalog root, e.g. s3://bucket/prefix")
@@ -53,7 +73,20 @@ def main():
         .config("spark.sql.catalog." + CATALOG + ".storage.endpoint", args.storage_endpoint)
         .config("spark.sql.catalog." + CATALOG + ".storage.region", "us-east-1")
         .config("spark.sql.catalog." + CATALOG + ".storage.allow_http", "true")
+        # Spark 3.5 on JDK 17 needs these; harmless on 11.
+        .config("spark.driver.extraJavaOptions", "--add-opens=java.base/java.nio=ALL-UNNAMED")
+        .config("spark.executor.extraJavaOptions", "--add-opens=java.base/java.nio=ALL-UNNAMED")
     )
+    if args.source_table:
+        iceberg_jars = sorted(glob.glob(os.path.expanduser(args.iceberg_jars)))
+        print(f"iceberg jars: {len(iceberg_jars)}")
+        builder = (
+            builder.config("spark.jars", args.jars + "," + ",".join(iceberg_jars))
+            .config("spark.sql.catalog.hms", "org.apache.iceberg.spark.SparkCatalog")
+            .config("spark.sql.catalog.hms.type", "hive")
+            .config("spark.sql.catalog.hms.uri", args.metastore_uri)
+            .config("spark.sql.catalog.hms.warehouse", args.warehouse)
+        )
     for pair in args.conf:
         key, _, value = pair.partition("=")
         builder = builder.config(key.strip(), value.strip())
@@ -62,7 +95,11 @@ def main():
 
     try:
         print("== source schema ==")
-        source = spark.read.parquet(args.base)
+        source = (
+            spark.table(args.source_table)
+            if args.source_table
+            else spark.read.parquet(args.base)
+        )
         print(source.schema.simpleString())
         vector_column = None
         for field in source.schema.fields:
@@ -83,9 +120,16 @@ def main():
             f"""CREATE TABLE {table} (id BIGINT, vector ARRAY<FLOAT> NOT NULL) USING lance
                 TBLPROPERTIES ('vector.arrow.fixed-size-list.size' = '{DIM}')"""
         )
+        # The Hive table keys rows by `pk`; fall back to `id`, then to row order.
+        if "pk" in source.columns:
+            id_column = F.col("pk").cast("bigint").alias("id")
+        elif "id" in source.columns:
+            id_column = F.col("id").cast("bigint").alias("id")
+        else:
+            id_column = F.monotonically_increasing_id().alias("id")
         (
             source.select(
-                F.col("id").cast("bigint") if "id" in source.columns else F.monotonically_increasing_id().alias("id"),
+                id_column,
                 F.transform(F.col(vector_column), lambda x: x.cast("float")).alias("vector"),
             )
             .limit(args.rows)

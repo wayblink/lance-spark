@@ -99,3 +99,21 @@ See [Configuration](config.md) for more details.
 | macOS            | x86_64       | ✅ Supported    | Intel-based Macs                    |
 | macOS            | ARM64        | ✅ Supported    | Apple Silicon (M1/M2/M3)            |
 | Windows          | x86_64       | 🚧 In Progress | Support planned for future releases |
+
+### Storage Backends
+
+The native library inside the bundled jar decides which URI schemes work. The published bundles
+carry the provider set below; a scheme that is missing fails at run time with
+`No object store provider found for scheme: '<scheme>'`, and the connector now reports that at
+catalog creation or at the first dataset open, naming the artifact you need.
+
+| Scheme                                   | Published bundle | Notes                                                                 |
+|------------------------------------------|------------------|-----------------------------------------------------------------------|
+| `file://`, local paths                   | ✅               |                                                                       |
+| `s3://`, `s3+ddb://`, `gs://`, `az://`, `abfss://`, `oss://`, `cos://`, `tos://`, `goosefs://` | ✅ | Object stores, including S3-compatible endpoints |
+| `hdfs://`                                | ❌               | HDFS is a compile-time feature of `lance-jni` and no published `lance-core` (12.0.0 through 15.x) enables it. Use a bundle built with the `hdfs` feature, or keep the dataset on an object store. |
+
+A build with HDFS support additionally needs, on every driver and executor: `JAVA_HOME` pointing at
+a JDK, the Hadoop client jars on the classpath, and `HADOOP_CONF_DIR` (plus a Kerberos ticket cache
+path when the cluster requires it), because the provider talks to HDFS through the Hadoop Java
+client.

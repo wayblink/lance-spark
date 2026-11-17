@@ -260,6 +260,12 @@ segment, then an atomic commit on the driver. The trade-off is that every segmen
 local, which is why recall depends on the query-time `refine_factor` rather than on any shared
 model.
 
+Rows whose vector is `NULL` are not indexed and do not contribute to a segment's centroid: a `NULL`
+vector means "no embedding", so it is skipped rather than averaged in as a zero vector, and such rows
+never come back from `VECTOR_SEARCH`. A table may mix indexed and `NULL` rows freely; the build
+reports how many rows it skipped, and a segment whose vectors are all `NULL` falls back to a zero
+centroid instead of failing.
+
 !!! note "Limitations"
     `num_partitions` above `1` and `train = false` are rejected: a segment carries a single mean
     centroid, and Lance cannot register an empty vector index. A dimension that is not a multiple of

@@ -89,6 +89,8 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 
 两种情况下 RaBitQ 的旋转矩阵与修正因子都由 Lance 在段内构建期生成并存入该段的元数据，因此段间天然独立。
 
+**NULL 向量不参与统计**：质心只对真正带向量的行求均值，NULL 行按「没有 embedding」跳过，而不是当成零向量拉低质心（Lance 本身也不给这些行建码）。两种 Arrow 表示都要认：list 槽位标记为 null，以及 list 槽位看起来有效但子向量元素未置位——后者是 HDFS 读回 NULL 向量的形状，也正是 #3082 里 `IllegalStateException: Value at index is null` 的来源。跳过的行数在 executor 日志里报，段构建失败时的异常消息里也带上「用了多少条向量、跳过多少条 NULL」，便于把 NULL 导致的失败与其他失败区分开。
+
 ### 5.4 查询（不改代码）
 
 分布式 `VECTOR_SEARCH` 已经按段切 task、段内 `nprobes` + `refine_factor`、全局 `Sort + Limit`。
@@ -114,6 +116,7 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 | 参数不继承 | 新旧段 `nlist` 混排，`nprobes` 语义不可描述 | 表属性持久化 + 冲突失败（5.5） |
 | `dim % 8 != 0` | 构建期才炸，浪费一次调度 | 规划期校验（5.6） |
 | 暴露 `num_bits=1` 被误用 | 用户配出低召回索引并归咎 connector | 文档写清"1bit 必须配 `refine_factor ≥ N`"，N 由 V1 给出 |
+| 向量列含 NULL 行 | 质心计算读到空槽位抛 `IllegalStateException: Value at index is null`（#3082，10.78M 行 HDFS 表 506 行 NULL） | 质心累加器按行跳过 NULL（list 级 null 或子向量元素未置位都算），并回传跳过计数；回归测试覆盖两种表示 |
 
 ## 7. TDD 计划
 

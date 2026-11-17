@@ -13,9 +13,10 @@
  */
 package org.apache.spark.sql.execution.datasources.v2
 
-import org.apache.arrow.vector.{Float4Vector, Float8Vector, ValueVector}
+import org.apache.arrow.vector.ValueVector
 import org.apache.arrow.vector.complex.FixedSizeListVector
 import org.apache.spark.SparkContext
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.util.LanceSerializeUtil.{decode, encode}
 import org.lance.Dataset
 import org.lance.index.{Index, IndexOptions, IndexParams, IndexType}
@@ -116,11 +117,11 @@ case class VectorSegmentIndexTask(
       .build()
 
     try {
-      val centroids = VectorSegmentIndexTask.meanCentroids(dataset, column, dimension, fragmentIds)
+      val stats = VectorSegmentIndexTask.meanCentroids(dataset, column, dimension, fragmentIds)
       val ivfParams = new IvfBuildParams.Builder()
         .setNumPartitions(numPartitions)
         .setMaxIters(1)
-        .setCentroids(centroids)
+        .setCentroids(stats.centroids)
         .build()
       val rqParams = new RQBuildParams.Builder().setNumBits(numBits.toByte).build()
       val params: IndexParams = IndexParams
@@ -139,27 +140,42 @@ case class VectorSegmentIndexTask(
         .replace(true)
         .build()
 
-      encode(dataset.createIndex(indexOptions))
+      try {
+        encode(dataset.createIndex(indexOptions))
+      } catch {
+        case e: Exception =>
+          throw new RuntimeException(
+            s"Building the ${IndexType.IVF_RQ.name()} segment over ${fragmentIds.size} fragment(s) " +
+              s"failed. Its centroid was derived from ${stats.rows} vector(s) and skipped " +
+              s"${stats.nullRows} NULL vector(s).",
+            e)
+      }
     } finally {
       dataset.close()
     }
   }
 }
 
-object VectorSegmentIndexTask {
+/** What one segment's centroid computation covered, so a failure can say what it left out. */
+case class VectorCentroidStats(centroids: Array[Float], rows: Long, nullRows: Long)
+
+object VectorSegmentIndexTask extends Logging {
 
   /**
    * Mean of the batch's vectors, flattened as the `num_partitions x dimension` matrix Lance expects
    * for a single partition. Only the fragments in [[fragmentIds]] are read, which is what keeps the
    * segment's statistics local.
+   *
+   * <p>Rows without a vector are skipped rather than averaged in: a NULL vector is "no embedding",
+   * not a zero embedding, and Lance does not index those rows either. The skipped count comes back
+   * with the centroid so the caller can report it when the segment build fails.
    */
   def meanCentroids(
       dataset: Dataset,
       column: String,
       dimension: Int,
-      fragmentIds: List[Integer]): Array[Float] = {
-    val sums = Array.fill[Double](dimension)(0.0d)
-    var rows = 0L
+      fragmentIds: List[Integer]): VectorCentroidStats = {
+    val accumulator = new VectorCentroidAccumulator(column, dimension)
 
     val scanOptions = new ScanOptions.Builder()
       .columns(Collections.singletonList(column))
@@ -170,45 +186,12 @@ object VectorSegmentIndexTask {
     try {
       while (reader.loadNextBatch()) {
         val vector: ValueVector = reader.getVectorSchemaRoot.getVector(0)
-        val list = vector match {
-          case fixed: FixedSizeListVector => fixed
+        vector match {
+          case fixed: FixedSizeListVector => accumulator.accumulate(fixed)
           case other =>
             throw new UnsupportedOperationException(
               s"Cannot build a vector index on column '$column': expected a fixed-size list of " +
                 s"floats, got ${other.getField.getType}")
-        }
-        if (list.getListSize != dimension) {
-          throw new IllegalArgumentException(
-            s"Cannot build a vector index on column '$column': declared dimension $dimension does " +
-              s"not match the data's list size ${list.getListSize}")
-        }
-        val child = list.getDataVector
-        val valueCount = list.getValueCount
-        var row = 0
-        while (row < valueCount) {
-          if (!list.isNull(row)) {
-            val base = row * dimension
-            child match {
-              case f4: Float4Vector =>
-                var i = 0
-                while (i < dimension) {
-                  sums(i) += f4.get(base + i).toDouble
-                  i += 1
-                }
-              case f8: Float8Vector =>
-                var i = 0
-                while (i < dimension) {
-                  sums(i) += f8.get(base + i)
-                  i += 1
-                }
-              case other =>
-                throw new UnsupportedOperationException(
-                  s"Cannot build a vector index on column '$column': unsupported element type " +
-                    s"${other.getField.getType}")
-            }
-            rows += 1
-          }
-          row += 1
         }
       }
     } finally {
@@ -216,15 +199,18 @@ object VectorSegmentIndexTask {
       scanner.close()
     }
 
-    val centroids = new Array[Float](dimension)
-    if (rows > 0) {
-      var i = 0
-      while (i < dimension) {
-        centroids(i) = (sums(i) / rows).toFloat
-        i += 1
-      }
+    if (accumulator.rows == 0) {
+      logWarning(
+        s"Every vector of column '$column' in fragments " +
+          s"${fragmentIds.mkString("[", ", ", "]")} is NULL, so the segment centroid falls back to " +
+          s"zeroes (${accumulator.nullRows} row(s) skipped)")
+    } else if (accumulator.nullRows > 0) {
+      logInfo(
+        s"Skipping ${accumulator.nullRows} NULL vector(s) of " +
+          s"${accumulator.rows + accumulator.nullRows} while deriving the IVF centroid of column " +
+          s"'$column' from fragments ${fragmentIds.mkString("[", ", ", "]")}")
     }
-    centroids
+    VectorCentroidStats(accumulator.centroids(), accumulator.rows, accumulator.nullRows)
   }
 }
 

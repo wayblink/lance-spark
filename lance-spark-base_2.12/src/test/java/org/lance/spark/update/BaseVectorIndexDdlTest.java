@@ -178,6 +178,30 @@ public abstract class BaseVectorIndexDdlTest {
   }
 
   @Test
+  void buildsIndexOnATableWhoseVectorsIncludeNulls() throws Exception {
+    String table = createVectorTableWithNulls("vec_nulls", 8, 2);
+
+    List<Row> result =
+        spark
+            .sql(
+                "ALTER TABLE "
+                    + table
+                    + " CREATE INDEX "
+                    + INDEX_NAME
+                    + " USING ivf_rq (vector) WITH (num_bits = 8, num_segments = 1)")
+            .collectAsList();
+
+    assertEquals(1, result.size(), "CREATE INDEX returns one row");
+    assertTrue(
+        listIndexes(table).contains(INDEX_NAME),
+        "a table that holds NULL vectors must still get its index committed");
+    assertEquals(
+        new HashSet<>(fragmentIds(table)),
+        coveredFragments(table),
+        "the index must cover every fragment, not only the ones without NULL vectors");
+  }
+
+  @Test
   void rejectsDimensionNotDivisibleByEight() throws Exception {
     String table = createVectorTable("vec_bad_dim", 4, 2);
 
@@ -429,6 +453,33 @@ public abstract class BaseVectorIndexDdlTest {
               + " SELECT CAST(id AS INT), transform(sequence(1, "
               + dimension
               + "), x -> CAST(id AS FLOAT)) FROM range("
+              + start
+              + ", "
+              + (start + 8)
+              + ", 1, 1)");
+    }
+    return fullName;
+  }
+
+  /** A vector table whose rows include rows with no vector at all (NULL, not a zero vector). */
+  private String createVectorTableWithNulls(String name, int dimension, int fragments) {
+    String fullName = CATALOG_NAME + ".default." + name;
+    spark.sql(
+        "CREATE TABLE "
+            + fullName
+            + " (id INT NOT NULL, vector ARRAY<FLOAT>) USING lance "
+            + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size' = '"
+            + dimension
+            + "')");
+    for (int fragment = 0; fragment < fragments; fragment++) {
+      int start = fragment * 8;
+      spark.sql(
+          "INSERT INTO "
+              + fullName
+              + " SELECT CAST(id AS INT), CASE WHEN id % 3 = 0 THEN NULL ELSE"
+              + " transform(sequence(1, "
+              + dimension
+              + "), x -> CAST(id AS FLOAT)) END FROM range("
               + start
               + ", "
               + (start + 8)

@@ -245,7 +245,7 @@ is what RaBitQ packs its codes into:
 | Option           | Type    | Description                                                                                     |
 |------------------|---------|-------------------------------------------------------------------------------------------------|
 | `metric`         | String  | `l2` (default), `cosine`, or `dot`. Aliases are normalized to the canonical name.               |
-| `num_partitions` | Integer | IVF lists per segment. Defaults to `sqrt(rows per segment)`, capped at `4096`.                  |
+| `num_partitions` | Integer | IVF lists per segment. Defaults to `sqrt(rows per segment)`, capped at `4096`; explicit values are capped at `65536`. A task builds a `num_partitions × dimension` float centroid matrix, so very large values cost heap on executors. |
 | `num_bits`       | Integer | RaBitQ bits per dimension, `1` to `8`. Default `4`.                                              |
 | `num_segments`   | Integer | Number of segments to build in parallel, clamped to the fragment count. Defaults to `min(fragment_count, spark.default.parallelism)`. |
 

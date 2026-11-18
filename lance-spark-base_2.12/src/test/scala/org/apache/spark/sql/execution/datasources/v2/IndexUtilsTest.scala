@@ -787,9 +787,13 @@ class IndexUtilsTest {
   def vectorIndexOptions_fillsThePlannerDefaultAndCapsExplicitValues(): Unit = {
     val overrides = IndexUtils.VectorOptionOverrides(None, None, None)
     assertEquals(6, IndexUtils.vectorIndexOptions(overrides, 6).numPartitions)
-    assertThrows(
+
+    val error = assertThrows(
       classOf[IllegalArgumentException],
       () => IndexUtils.vectorIndexOptions(overrides, IndexUtils.MaxPartitions + 1))
+    assertTrue(
+      error.getMessage.contains(IndexUtils.MaxPartitions.toString),
+      s"error must quote the bound, got: ${error.getMessage}")
   }
 
 }

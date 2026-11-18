@@ -188,6 +188,28 @@ public abstract class BaseSegmentLocalIvfRqTest {
   }
 
   /**
+   * What a user gets with no tuning knobs at all: the DDL defaults (`num_partitions` from sqrt(rows
+   * per segment)) and the query defaults (`nprobes` unset). This is the configuration the
+   * documentation points people at, so it needs its own recall floor.
+   */
+  @Test
+  void defaultConfigurationStaysNearTheExactScan() throws Exception {
+    String table = createTable("rq_default_partitions");
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX "
+            + INDEX_NAME
+            + " USING ivf_rq (vector) WITH (num_bits = 8, num_segments = 2)");
+    spark.sql("REFRESH TABLE " + table);
+
+    double recall = meanRecall(table, 8, 10, 10, null);
+    assertTrue(
+        recall >= 0.9,
+        "the default num_partitions and query defaults must stay >= 0.9 recall, got: " + recall);
+  }
+
+  /**
    * The spike's other finding: 1 bit is usable only with a wide refine, and even then it is near
    * exact rather than exact - RaBitQ draws its rotation signs per build, so two builds of the same
    * data differ slightly. This test pins both halves so a future change cannot quietly turn 1 bit
@@ -457,7 +479,7 @@ public abstract class BaseSegmentLocalIvfRqTest {
         .collect(Collectors.toList());
   }
 
-  private double meanRecall(String table, int bits, int refineFactor, int k, int nprobes) {
+  private double meanRecall(String table, int bits, int refineFactor, int k, Integer nprobes) {
     double total = 0.0;
     List<List<Float>> queries = queryVectors();
     for (List<Float> query : queries) {

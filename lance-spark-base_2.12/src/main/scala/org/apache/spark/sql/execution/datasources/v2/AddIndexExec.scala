@@ -850,8 +850,8 @@ object IndexUtils extends Logging {
   /** Resolves a vector index's build options, filling in the defaults the planner computed. */
   def vectorIndexOptions(
       overrides: VectorOptionOverrides,
-      defaultNumPartitions: Int): VectorIndexOptions = {
-    val numPartitions = overrides.numPartitions.getOrElse(defaultNumPartitions)
+      fallbackPartitions: Int): VectorIndexOptions = {
+    val numPartitions = overrides.numPartitions.getOrElse(fallbackPartitions)
     if (numPartitions < 1) {
       throw new IllegalArgumentException(
         s"num_partitions must be a positive integer, got: $numPartitions")

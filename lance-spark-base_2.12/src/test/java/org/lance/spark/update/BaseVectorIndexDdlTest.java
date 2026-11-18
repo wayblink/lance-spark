@@ -268,6 +268,46 @@ public abstract class BaseVectorIndexDdlTest {
         "the build must record the partition count, got: " + vectorParams(table));
   }
 
+  /**
+   * A segment smaller than its recorded partition count is what REFRESH INDEX produces when a large
+   * index receives a small new fragment: the build must reuse sample rows instead of failing.
+   */
+  @Test
+  void buildsWithMorePartitionsThanRows() throws Exception {
+    String table = createVectorTable("vec_more_partitions", 8, 8);
+
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX "
+            + INDEX_NAME
+            + " USING ivf_rq (vector) WITH (num_partitions = 16, num_segments = 8)");
+
+    assertTrue(listIndexes(table).contains(INDEX_NAME), "index must be visible after commit");
+    assertEquals(8, segmentsOf(table).size(), "one segment per fragment");
+    assertEquals(
+        new HashSet<>(fragmentIds(table)),
+        coveredFragments(table),
+        "every fragment must be covered");
+  }
+
+  /** Cosine segments normalise the sample before clustering; the native build must accept it. */
+  @Test
+  void buildsMultiPartitionCosineIndex() throws Exception {
+    String table = createVectorTable("vec_cosine_partitions", 8, 4);
+
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX "
+            + INDEX_NAME
+            + " USING ivf_rq (vector) WITH (num_partitions = 4, metric = 'cosine', "
+            + "num_segments = 2)");
+
+    assertTrue(listIndexes(table).contains(INDEX_NAME), "index must be visible after commit");
+    assertEquals(2, segmentsOf(table).size(), "num_segments=2 must produce two segments");
+  }
+
   /** Two segments of 32 rows each: the default partition count is sqrt(32), rounded. */
   @Test
   void defaultPartitionsFollowTheSquareRootOfSegmentRows() throws Exception {

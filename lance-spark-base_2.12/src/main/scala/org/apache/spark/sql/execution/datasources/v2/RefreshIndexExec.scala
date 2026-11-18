@@ -67,6 +67,10 @@ case class RefreshIndexExec(
     val segments =
       if (IndexUtils.vectorSegmentIndexType(plan.method).isDefined) {
         val options = resolveVectorOptions(lanceDataset, plan)
+        val batches = IndexUtils.batchFragments(
+          plan.unindexedFragments,
+          numSegments,
+          session.sparkContext.defaultParallelism)
         new VectorSegmentIndexJob(
           session.sparkContext,
           plan.resolvedName,
@@ -74,10 +78,9 @@ case class RefreshIndexExec(
           IndexUtils.vectorDimension(lanceDataset.schema(), plan.column),
           options.numPartitions,
           options.numBits,
-          options.distanceType.sqlName,
+          options.distanceType,
           plan.buildReadOptions,
-          plan.unindexedFragments,
-          numSegments,
+          batches,
           nsImpl,
           nsProps,
           tableId,

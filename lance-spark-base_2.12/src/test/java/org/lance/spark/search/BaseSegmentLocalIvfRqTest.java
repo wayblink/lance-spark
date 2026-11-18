@@ -156,11 +156,35 @@ public abstract class BaseSegmentLocalIvfRqTest {
     buildSegments(table, contiguousBatches(fragments, 2), DIM, 8);
 
     for (List<Float> query : queryVectors()) {
-      List<Integer> exact = search(table, query, 10, null, true);
-      List<Integer> approx = search(table, query, 10, 10, false);
+      List<Integer> exact = search(table, query, 10, null, true, 1);
+      List<Integer> approx = search(table, query, 10, 10, false, 1);
       assertEquals(
           exact, approx, "8-bit with refine_factor=10 must reproduce the exact scan row for row");
     }
+  }
+
+  /**
+   * A segment may train several IVF partitions from its own rows: the build must accept the
+   * multi-centroid model and the index must still answer with near-exact recall. The assertion is a
+   * recall floor rather than row-for-row equality because RaBitQ draws its rotation per build.
+   */
+  @Test
+  void multiPartitionSegmentsStayNearTheExactScan() throws Exception {
+    String table = createTable("rq_multi_partition");
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX "
+            + INDEX_NAME
+            + " USING ivf_rq (vector) WITH (num_partitions = 8, num_bits = 8, num_segments = 2)");
+    spark.sql("REFRESH TABLE " + table);
+    assertEquals(2, segmentMetadata(table).size(), "num_segments=2 must produce two segments");
+
+    double recall = meanRecall(table, 8, 10, 10, 8);
+    assertTrue(
+        recall >= 0.9,
+        "8-bit multi-partition segments with refine_factor=10 must stay >= 0.9 recall, got: "
+            + recall);
   }
 
   /**
@@ -175,8 +199,8 @@ public abstract class BaseSegmentLocalIvfRqTest {
     List<Integer> fragments = fragmentIds(table);
     buildSegments(table, contiguousBatches(fragments, 2), DIM, 1);
 
-    double narrow = meanRecall(table, 1, 1, 10);
-    double wide = meanRecall(table, 1, 30, 10);
+    double narrow = meanRecall(table, 1, 1, 10, 1);
+    double wide = meanRecall(table, 1, 30, 10, 1);
     assertTrue(narrow <= 0.9, "1 bit with refine_factor=1 must not pass as usable: " + narrow);
     assertTrue(wide >= 0.95, "1 bit needs refine_factor=30 to stay near exact: " + wide);
   }
@@ -201,7 +225,7 @@ public abstract class BaseSegmentLocalIvfRqTest {
     for (int bits : bitWidths) {
       buildSegments(table, batches, DIM, bits);
       for (int refine : refineFactors) {
-        double recall = meanRecall(table, bits, refine, 10);
+        double recall = meanRecall(table, bits, refine, 10, 1);
         System.out.println(
             "| " + batches.size() + " | " + bits + " | " + refine + " | " + recall + " |");
         if (bits == 8 && refine == 10) {
@@ -395,12 +419,18 @@ public abstract class BaseSegmentLocalIvfRqTest {
   // ---------------------------------------------------------------- helpers: query
 
   /**
-   * Runs {@code VECTOR_SEARCH} on the distributed path. {@code nprobes=1} matches the single IVF
-   * partition each segment carries; {@code bypass=true} answers from a flat scan of every fragment,
-   * which is the exact reference.
+   * Runs {@code VECTOR_SEARCH} on the distributed path. {@code nprobes} is an exact probe count per
+   * segment: {@code 1} matches a single-partition IVF, and a segment with {@code k} partitions
+   * needs {@code nprobes = k} to scan them all. {@code bypass=true} answers from a flat scan of
+   * every fragment, which is the exact reference.
    */
   private List<Integer> search(
-      String table, List<Float> query, int k, Integer refineFactor, boolean bypass) {
+      String table,
+      List<Float> query,
+      int k,
+      Integer refineFactor,
+      boolean bypass,
+      Integer nprobes) {
     StringBuilder sql =
         new StringBuilder("SELECT id, _distance FROM VECTOR_SEARCH(table => '")
             .append(table)
@@ -409,8 +439,10 @@ public abstract class BaseSegmentLocalIvfRqTest {
             .append(", vector_column => '")
             .append(VECTOR_COLUMN)
             .append("', k => ")
-            .append(k)
-            .append(", nprobes => 1");
+            .append(k);
+    if (nprobes != null) {
+      sql.append(", nprobes => ").append(nprobes);
+    }
     if (refineFactor != null) {
       sql.append(", refine_factor => ").append(refineFactor);
     }
@@ -425,12 +457,12 @@ public abstract class BaseSegmentLocalIvfRqTest {
         .collect(Collectors.toList());
   }
 
-  private double meanRecall(String table, int bits, int refineFactor, int k) {
+  private double meanRecall(String table, int bits, int refineFactor, int k, int nprobes) {
     double total = 0.0;
     List<List<Float>> queries = queryVectors();
     for (List<Float> query : queries) {
-      List<Integer> exact = search(table, query, k, null, true);
-      List<Integer> approx = search(table, query, k, refineFactor, false);
+      List<Integer> exact = search(table, query, k, null, true, 1);
+      List<Integer> approx = search(table, query, k, refineFactor, false, nprobes);
       Set<Integer> hit = new HashSet<>(approx);
       hit.retainAll(new HashSet<>(exact));
       total += (double) hit.size() / exact.size();

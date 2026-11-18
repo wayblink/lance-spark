@@ -13,14 +13,10 @@
  */
 package org.apache.spark.sql.execution.datasources.v2
 
-import org.apache.arrow.vector.{Float4Vector, Float8Vector, ValueVector}
-import org.apache.arrow.vector.complex.FixedSizeListVector
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.util.LanceSerializeUtil.{decode, encode}
-import org.lance.Dataset
 import org.lance.index.{Index, IndexOptions, IndexParams, IndexType}
 import org.lance.index.vector.{IvfBuildParams, RQBuildParams, VectorIndexParams}
-import org.lance.ipc.ScanOptions
 import org.lance.spark.LanceSparkReadOptions
 import org.lance.spark.utils.Utils
 
@@ -39,9 +35,9 @@ import scala.collection.JavaConverters._
  *
  * <p>Lance requires precomputed centroids for a fragment-restricted build
  * ("missing precomputed IVF centroids ... for distributed segment build"), so the task computes them
- * from the fragment data it is about to index. With a single IVF partition the centroids only affect
- * the RaBitQ residual, so the mean of the batch is enough; asking for more partitions uses the same
- * mean-seeded k-means-free layout and stays a per-segment decision.
+ * from the fragment data it is about to index; see [[SegmentIvfCentroids]]. One IVF partition uses
+ * the segment mean, more partitions use a segment-local k-means. Either way the statistics stay a
+ * per-segment decision.
  */
 class VectorSegmentIndexJob(
     sc: SparkContext,
@@ -50,10 +46,9 @@ class VectorSegmentIndexJob(
     dimension: Int,
     numPartitions: Int,
     numBits: Int,
-    distanceType: String,
+    distanceType: VectorDistanceType,
     readOptions: LanceSparkReadOptions,
-    fragmentWorkloads: List[FragmentWorkload],
-    numSegments: Option[Int],
+    fragmentBatches: Seq[List[Integer]],
     nsImpl: Option[String],
     nsProps: Option[Map[String, String]],
     tableId: Option[List[String]],
@@ -61,12 +56,8 @@ class VectorSegmentIndexJob(
 
   def run(): Seq[Index] = {
     val encodedReadOptions = encode(readOptions)
-    val batches = IndexUtils.batchFragments(
-      fragmentWorkloads,
-      numSegments,
-      sc.defaultParallelism)
 
-    val tasks = batches.map { batch =>
+    val tasks = fragmentBatches.map { batch =>
       VectorSegmentIndexTask(
         encodedReadOptions,
         indexName,
@@ -74,7 +65,7 @@ class VectorSegmentIndexJob(
         dimension,
         numPartitions,
         numBits,
-        distanceType,
+        distanceType.sqlName,
         batch,
         nsImpl,
         nsProps,
@@ -98,7 +89,7 @@ case class VectorSegmentIndexTask(
     dimension: Int,
     numPartitions: Int,
     numBits: Int,
-    distanceType: String,
+    distanceTypeName: String,
     fragmentIds: List[Integer],
     namespaceImpl: Option[String],
     namespaceProperties: Option[Map[String, String]],
@@ -106,6 +97,9 @@ case class VectorSegmentIndexTask(
     initialStorageOptions: Option[Map[String, String]]) extends Serializable {
 
   def execute(): String = {
+    val distanceType = VectorDistanceType.parse(distanceTypeName).getOrElse {
+      throw new IllegalArgumentException(s"Unsupported metric: $distanceTypeName")
+    }
     val readOptions = decode[LanceSparkReadOptions](encodedReadOptions)
     val dataset = Utils.openDatasetBuilder(readOptions)
       .initialStorageOptions(initialStorageOptions.map(_.asJava).orNull)
@@ -116,7 +110,13 @@ case class VectorSegmentIndexTask(
       .build()
 
     try {
-      val centroids = VectorSegmentIndexTask.meanCentroids(dataset, column, dimension, fragmentIds)
+      val centroids = SegmentIvfCentroids.train(
+        dataset,
+        column,
+        dimension,
+        fragmentIds,
+        numPartitions,
+        distanceType)
       val ivfParams = new IvfBuildParams.Builder()
         .setNumPartitions(numPartitions)
         .setMaxIters(1)
@@ -127,7 +127,7 @@ case class VectorSegmentIndexTask(
         .builder()
         .setVectorIndexParams(
           new VectorIndexParams.Builder(ivfParams)
-            .setDistanceType(VectorDistanceType.toLance(distanceType))
+            .setDistanceType(distanceType.toLance)
             .setRqParams(rqParams)
             .build())
         .build()
@@ -143,88 +143,6 @@ case class VectorSegmentIndexTask(
     } finally {
       dataset.close()
     }
-  }
-}
-
-object VectorSegmentIndexTask {
-
-  /**
-   * Mean of the batch's vectors, flattened as the `num_partitions x dimension` matrix Lance expects
-   * for a single partition. Only the fragments in [[fragmentIds]] are read, which is what keeps the
-   * segment's statistics local.
-   */
-  def meanCentroids(
-      dataset: Dataset,
-      column: String,
-      dimension: Int,
-      fragmentIds: List[Integer]): Array[Float] = {
-    val sums = Array.fill[Double](dimension)(0.0d)
-    var rows = 0L
-
-    val scanOptions = new ScanOptions.Builder()
-      .columns(Collections.singletonList(column))
-      .fragmentIds(fragmentIds.asJava)
-      .build()
-    val scanner = dataset.newScan(scanOptions)
-    val reader = scanner.scanBatches()
-    try {
-      while (reader.loadNextBatch()) {
-        val vector: ValueVector = reader.getVectorSchemaRoot.getVector(0)
-        val list = vector match {
-          case fixed: FixedSizeListVector => fixed
-          case other =>
-            throw new UnsupportedOperationException(
-              s"Cannot build a vector index on column '$column': expected a fixed-size list of " +
-                s"floats, got ${other.getField.getType}")
-        }
-        if (list.getListSize != dimension) {
-          throw new IllegalArgumentException(
-            s"Cannot build a vector index on column '$column': declared dimension $dimension does " +
-              s"not match the data's list size ${list.getListSize}")
-        }
-        val child = list.getDataVector
-        val valueCount = list.getValueCount
-        var row = 0
-        while (row < valueCount) {
-          if (!list.isNull(row)) {
-            val base = row * dimension
-            child match {
-              case f4: Float4Vector =>
-                var i = 0
-                while (i < dimension) {
-                  sums(i) += f4.get(base + i).toDouble
-                  i += 1
-                }
-              case f8: Float8Vector =>
-                var i = 0
-                while (i < dimension) {
-                  sums(i) += f8.get(base + i)
-                  i += 1
-                }
-              case other =>
-                throw new UnsupportedOperationException(
-                  s"Cannot build a vector index on column '$column': unsupported element type " +
-                    s"${other.getField.getType}")
-            }
-            rows += 1
-          }
-          row += 1
-        }
-      }
-    } finally {
-      reader.close()
-      scanner.close()
-    }
-
-    val centroids = new Array[Float](dimension)
-    if (rows > 0) {
-      var i = 0
-      while (i < dimension) {
-        centroids(i) = (sums(i) / rows).toFloat
-        i += 1
-      }
-    }
-    centroids
   }
 }
 

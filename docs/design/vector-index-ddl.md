@@ -85,9 +85,26 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 ### 5.3 段内统计
 
 - `num_partitions = 1`：质心取本段向量的均值，一条 128 维向量只需 128 个 float，无需任何聚类。IVF 退化为"单列表 + RaBitQ 编码"，检索是编码上的线性扫描（popcount 打分）。
-- `num_partitions > 1`：**当前在规划期拒绝**（见 §5.6）。段内质心只有均值一种，描述不了多分区；给 Lance 传形状不对的质心矩阵只会在 native 层报 `IVF centroids length mismatch`。真正支持需要在本段内跑一次以均值为 seed 的 k-means，属后续卡。
+- `num_partitions = k > 1`：段内在自己的 fragment 区间上跑一次小规模 k-means，产出 `k × dim` 质心矩阵（见 §5.7）。采样用 reservoir sampling，迭代次数按 `rows × k × dim` 预算自适应，seed 固定所以同一份数据重建得到同一模型。默认 `k = sqrt(段内行数)`（上限 4096），与「无全局统计」不冲突：每个段仍然只用自己的数据。
+- 多分区后 `nprobes` 才真正起作用：段内只有 1 个列表时怎么探测都是全扫，`k` 个列表时 `nprobes < k` 会漏候选。文档要求查询侧按段的 `k` 设置 `nprobes`（并发测试用 `nprobes = k` 断言与 exact 逐行相同）。
 
 两种情况下 RaBitQ 的旋转矩阵与修正因子都由 Lance 在段内构建期生成并存入该段的元数据，因此段间天然独立。
+
+### 5.7 段内质心训练
+
+`CreateIndex` 的向量路径把段划分（`batchFragments`）留在 driver，`num_partitions` 的默认值也在这里解析并写进表属性，因为 `REFRESH INDEX` 必须复现同一个分区布局。
+
+每个 task 打开数据集后只读自己的 fragment：
+
+| 场景 | 做法 | 成本 |
+|---|---|---|
+| `k = 1` | 流式求和取均值 | 一遍扫描，O(dim) 内存 |
+| `k > 1` | reservoir 采样 `min(行数, clamp(8k, 2048, 8192))` 行，Lloyd 迭代 1–10 次（按 `8e9 / (rows·k·dim)` 自适应），固定 seed | 一遍扫描 + 聚类；最坏 ~2–4 s/段 |
+| `k > 行数` | 采样行循环复用为质心，保证矩阵形状为 `k × dim` | 多几个空列表 |
+| 全 NULL 段 | 全 0 质心（与均值路径一致） | — |
+| `metric = cosine` | 采样时归一化，最终质心归一化 | 等价于 L2 聚类 |
+
+Lance native 侧只做两件事：校验 `centroids.len() == k · dim`，然后跳过 IVF 训练（`Pre-computed IVF centroids is provided, skip IVF training`）。因此质心矩阵的正确性完全由 connector 侧（Scala task）的这段训练负责。
 
 ### 5.4 查询（不改代码）
 
@@ -148,13 +165,13 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 2. **`refine_factor` 确实是有效的候选宽度旋钮**：1 bit 从 0.52（refine 1）到 0.98（refine 10）到 1.0（refine 30），与「段内独立统计 + 精确重排」的预期一致。
 3. **8 bit + refine 10 与精确扫描逐行相同**（5 个查询全等），因此它可以作为「行为等价」的回归断言写进测试。
 4. **1 bit 不是 bit-exact**：同参数（1 bit、refine 30）另一次构建出现 9/10。RaBitQ 的旋转符号在构建期随机生成（`fast_rotation_signs`），两次构建的候选集略有差异，宽 refine 只能把召回推到 0.95–1.0 而非必然 1.0。因此 **1 bit 不能作默认值**，文档必须写明它对 refine 的依赖。
+5. **多分区（`num_partitions = 8`）可构建、召回不降**：每段 1000 行 × 128 维、`num_bits = 8`、`refine_factor = 10`、`nprobes = 8` 时平均 recall@10 ≥ 0.9（一次构建与 exact 逐行相同，另一次偶有 1 个 id 差异，同第 4 条的原因）。不传 `nprobes` 时 Lance 默认覆盖该段的全部列表（实测与 `nprobes = 8` 逐行相同），所以默认不会漏召回，代价是默认查询更慢；要用多分区换速度需显式设 `nprobes < num_partitions`。
 
-默认值建议：`num_bits = 4`，`num_segments` 沿用 `min(fragment 数, spark.default.parallelism)`，文档要求 `refine_factor ≥ 10`；1 bit 允许但必须写明需 `refine_factor ≥ 30` 且召回非严格。
+默认值建议：`num_bits = 4`，`num_partitions = sqrt(段内行数)`（上限 4096；段内只有 1 个列表时 `nprobes` 无意义），`num_segments` 沿用 `min(fragment 数, spark.default.parallelism)`，文档要求 `refine_factor ≥ 10`；1 bit 允许但必须写明需 `refine_factor ≥ 30` 且召回非严格。
 
 留给实现阶段的开放问题：1 bit + refine 30 为何不是 bit-exact（怀疑 over-fetch 有上限或候选去重），不影响 DDL 与构建路径的可行性。
 
 ## 9. 未决问题
 
-- 段内 `nlist > 1`：目前 DDL 拒绝（§5.3）。V1 显示 `nlist = 1` 已够用，所以这一项优先级不高；要做就是在 task 内对本国 fragment 跑 k-means 并用均值做初始 seed。
 - 上游 #605 的取向未知：若维护者有意把向量构建留给 SDK/Ray，本改动需要先与上游对齐再合并。
 - `train = false`（延迟建索引）对向量索引是否应支持：当前 native 库有 `Creating empty vector indices with train=False is not yet implemented.`，故 DDL 层直接拒绝。

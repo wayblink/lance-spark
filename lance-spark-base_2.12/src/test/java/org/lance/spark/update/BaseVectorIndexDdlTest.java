@@ -241,24 +241,49 @@ public abstract class BaseVectorIndexDdlTest {
         "error must name the rejected option instead of ignoring it, got: " + message);
   }
 
+  /**
+   * A segment may train more than one IVF partition from its own fragments. The build must succeed
+   * and record the count, because REFRESH INDEX has to reproduce the same partition layout.
+   */
   @Test
-  void rejectsMultiplePartitions() throws Exception {
-    String table = createVectorTable("vec_multi_partition", 8, 2);
+  void buildsMultiplePartitionsPerSegment() throws Exception {
+    String table = createVectorTable("vec_multi_partition", 8, 8);
 
-    Throwable error =
-        assertThrows(
-            Exception.class,
-            () ->
-                spark.sql(
-                    "ALTER TABLE "
-                        + table
-                        + " CREATE INDEX bad USING ivf_rq (vector) WITH (num_partitions = 4)"));
-    String message = rootMessage(error);
+    List<Row> result =
+        spark
+            .sql(
+                "ALTER TABLE "
+                    + table
+                    + " CREATE INDEX "
+                    + INDEX_NAME
+                    + " USING ivf_rq (vector) WITH (num_partitions = 4, num_bits = 8, "
+                    + "num_segments = 2)")
+            .collectAsList();
+
+    assertEquals(1, result.size(), "CREATE INDEX returns one row");
+    assertEquals(8L, result.get(0).getLong(0), "every fragment must be indexed");
+    assertEquals(2, segmentsOf(table).size(), "num_segments=2 must produce two segments");
     assertTrue(
-        message.contains("num_partitions"), "error must name num_partitions, got: " + message);
+        vectorParams(table).contains("\"num_partitions\":4"),
+        "the build must record the partition count, got: " + vectorParams(table));
+  }
+
+  /** Two segments of 32 rows each: the default partition count is sqrt(32), rounded. */
+  @Test
+  void defaultPartitionsFollowTheSquareRootOfSegmentRows() throws Exception {
+    String table = createVectorTable("vec_default_partitions", 8, 8);
+
+    // One segment of 64 rows: sqrt(64) = 8 IVF partitions.
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX "
+            + INDEX_NAME
+            + " USING ivf_rq (vector) WITH (num_segments = 1)");
+
     assertTrue(
-        message.contains("num_partitions = 1"),
-        "error must point at the supported value, got: " + message);
+        vectorParams(table).contains("\"num_partitions\":8"),
+        "default partitions must follow sqrt(rows per segment), got: " + vectorParams(table));
   }
 
   @Test
@@ -348,6 +373,34 @@ public abstract class BaseVectorIndexDdlTest {
                         + " WITH (num_bits = 8)"));
     String message = rootMessage(error);
     assertTrue(message.contains("num_bits"), "error must name the option, got: " + message);
+    assertTrue(
+        message.contains("conflicts with 4"),
+        "error must quote the recorded value, got: " + message);
+  }
+
+  @Test
+  void refreshRejectsAPartitionCountThatDiffersFromTheBuild() throws Exception {
+    String table = createVectorTable("vec_refresh_partitions", 8, 8);
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX "
+            + INDEX_NAME
+            + " USING ivf_rq (vector) WITH (num_partitions = 4, num_segments = 1)");
+    appendFragments(table, 8, 100, 1);
+
+    Throwable error =
+        assertThrows(
+            Exception.class,
+            () ->
+                spark.sql(
+                    "ALTER TABLE "
+                        + table
+                        + " REFRESH INDEX "
+                        + INDEX_NAME
+                        + " WITH (num_partitions = 8)"));
+    String message = rootMessage(error);
+    assertTrue(message.contains("num_partitions"), "error must name the option, got: " + message);
     assertTrue(
         message.contains("conflicts with 4"),
         "error must quote the recorded value, got: " + message);
@@ -508,6 +561,15 @@ public abstract class BaseVectorIndexDdlTest {
 
   private Dataset openDataset(String table) throws Exception {
     return Dataset.open().allocator(LanceRuntime.allocator()).uri(datasetUriOf(table)).build();
+  }
+
+  /** The JSON build parameters CREATE INDEX recorded for {@link #INDEX_NAME}. */
+  private String vectorParams(String table) {
+    return spark.sql("SHOW TBLPROPERTIES " + table).collectAsList().stream()
+        .filter(row -> ("lance.index." + INDEX_NAME + ".vector").equals(row.getString(0)))
+        .map(row -> row.getString(1))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("index build parameters were not recorded"));
   }
 
   private String datasetUriOf(String table) throws Exception {

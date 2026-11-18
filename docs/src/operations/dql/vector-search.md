@@ -68,9 +68,11 @@ The result includes the requested table columns and a nullable `_distance` float
 
 An `ivf_rq` index is stored as independent segments, each covering a contiguous run of fragments and
 carrying its own IVF centroids and RaBitQ rotation. There is no shared model across segments, so
-`nprobes` and `refine_factor` apply **per segment**: with the single-partition IVF those indexes use
-today, `nprobes` does not filter anything and recall is decided by `refine_factor`, which over-fetches
-candidates and re-scores them against the stored vectors.
+`nprobes` and `refine_factor` apply **per segment**. A segment with one IVF list probes that list
+however small `nprobes` is. A segment with more lists probes at most `nprobes` of them, so values
+below the partition count trade recall for speed; leaving `nprobes` unset uses Lance's default,
+which probes every list for the segment sizes we measured. `refine_factor` over-fetches candidates
+and re-scores them against the stored vectors, so it recovers the loss from coarse codes.
 
 Use `refine_factor >= 10` for `num_bits >= 4` and `>= 30` for `1`-bit codes. With 8-bit codes and
 `refine_factor = 10` the distributed result reproduces an exact `bypass_vector_index = true` scan row

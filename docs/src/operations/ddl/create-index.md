@@ -236,7 +236,7 @@ is what RaBitQ packs its codes into:
     ```sql
     ALTER TABLE lance.db.items CREATE INDEX item_vec USING ivf_rq (embedding) WITH (
         metric = 'l2',
-        num_partitions = 1,
+        num_partitions = 256,   -- IVF lists per segment; default is sqrt(rows per segment)
         num_bits = 4,
         num_segments = 8
     );
@@ -245,7 +245,7 @@ is what RaBitQ packs its codes into:
 | Option           | Type    | Description                                                                                     |
 |------------------|---------|-------------------------------------------------------------------------------------------------|
 | `metric`         | String  | `l2` (default), `cosine`, or `dot`. Aliases are normalized to the canonical name.               |
-| `num_partitions` | Integer | IVF partitions per segment. Only `1` is supported today.                                        |
+| `num_partitions` | Integer | IVF lists per segment. Defaults to `sqrt(rows per segment)`, capped at `4096`.                  |
 | `num_bits`       | Integer | RaBitQ bits per dimension, `1` to `8`. Default `4`.                                              |
 | `num_segments`   | Integer | Number of segments to build in parallel, clamped to the fragment count. Defaults to `min(fragment_count, spark.default.parallelism)`. |
 
@@ -256,15 +256,16 @@ codes are far coarser.
 
 Each segment derives its IVF centroids from the fragments it covers and is built independently, so
 the build is distributed with no global training pass and no data redistribution: one Spark task per
-segment, then an atomic commit on the driver. The trade-off is that every segment's statistics are
-local, which is why recall depends on the query-time `refine_factor` rather than on any shared
-model.
+segment, then an atomic commit on the driver. A segment with one partition uses the mean of its
+vectors as the centroid. More partitions make the segment run its own k-means over a sample of its
+own vectors, which is why `num_partitions` is a per-segment count rather than a table-wide one. The
+trade-off is that every segment's statistics are local, which is why recall depends on the
+query-time `refine_factor` and on `nprobes` rather than on any shared model.
 
 !!! note "Limitations"
-    `num_partitions` above `1` and `train = false` are rejected: a segment carries a single mean
-    centroid, and Lance cannot register an empty vector index. A dimension that is not a multiple of
-    8 is rejected during planning. A vector index on a column that is not a fixed-size list is
-    rejected the same way; declare the column with the table property
+    `train = false` is rejected: Lance cannot register an empty vector index. A dimension that is
+    not a multiple of 8 is rejected during planning. A vector index on a column that is not a
+    fixed-size list is rejected the same way; declare the column with the table property
     `'<column>.arrow.fixed-size-list.size'`. [OPTIMIZE INDEX](./optimize-index.md) is rejected too:
     Lance merges vector segments only when they share IVF centroids, which segment-local statistics
     do not, so `num_segments` is final until the index is rebuilt.

@@ -135,9 +135,9 @@ case class AddIndexExec(
     // Vector indexes are validated here so a bad dimension or option fails during planning rather
     // than inside a Spark task, and so the empty/deferred paths below never reach the Lance build
     // (Lance cannot create an empty vector index).
-    val vectorOptions: Option[(IndexUtils.VectorIndexOptions, Int)] = vectorSegmentIndexType.map {
-      _ =>
-        val parsed = IndexUtils.vectorIndexOptions(indexType, args)
+    val vectorOptions: Option[(IndexUtils.VectorOptionOverrides, Int)] =
+      vectorSegmentIndexType.map { _ =>
+        val parsed = IndexUtils.vectorOptionOverrides(args)
         if (!train) {
           throw new IllegalArgumentException(
             "train=false is not supported for IVF_RQ indexes: Lance cannot create an empty vector " +
@@ -149,7 +149,7 @@ case class AddIndexExec(
               "from its own fragments and there are none")
         }
         (parsed, IndexUtils.vectorDimension(lanceDataset.schema(), canonicalColumns.head))
-    }
+      }
 
     // train=false, or an empty table: commit an empty index on the driver and skip data
     // processing. Index and option validation above still applies to empty tables.
@@ -174,7 +174,18 @@ case class AddIndexExec(
     // Vector segment indexes build one independent segment per fragment batch, each with centroids
     // derived from that batch only.
     if (vectorSegmentIndexType.isDefined) {
-      val (options, dimension) = vectorOptions.get
+      val (overrides, dimension) = vectorOptions.get
+      // The batches are planned here, not inside the job, because the default partition count is
+      // the square root of the rows a segment covers: the recording below must see the same value
+      // the tasks use.
+      val batches = IndexUtils.batchFragments(
+        fragmentWorkloads,
+        validatedNumSegments,
+        session.sparkContext.defaultParallelism)
+      val options = IndexUtils.vectorIndexOptions(
+        overrides,
+        IndexUtils.defaultNumPartitions(
+          IndexUtils.rowsPerSegment(fragmentWorkloads, batches.size)))
       val segmentJob = new VectorSegmentIndexJob(
         session.sparkContext,
         indexName,
@@ -182,10 +193,9 @@ case class AddIndexExec(
         dimension,
         options.numPartitions,
         options.numBits,
-        options.distanceType.sqlName,
+        options.distanceType,
         buildReadOptions,
-        fragmentWorkloads,
-        validatedNumSegments,
+        batches,
         nsImpl,
         nsProps,
         tableId,
@@ -807,22 +817,48 @@ object IndexUtils extends Logging {
       })
   }
 
-  /** Parses and validates the `WITH` clause of a vector index, rejecting unknown options. */
+  /** Upper bound on an explicit partition count: the centroid matrix is partitions x dimension. */
+  val MaxPartitions = 65536
+
+  /**
+   * Cap on the default partition count.
+   *
+   * <p>The default follows the usual IVF rule of thumb, `sqrt(rows per segment)`, but a segment's
+   * model is trained inside one Spark task, so an unbounded square root would put unbounded work
+   * behind one task on a large table.
+   */
+  val MaxDefaultPartitions = 4096
+
+  /** Partition count for a segment covering `rowsPerSegment` live rows. */
+  def defaultNumPartitions(rowsPerSegment: Double): Int = {
+    if (rowsPerSegment < 1.0d) {
+      1
+    } else {
+      math.max(1, math.min(MaxDefaultPartitions, math.round(math.sqrt(rowsPerSegment)).toInt))
+    }
+  }
+
+  /** Average number of live rows one of `numSegments` segments covers. */
+  def rowsPerSegment(fragments: List[FragmentWorkload], numSegments: Int): Double = {
+    if (numSegments <= 0) {
+      0.0d
+    } else {
+      fragments.iterator.map(_.numRows.toDouble).sum / numSegments
+    }
+  }
+
+  /** Resolves a vector index's build options, filling in the defaults the planner computed. */
   def vectorIndexOptions(
-      indexType: IndexType,
-      args: Seq[LanceNamedArgument]): VectorIndexOptions = {
-    val overrides = vectorOptionOverrides(args)
-    val numPartitions = overrides.numPartitions.getOrElse(1)
+      overrides: VectorOptionOverrides,
+      defaultNumPartitions: Int): VectorIndexOptions = {
+    val numPartitions = overrides.numPartitions.getOrElse(defaultNumPartitions)
     if (numPartitions < 1) {
       throw new IllegalArgumentException(
         s"num_partitions must be a positive integer, got: $numPartitions")
     }
-    if (numPartitions > 1) {
-      // A segment's centroid is its mean, which only describes a single partition. Claiming more
-      // partitions would hand Lance a centroid matrix of the wrong shape.
+    if (numPartitions > MaxPartitions) {
       throw new IllegalArgumentException(
-        "num_partitions > 1 is not supported yet: a segment derives one centroid from its own " +
-          "fragments, which is a single-partition IVF; use num_partitions = 1")
+        s"num_partitions must be at most $MaxPartitions, got: $numPartitions")
     }
 
     val numBits = overrides.numBits.getOrElse(4)

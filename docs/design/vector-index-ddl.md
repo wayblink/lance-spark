@@ -1,6 +1,6 @@
 # 向量索引 DDL 设计稿：IVF + RaBitQ、段级独立统计、分布式构建
 
-> 状态：草案（V1 打桩进行中）· 2026-11-10 · 对应伞卡 #3015
+> 状态：已实现（向量索引 DDL + 段内多分区 k-means，2026-11-18）· 起始 2026-11-10 · 对应伞卡 #3015
 >
 > **Abstract (EN).** Let Spark SQL create vector indexes (`USING ivf_rq`) with a fully distributed
 > build: the driver only plans, every Spark task trains the IVF centroids of *its own* fragment
@@ -68,7 +68,7 @@ Java API 侧对应：`IndexType.IVF_RQ`、`VectorIndexParams.Builder(IvfBuildPar
 ```sql
 ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
     metric          = 'l2',      -- l2 | cosine | dot
-    num_partitions  = 1,         -- 1 = 退化单列表，不需要聚类
+    num_partitions  = 256,       -- 每段 IVF 列表数；默认 sqrt(段内行数)，上限 4096
     num_bits        = 4,         -- RaBitQ 每维位数 1..8
     num_segments    = 8          -- 段数，同时是构建并行度与查询 task 数
 );
@@ -78,19 +78,35 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 
 ### 5.2 执行流程
 
-1. **规划（driver）**：解析参数 → 校验（见 5.6）→ `IndexUtils.fragmentWorkloads(ds)` 取 fragment 与行数 → `batchFragments` 切成 `num_segments` 个连续区间。driver 不读向量数据。
+1. **规划（driver）**：解析参数 → 校验 → `IndexUtils.fragmentWorkloads(ds)` 取 fragment 与行数 → `batchFragments` 切成 `num_segments` 个连续区间 → 按「总行数 ÷ 段数」算默认 `num_partitions`。driver 不读向量数据。
 2. **构建（executor，每批一个 task）**：打开数据集 → 只扫本批 fragment 的向量列 → 算 `float[nlist][dim]` 质心 → `createIndex(IndexOptions(...IVF_RQ...).withFragmentIds(batch).replace(true))` 产出**未提交**段。未提交段对读者不可见，失败不影响查询正确性。
 3. **提交（driver）**：`commitExistingIndexSegments(name, column, segments)` 在同一个事务里并入命名索引，并移除被重叠覆盖的旧段。
 
 ### 5.3 段内统计
 
 - `num_partitions = 1`：质心取本段向量的均值，一条 128 维向量只需 128 个 float，无需任何聚类。IVF 退化为"单列表 + RaBitQ 编码"，检索是编码上的线性扫描（popcount 打分）。
-- `num_partitions = k > 1`：段内在自己的 fragment 区间上跑一次小规模 k-means，产出 `k × dim` 质心矩阵（见 §5.7）。采样用 reservoir sampling，迭代次数按 `rows × k × dim` 预算自适应，seed 固定所以同一份数据重建得到同一模型。默认 `k = sqrt(段内行数)`（上限 4096），与「无全局统计」不冲突：每个段仍然只用自己的数据。
-- 多分区后 `nprobes` 才真正起作用：段内只有 1 个列表时怎么探测都是全扫，`k` 个列表时 `nprobes < k` 会漏候选。文档要求查询侧按段的 `k` 设置 `nprobes`（并发测试用 `nprobes = k` 断言与 exact 逐行相同）。
+- `num_partitions = k > 1`：段内在自己的 fragment 区间上跑一次小规模 k-means，产出 `k × dim` 质心矩阵（见 §5.6）。采样用 reservoir sampling，迭代次数按 `rows × k × dim` 预算自适应，seed 固定所以同一份数据重建得到同一模型。默认 `k = sqrt(段内行数)`（上限 4096），与「无全局统计」不冲突：每个段仍然只用自己的数据。
+- 多分区后 `nprobes` 才真正起作用：段内只有 1 个列表时怎么探测都是全扫，`k` 个列表时 `nprobes < k` 会漏候选。实测不传 `nprobes` 时 Lance 默认覆盖全部列表，所以默认不会漏召回；要用多分区换速度才显式设小。回归测试用平均 recall@10 ≥ 0.9 而不是逐行相同，因为 RaBitQ 的旋转每次构建随机（见 §8 第 4、5 条）。
 
 两种情况下 RaBitQ 的旋转矩阵与修正因子都由 Lance 在段内构建期生成并存入该段的元数据，因此段间天然独立。
 
-### 5.7 段内质心训练
+### 5.4 查询（不改代码）
+
+分布式 `VECTOR_SEARCH` 已经按段切 task、段内 `nprobes` + `refine_factor`、全局 `Sort + Limit`。
+
+**为什么归并结果是对的**：设段内检索对候选按**真实距离**重打分（`refine_factor` 打开）并返回本段 top-k。若行 x 属于全局 top-k，则 x 必属于其所在段的局部 top-k——否则该段内存在 k 个比 x 更近的行，它们在全局也比 x 更近，与 x 属于全局 top-k 矛盾。因此「各段返回自己的 top-k + 全局按真实距离排序」给出精确结果，与段间是否共享统计无关。
+
+这个推理的前提是**段内真的返回了它自己的 top-k**。量化误差与 `nprobes` 只影响这一件事（段内召回）。实测边界：8 bit + refine 10 召回接近 1（多分区时偶有单个候选差异，来自 RaBitQ 每构建随机旋转），1 bit 必须加宽 refine（见 §8）。
+
+### 5.5 维护
+
+- `REFRESH INDEX`：只对本索引未覆盖的 fragment 建新段，跑的是同一个 `VectorSegmentIndexJob`。
+- **参数来源**：Lance 把参数记在索引文件里、不作为元数据可读回，所以 `CREATE INDEX` 成功后把参数写进表属性 `lance.index.<name>.vector`（JSON：`num_partitions`/`num_bits`/`metric`）。`REFRESH INDEX` 读这个属性复现原构建。
+- **显式参数是交叉校验，不是覆盖**：`REFRESH ... WITH (num_bits = 8)` 与记录的 4 冲突时失败，并同时给出两个值。缺属性（老索引或被人为 unset）时拒绝并提示重建，不猜默认值。
+- **`OPTIMIZE INDEX` 对向量索引被拒绝**（native 硬限制）：`optimizeIndices` 报 `vector index segments do not share IVF centroids`。这是「段级独立质心」的必然代价——质心各不相同，Lance 就无法合并段。因此向量的 `num_segments` 是终态，想改只能重建；段边界也限定了表级 `OPTIMIZE` 能压缩到哪里。
+- 一个元数据怪癖：**构建出来的 IVF_RQ 索引，`Index.indexType()` 报的是 `VECTOR` 而不是 `IVF_RQ`**。识别向量索引要靠这个值，不能靠 `methodForIndexType`。
+
+### 5.6 段内质心训练
 
 `CreateIndex` 的向量路径把段划分（`batchFragments`）留在 driver，`num_partitions` 的默认值也在这里解析并写进表属性，因为 `REFRESH INDEX` 必须复现同一个分区布局。
 
@@ -106,22 +122,6 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 
 Lance native 侧只做两件事：校验 `centroids.len() == k · dim`，然后跳过 IVF 训练（`Pre-computed IVF centroids is provided, skip IVF training`）。因此质心矩阵的正确性完全由 connector 侧（Scala task）的这段训练负责。
 
-### 5.4 查询（不改代码）
-
-分布式 `VECTOR_SEARCH` 已经按段切 task、段内 `nprobes` + `refine_factor`、全局 `Sort + Limit`。
-
-**为什么归并结果是对的**：设段内检索对候选按**真实距离**重打分（`refine_factor` 打开）并返回本段 top-k。若行 x 属于全局 top-k，则 x 必属于其所在段的局部 top-k——否则该段内存在 k 个比 x 更近的行，它们在全局也比 x 更近，与 x 属于全局 top-k 矛盾。因此「各段返回自己的 top-k + 全局按真实距离排序」给出精确结果，与段间是否共享统计无关。
-
-这个推理的前提是**段内真的返回了它自己的 top-k**。量化误差与 `nprobes` 只影响这一件事（段内召回），V1 实测了它的边界：8 bit 时前提成立（与精确扫描逐行相同），1 bit 时前提会破（见 §8）。
-
-### 5.5 维护
-
-- `REFRESH INDEX`：只对本索引未覆盖的 fragment 建新段，跑的是同一个 `VectorSegmentIndexJob`。
-- **参数来源**：Lance 把参数记在索引文件里、不作为元数据可读回，所以 `CREATE INDEX` 成功后把参数写进表属性 `lance.index.<name>.vector`（JSON：`num_partitions`/`num_bits`/`metric`）。`REFRESH INDEX` 读这个属性复现原构建。
-- **显式参数是交叉校验，不是覆盖**：`REFRESH ... WITH (num_bits = 8)` 与记录的 4 冲突时失败，并同时给出两个值。缺属性（老索引或被人为 unset）时拒绝并提示重建，不猜默认值。
-- **`OPTIMIZE INDEX` 对向量索引被拒绝**（native 硬限制）：`optimizeIndices` 报 `vector index segments do not share IVF centroids`。这是「段级独立质心」的必然代价——质心各不相同，Lance 就无法合并段。因此向量的 `num_segments` 是终态，想改只能重建；段边界也限定了表级 `OPTIMIZE` 能压缩到哪里。
-- 一个元数据怪癖：**构建出来的 IVF_RQ 索引，`Index.indexType()` 报的是 `VECTOR` 而不是 `IVF_RQ`**。识别向量索引要靠这个值，不能靠 `methodForIndexType`。
-
 ## 6. 风险与缓解
 
 | 风险 | 影响 | 缓解 |
@@ -129,7 +129,7 @@ Lance native 侧只做两件事：校验 `centroids.len() == k · dim`，然后�
 | 段内召回不足（1bit 量化 + 小段） | 结果不完整（但不是"错"，因为全局排序仍按真实距离） | V1 打桩给出 `num_bits × refine_factor × 段大小` 矩阵；给默认值定阈值；CI 加召回门 |
 | 段数过多 | 查询 task 数 = 段数，规划与调度开销上升 | `num_segments` 默认按 `min(fragment 数, spark.default.parallelism)`，与 scalar 一致 |
 | 参数不继承 | 新旧段 `nlist` 混排，`nprobes` 语义不可描述 | 表属性持久化 + 冲突失败（5.5） |
-| `dim % 8 != 0` | 构建期才炸，浪费一次调度 | 规划期校验（5.6） |
+| `dim % 8 != 0` | 构建期才炸，浪费一次调度 | 规划期校验（`vectorDimension`） |
 | 暴露 `num_bits=1` 被误用 | 用户配出低召回索引并归咎 connector | 文档写清"1bit 必须配 `refine_factor ≥ N`"，N 由 V1 给出 |
 
 ## 7. TDD 计划
@@ -137,13 +137,13 @@ Lance native 侧只做两件事：校验 `centroids.len() == k · dim`，然后�
 测试先于实现，顺序即卡序：
 
 1. **V1 打桩**（#3016）：段级 IVF_RQ 召回矩阵。断言"`num_bits=8` + `refine_factor ≥ 10` 时分布式结果与 `bypass_vector_index=true` 的精确结果集合相等"，并把 `num_bits ∈ {1,4,8}` × `refine_factor ∈ {1,10,30}` × 段数 ∈ {1,2,4} 的 recall@10 打成表。
-2. **V2 DDL**（#3017）：解析、参数、校验。断言 5.6 每条规则的错误信息。
+2. **V2 DDL**（#3017）：解析、参数、校验。断言每条规划期规则都给出指名参数的错误信息。
 3. **V3 执行**（#3018）：`num_segments` → 段数（含 clamp 到 fragment 数、`num_segments=1` 单段）；段覆盖互不重叠且并集为全表；单列限制；driver 零 `collect`。
    **失败语义**没有专门的故障注入测试：向量路径复用 scalar 的 `runSegmentTasks` + `commitIndexSegments`（提交只在全部 task 成功后发生），该语义已由 `BaseAddIndexTest` 的 RTREE 构建失败用例覆盖；为向量再造一个故障注入口子（隐藏选项强制某 task 失败）成本高于收益，暂不做。
 4. **V4 维护**（#3019）：refresh 只覆盖新 fragment；参数冲突失败；`OPTIMIZE INDEX` 减段后结果不变。
 5. **V5 文档与集成测试**（#3020）：用户文档 + PySpark 集成测试（happy path + 两个错误路径）。
 
-## 8. Spike 结果（V1，2026-11-10）
+## 8. Spike 结果（V1，2026-11-10；第 5 条为 2026-11-18 的多分区补充）
 
 环境：`lance-core` 12.0.0、Spark 3.5、Scala 2.12、JDK 11、`local[2]`。数据：2000 行 × 128 维确定性伪随机向量，8 个 fragment（每 250 行一个），切成 2 个段（每段 4 个 fragment），每段质心 = 本段均值，`num_partitions = 1`。测试：`BaseSegmentLocalIvfRqTest` / `SparkSegmentLocalIvfRqTest`，5 个查询，k = 10，基线为同一 SQL 加 `bypass_vector_index => true`。
 

@@ -127,22 +127,34 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       boolean fastSearch = Boolean.TRUE.equals(query.getFastSearch());
       boolean bypassVectorIndex = Boolean.TRUE.equals(query.getBypassVectorIndex());
       String requestedIndex = query.getIndexName();
-      boolean named = requestedIndex != null && !requestedIndex.isEmpty();
-      if (named && bypassVectorIndex) {
+      if (requestedIndex != null && requestedIndex.isEmpty()) {
+        // An empty name is a mistake, not "no name": treating it as absent would run some other
+        // index while the caller believes they picked one.
+        throw new IllegalArgumentException(
+            "index must name a vector index; an empty name cannot select one");
+      }
+      NamedVectorIndex namedIndex =
+          requestedIndex != null
+              ? resolveNamedVectorIndex(dataset, requestedIndex, query.getVectorColumn())
+              : null;
+      // A named index decides the column, even when the search bypasses the index: the caller
+      // named an index, so the column it was built on is the one they mean.
+      String column = namedIndex != null ? namedIndex.column : resolveVectorColumn();
+      if (namedIndex != null && bypassVectorIndex) {
         // bypass_vector_index means "do not search an index"; naming one is not a conflict worth
         // failing on, but it must not look as if the named index was used.
         LOG.warn("Ignoring index {} because bypass_vector_index=true", requestedIndex);
-        named = false;
       }
-      IndexDescription namedIndex =
-          named ? resolveNamedVectorIndex(dataset, requestedIndex, query.getVectorColumn()) : null;
-      // A named index decides the column; the default column is only guessed when no name is given.
-      String column =
-          namedIndex != null ? columnOfIndex(dataset, namedIndex) : resolveVectorColumn();
       Optional<VectorIndexInfo> vectorIndex =
           bypassVectorIndex
               ? Optional.empty()
-              : selectVectorIndex(dataset, column, query.getDistanceType(), fastSearch, namedIndex);
+              : selectVectorIndex(
+                  dataset,
+                  column,
+                  query.getDistanceType(),
+                  fastSearch,
+                  namedIndex == null ? null : namedIndex.description,
+                  namedIndex == null ? null : namedIndex.allIndices);
 
       // A segment whose fragments are all gone (compaction, deletion) is stale: no unit for it.
       Set<Integer> fallbackFragments = new TreeSet<>(existingFragments);
@@ -241,13 +253,31 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     return DEFAULT_VECTOR_COLUMN;
   }
 
+  /** A named vector index, the column it indexes, and the listing it was found in. */
+  private static final class NamedVectorIndex {
+    private final IndexDescription description;
+    private final String column;
+    private final List<IndexDescription> allIndices;
+
+    NamedVectorIndex(
+        IndexDescription description, String column, List<IndexDescription> allIndices) {
+      this.description = description;
+      this.column = column;
+      this.allIndices = allIndices;
+    }
+  }
+
   /**
    * The index the user named, or a failure that lists what can be named instead.
    *
    * <p>Deliberately never falls back: a name that does not resolve is a mistake in the query, and
    * searching some other index silently is how a benchmark measures the wrong thing.
+   *
+   * <p>The listing is returned to the caller so selection reuses it. Index discovery reads more
+   * than names - on a large table the vector statistics it loads are the expensive part - so
+   * listing twice per query would double a cost that has already been enough to OOM a driver.
    */
-  private static IndexDescription resolveNamedVectorIndex(
+  private static NamedVectorIndex resolveNamedVectorIndex(
       Dataset dataset, String requestedIndex, String declaredColumn) {
     List<IndexDescription> indices;
     try {
@@ -282,7 +312,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     String indexColumn = columnOfIndex(dataset, named);
     if (declaredColumn != null
         && !declaredColumn.isEmpty()
-        && !declaredColumn.equals(indexColumn)) {
+        && !sameVectorColumn(declaredColumn, indexColumn)) {
       throw new IllegalArgumentException(
           "vector_column '"
               + declaredColumn
@@ -292,7 +322,24 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
               + indexColumn
               + "'");
     }
-    return named;
+    return new NamedVectorIndex(named, indexColumn, indices);
+  }
+
+  /**
+   * Whether the caller's {@code vector_column} names the same field as the canonical path an index
+   * was built on.
+   *
+   * <p>Compared as parsed paths, not as strings: {@link FieldPathUtils#canonicalPath} quotes a part
+   * only when it has to, so a column whose name contains a hyphen has the canonical form {@code
+   * `my-vec`} while a caller may legitimately write {@code my-vec}.
+   */
+  static boolean sameVectorColumn(String declared, String canonical) {
+    try {
+      return FieldPathUtils.parseCanonicalPath(declared)
+          .equals(FieldPathUtils.parseCanonicalPath(canonical));
+    } catch (IllegalArgumentException e) {
+      return false;
+    }
   }
 
   /** The column a vector index was built on, as the canonical path the scan needs. */
@@ -319,14 +366,21 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       String column,
       String requestedMetric,
       boolean fastSearch,
-      IndexDescription namedIndex) {
+      IndexDescription namedIndex,
+      List<IndexDescription> knownIndices) {
     List<IndexDescription> indices;
-    try {
-      indices = dataset.describeIndices(new IndexCriteria.Builder().build());
-    } catch (Exception e) {
-      failFastSearchWhenIndexDiscoveryFails(fastSearch, e);
-      LOG.warn("describeIndices failed, falling back to flat search: {}", e.getMessage());
-      return Optional.empty();
+    if (knownIndices != null) {
+      // The named path already listed the indexes; asking the dataset again would read the same
+      // statistics twice.
+      indices = knownIndices;
+    } else {
+      try {
+        indices = dataset.describeIndices(new IndexCriteria.Builder().build());
+      } catch (Exception e) {
+        failFastSearchWhenIndexDiscoveryFails(fastSearch, e);
+        LOG.warn("describeIndices failed, falling back to flat search: {}", e.getMessage());
+        return Optional.empty();
+      }
     }
 
     int columnFieldId;

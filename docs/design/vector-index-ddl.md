@@ -100,7 +100,7 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 
 ### 5.5 索引选择
 
-`VECTOR_SEARCH` 不带 `index` 时沿用旧行为：manifest（创建）序里该列的第一个索引，与 lance-core 自身一致。带 `index => '<name>'` 时按名精确匹配，**只在分布式执行路径生效**——namespace 的 `queryTable` 请求没有索引字段，所以非分布式路径直接拒绝该参数，而不是静默忽略。按名选中的索引同时决定搜索列（`vector_column` 可省，给了必须一致）；名字不存在或 `distance_type` 与索引 metric 冲突都直接报错，不回退平扫。
+`VECTOR_SEARCH` 不带 `index` 时沿用旧行为：manifest（创建）序里该列的第一个索引，与 lance-core 自身一致。带 `index => '<name>'` 时按名精确匹配，**只在分布式执行路径生效**——namespace 的 `queryTable` 请求没有索引字段，所以非分布式路径直接拒绝该参数，而不是静默忽略。按名选中的索引同时决定搜索列（`vector_column` 可省；给了按字段路径比较，未加引号的 `my-vec` 与规范化后的 `` `my-vec` `` 视为同一列）；名字不存在、名字为空、或 `distance_type` 与索引 metric 冲突都直接报错，不回退平扫。`bypass_vector_index = true` 时不搜索命名索引，但仍用它决定搜索列。按名路径只列举一次索引（列举会读向量统计，100M 表上重复一次足以把 driver 撑爆）。
 
 ### 5.6 维护
 

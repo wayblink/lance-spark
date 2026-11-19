@@ -73,7 +73,10 @@ distributed execution: the namespace `queryTable` API has no index field, so wit
 
 Without `index`, the connector keeps its previous behaviour: the first index on the vector column in
 manifest (creation) order, which is what lance-core itself searches. A named index also decides the
-search column, so `vector_column` can be omitted; when both are given they must agree.
+search column, so `vector_column` can be omitted; when both are given they must agree, compared as
+field paths so an unquoted `my-vec` matches the quoted canonical form. An empty name is rejected, and
+`bypass_vector_index => true` still uses the named index to resolve the column even though it does
+not search that index.
 
 An unknown name fails and lists the vector indexes the table has. A `distance_type` that contradicts
 the index metric also fails - a named index is never silently replaced by a flat scan, because that

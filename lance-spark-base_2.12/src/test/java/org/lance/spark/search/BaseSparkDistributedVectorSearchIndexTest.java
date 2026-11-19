@@ -681,6 +681,44 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
     assertEquals(plain, named, "a bypassed search must not depend on the named index");
   }
 
+  /** An empty name is a mistake, not "no name": it must not run some other index silently. */
+  @Test
+  void emptyIndexNameFails() throws Exception {
+    String table = createTwoMetricIndexTable("idx_named_empty");
+
+    Throwable error =
+        assertThrows(
+            Exception.class, () -> collect(vectorSearchSql(table, 6, ", index => ''"), true));
+    String message = rootMessage(error);
+    assertTrue(message.contains("index"), "error must name the argument: " + message);
+    assertTrue(message.contains("empty"), "error must say why: " + message);
+  }
+
+  /**
+   * A bypassed search still uses the named index to decide its column: naming an index and asking
+   * for no index is a contradiction, but the column the caller meant is not.
+   */
+  @Test
+  void bypassVectorIndexStillResolvesTheColumnFromTheName() throws Exception {
+    String table = createNestedVectorTable("idx_named_bypass_nested");
+    buildSegmentPerFragment(table, fragmentIds(table), NESTED_VECTOR_COLUMN, DistanceType.L2);
+
+    String sql =
+        "SELECT id, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => "
+            + queryVectorSql()
+            + ", k => 5, nprobes => "
+            + NUM_PARTITIONS
+            + ", index => '"
+            + INDEX_NAME
+            + "', bypass_vector_index => true)";
+    assertEquals(
+        java.util.Arrays.asList(0, 1, 2, 3, 4),
+        ids(collect(sql, true)),
+        "the flat scan must read the column the named index was built on, without vector_column");
+  }
+
   /**
    * With only a name, the search column has to come from the index: the nested column is not what
    * {@code resolveVectorColumn} would have guessed.

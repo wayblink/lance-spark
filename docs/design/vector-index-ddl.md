@@ -85,7 +85,7 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 ### 5.3 段内统计
 
 - `num_partitions = 1`：质心取本段向量的均值，一条 128 维向量只需 128 个 float，无需任何聚类。IVF 退化为"单列表 + RaBitQ 编码"，检索是编码上的线性扫描（popcount 打分）。
-- `num_partitions = k > 1`：段内在自己的 fragment 区间上跑一次小规模 k-means，产出 `k × dim` 质心矩阵（见 §5.6）。采样用 reservoir sampling，迭代次数按 `rows × k × dim` 预算自适应，seed 固定所以同一份数据重建得到同一模型。默认 `k = sqrt(段内行数)`（上限 4096），与「无全局统计」不冲突：每个段仍然只用自己的数据。
+- `num_partitions = k > 1`：段内在自己的 fragment 区间上跑一次小规模 k-means，产出 `k × dim` 质心矩阵（见 §5.7）。采样用 reservoir sampling，迭代次数按 `rows × k × dim` 预算自适应，seed 固定所以同一份数据重建得到同一模型。默认 `k = sqrt(段内行数)`（上限 4096），与「无全局统计」不冲突：每个段仍然只用自己的数据。
 - 多分区后 `nprobes` 才真正起作用：段内只有 1 个列表时怎么探测都是全扫，`k` 个列表时 `nprobes < k` 会漏候选。实测不传 `nprobes` 时 Lance 默认覆盖全部列表，所以默认不会漏召回；要用多分区换速度才显式设小。回归测试用平均 recall@10 ≥ 0.9 而不是逐行相同，因为 RaBitQ 的旋转每次构建随机（见 §8 第 4、5 条）。
 
 两种情况下 RaBitQ 的旋转矩阵与修正因子都由 Lance 在段内构建期生成并存入该段的元数据，因此段间天然独立。
@@ -98,7 +98,11 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 
 这个推理的前提是**段内真的返回了它自己的 top-k**。量化误差与 `nprobes` 只影响这一件事（段内召回）。实测边界：8 bit + refine 10 召回接近 1（多分区时偶有单个候选差异，来自 RaBitQ 每构建随机旋转），1 bit 必须加宽 refine（见 §8）。
 
-### 5.5 维护
+### 5.5 索引选择
+
+`VECTOR_SEARCH` 不带 `index` 时沿用旧行为：manifest（创建）序里该列的第一个索引，与 lance-core 自身一致。带 `index => '<name>'` 时按名精确匹配，**只在分布式执行路径生效**——namespace 的 `queryTable` 请求没有索引字段，所以非分布式路径直接拒绝该参数，而不是静默忽略。按名选中的索引同时决定搜索列（`vector_column` 可省，给了必须一致）；名字不存在或 `distance_type` 与索引 metric 冲突都直接报错，不回退平扫。
+
+### 5.6 维护
 
 - `REFRESH INDEX`：只对本索引未覆盖的 fragment 建新段，跑的是同一个 `VectorSegmentIndexJob`。
 - **参数来源**：Lance 把参数记在索引文件里、不作为元数据可读回，所以 `CREATE INDEX` 成功后把参数写进表属性 `lance.index.<name>.vector`（JSON：`num_partitions`/`num_bits`/`metric`）。`REFRESH INDEX` 读这个属性复现原构建。
@@ -106,7 +110,7 @@ ALTER TABLE lance.db.items CREATE INDEX vec_idx USING ivf_rq (embedding) WITH (
 - **`OPTIMIZE INDEX` 对向量索引被拒绝**（native 硬限制）：`optimizeIndices` 报 `vector index segments do not share IVF centroids`。这是「段级独立质心」的必然代价——质心各不相同，Lance 就无法合并段。因此向量的 `num_segments` 是终态，想改只能重建；段边界也限定了表级 `OPTIMIZE` 能压缩到哪里。
 - 一个元数据怪癖：**构建出来的 IVF_RQ 索引，`Index.indexType()` 报的是 `VECTOR` 而不是 `IVF_RQ`**。识别向量索引要靠这个值，不能靠 `methodForIndexType`。
 
-### 5.6 段内质心训练
+### 5.7 段内质心训练
 
 `CreateIndex` 的向量路径把段划分（`batchFragments`）留在 driver，`num_partitions` 的默认值也在这里解析并写进表属性，因为 `REFRESH INDEX` 必须复现同一个分区布局。
 
@@ -128,7 +132,7 @@ Lance native 侧只做两件事：校验 `centroids.len() == k · dim`，然后�
 |---|---|---|
 | 段内召回不足（1bit 量化 + 小段） | 结果不完整（但不是"错"，因为全局排序仍按真实距离） | V1 打桩给出 `num_bits × refine_factor × 段大小` 矩阵；给默认值定阈值；CI 加召回门 |
 | 段数过多 | 查询 task 数 = 段数，规划与调度开销上升 | `num_segments` 默认按 `min(fragment 数, spark.default.parallelism)`，与 scalar 一致 |
-| 参数不继承 | 新旧段 `nlist` 混排，`nprobes` 语义不可描述 | 表属性持久化 + 冲突失败（5.5） |
+| 参数不继承 | 新旧段 `nlist` 混排，`nprobes` 语义不可描述 | 表属性持久化 + 冲突失败（§5.6） |
 | `dim % 8 != 0` | 构建期才炸，浪费一次调度 | 规划期校验（`vectorDimension`） |
 | 暴露 `num_bits=1` 被误用 | 用户配出低召回索引并归咎 connector | 文档写清"1bit 必须配 `refine_factor ≥ N`"，N 由 V1 给出 |
 

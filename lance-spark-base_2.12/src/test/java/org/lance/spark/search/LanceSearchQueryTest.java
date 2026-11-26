@@ -123,6 +123,7 @@ class LanceSearchQueryTest {
             .nprobes(7)
             .ef(31)
             .refineFactor(2)
+            .queryParallelism(4)
             .lowerBound(0.1f)
             .upperBound(0.9f)
             .bypassVectorIndex(false)
@@ -156,6 +157,7 @@ class LanceSearchQueryTest {
     assertEquals(original.getNprobes(), copy.getNprobes());
     assertEquals(original.getEf(), copy.getEf());
     assertEquals(original.getRefineFactor(), copy.getRefineFactor());
+    assertEquals(original.getQueryParallelism(), copy.getQueryParallelism());
     assertEquals(original.getLowerBound(), copy.getLowerBound());
     assertEquals(original.getUpperBound(), copy.getUpperBound());
     assertEquals(original.getBypassVectorIndex(), copy.getBypassVectorIndex());
@@ -164,6 +166,13 @@ class LanceSearchQueryTest {
     assertEquals(original.getTextQuery(), copy.getTextQuery());
     assertEquals(original.getSearchColumns(), copy.getSearchColumns());
     assertEquals(original.getFullTextQueryJson(), copy.getFullTextQueryJson());
+  }
+
+  @Test
+  void rejectsAQueryParallelismBelowTheSentinel() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> LanceSearchQuery.builder(SearchType.VECTOR).queryParallelism(-2));
   }
 
   @Test

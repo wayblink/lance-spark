@@ -223,6 +223,28 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
+  void queryParallelismRequiresDistributedExecution() {
+    Assumptions.assumeFalse(
+        spark.version().startsWith("3.4."),
+        "Spark 3.4 table-valued functions do not support named arguments");
+    String fullName = createFiveFragmentTable();
+    String sql =
+        "SELECT id, _distance FROM VECTOR_SEARCH(table => '"
+            + fullName
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 5, query_parallelism => 2)";
+
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+    Exception namespaceError = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+    assertTrue(
+        rootMessage(namespaceError)
+            .contains("query_parallelism is only supported by distributed VECTOR_SEARCH"),
+        rootMessage(namespaceError));
+
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    assertEquals(5, spark.sql(sql).collectAsList().size());
+  }
+
+  @Test
   void aFilterRequiresAnExplicitPrefilterChoice() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),

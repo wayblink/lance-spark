@@ -436,6 +436,9 @@ public class LanceDistributedSearchColumnarPartitionReader
     if (base.getRefineFactor() != null) {
       q.setRefineFactor(base.getRefineFactor());
     }
+    if (base.getQueryParallelism() != null) {
+      q.setQueryParallelism(base.getQueryParallelism());
+    }
 
     ScanOptions.Builder b = new ScanOptions.Builder().nearest(q.build());
     // The counters behind the SQL metrics come from the scanner, and lance only records them when

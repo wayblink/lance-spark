@@ -166,6 +166,45 @@ class LanceDistributedSearchScanTest {
   }
 
   @Test
+  void queryParallelismIsPassedToTheNativeQuery() {
+    LanceSearchQuery query =
+        LanceSearchQuery.builder(SearchType.VECTOR)
+            .tableId(Arrays.asList("ns", "table"))
+            .namespaceImpl("dir")
+            .vector(Collections.singletonList(0.0f))
+            .vectorColumn("vector")
+            .queryParallelism(4)
+            .build();
+
+    Query nearest =
+        LanceDistributedSearchColumnarPartitionReader.buildScanOptions(
+                LanceDistributedSearchInputPartition.forFragment(
+                    new StructType(),
+                    query,
+                    1,
+                    LanceBatchChunkPlan.singleQuery(),
+                    "test-scan",
+                    DatasetLeaseSettings.defaults()))
+            .getNearest()
+            .get();
+    assertEquals(4, nearest.getQueryParallelism(), "the per-query partition parallelism is set");
+
+    LanceSearchQuery unset = query.toBuilder().queryParallelism(null).build();
+    Query defaulted =
+        LanceDistributedSearchColumnarPartitionReader.buildScanOptions(
+                LanceDistributedSearchInputPartition.forFragment(
+                    new StructType(),
+                    unset,
+                    1,
+                    LanceBatchChunkPlan.singleQuery(),
+                    "test-scan",
+                    DatasetLeaseSettings.defaults()))
+            .getNearest()
+            .get();
+    assertEquals(0, defaulted.getQueryParallelism(), "unset keeps lance-core's automatic policy");
+  }
+
+  @Test
   void fallbackUnitsDisableTheIndexSoTheyStayExact() {
     LanceSearchQuery query =
         LanceSearchQuery.builder(SearchType.VECTOR)

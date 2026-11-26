@@ -70,6 +70,14 @@ public class LanceSearchQuery implements Serializable {
   private final Integer nprobes;
   private final Integer ef;
   private final Integer refineFactor;
+
+  /**
+   * Partition-search concurrency for one query: -1 uses the CPU pool size, 0 keeps lance-core's
+   * automatic policy, and a positive value caps how many IVF partitions are searched in parallel.
+   * Null leaves it unset, which is the same as the automatic policy.
+   */
+  private final Integer queryParallelism;
+
   private final Float lowerBound;
   private final Float upperBound;
   private final Boolean bypassVectorIndex;
@@ -102,6 +110,7 @@ public class LanceSearchQuery implements Serializable {
     this.nprobes = builder.nprobes;
     this.ef = builder.ef;
     this.refineFactor = builder.refineFactor;
+    this.queryParallelism = builder.queryParallelism;
     this.lowerBound = builder.lowerBound;
     this.upperBound = builder.upperBound;
     this.bypassVectorIndex = builder.bypassVectorIndex;
@@ -224,6 +233,11 @@ public class LanceSearchQuery implements Serializable {
 
   public Integer getRefineFactor() {
     return refineFactor;
+  }
+
+  /** Partition-search concurrency for one query, or null for lance-core's automatic policy. */
+  public Integer getQueryParallelism() {
+    return queryParallelism;
   }
 
   public Float getLowerBound() {
@@ -422,6 +436,7 @@ public class LanceSearchQuery implements Serializable {
     private Integer nprobes;
     private Integer ef;
     private Integer refineFactor;
+    private Integer queryParallelism;
     private Float lowerBound;
     private Float upperBound;
     private Boolean bypassVectorIndex;
@@ -458,6 +473,7 @@ public class LanceSearchQuery implements Serializable {
       this.nprobes = query.nprobes;
       this.ef = query.ef;
       this.refineFactor = query.refineFactor;
+      this.queryParallelism = query.queryParallelism;
       this.lowerBound = query.lowerBound;
       this.upperBound = query.upperBound;
       this.bypassVectorIndex = query.bypassVectorIndex;
@@ -616,6 +632,19 @@ public class LanceSearchQuery implements Serializable {
 
     public Builder refineFactor(Integer refineFactor) {
       this.refineFactor = refineFactor;
+      return this;
+    }
+
+    /**
+     * Partition-search concurrency for one vector query. -1 uses the CPU pool size, 0 keeps
+     * lance-core's automatic policy, and a positive value caps the partitions searched in parallel.
+     */
+    public Builder queryParallelism(Integer queryParallelism) {
+      if (queryParallelism != null && queryParallelism < -1) {
+        throw new IllegalArgumentException(
+            "query_parallelism must be -1, 0 or positive, got " + queryParallelism);
+      }
+      this.queryParallelism = queryParallelism;
       return this;
     }
 

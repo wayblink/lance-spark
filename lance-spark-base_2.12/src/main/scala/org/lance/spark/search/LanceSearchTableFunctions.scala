@@ -150,6 +150,7 @@ object LanceSearchTableFunctions {
       .nprobes(optionalInt(parsed, "nprobes").orNull)
       .ef(optionalInt(parsed, "ef").orNull)
       .refineFactor(optionalInt(parsed, "refine_factor").orNull)
+      .queryParallelism(optionalInt(parsed, "query_parallelism").orNull)
       .lowerBound(optionalFloat(parsed, "lower_bound").orNull)
       .upperBound(optionalFloat(parsed, "upper_bound").orNull)
       .bypassVectorIndex(optionalBoolean(parsed, "bypass_vector_index").orNull)
@@ -644,7 +645,14 @@ object LanceSearchTableFunctions {
     // VECTOR_SEARCH.
     val enabled = java.lang.Boolean.parseBoolean(
       spark.conf.get("spark.sql.lance.search.distributed.enabled", "false"))
-    if (!enabled) return false
+    if (!enabled) {
+      if (query.getQueryParallelism != null) {
+        throw new IllegalArgumentException(
+          "query_parallelism is only supported by distributed VECTOR_SEARCH; enable " +
+            "spark.sql.lance.search.distributed.enabled")
+      }
+      return false
+    }
     // A distributed plan can only prefilter, while namespace execution defaults to post-filtering
     // the top k, which returns a different set of rows. Make the user pick.
     val hasFilter = query.getFilter != null && !query.getFilter.isEmpty

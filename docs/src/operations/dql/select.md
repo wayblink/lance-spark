@@ -360,8 +360,8 @@ These options control how data is read from Lance datasets. They can be set usin
 | `branch`              | String  | Main    | Named branch to read. Reads the current head. Do not set with `tag` or `version`.                                 |
 | `tag`                 | String  | -       | Tagged snapshot to read. Read-only; do not set with `branch` or `version`.                                        |
 | `block_size`          | Integer | -       | Block size in bytes for reading data.                                                                             |
-| `index_cache_size`    | Integer | -       | Size of the index cache in number of entries.                                                                     |
-| `metadata_cache_size` | Integer | -       | Size of the metadata cache in number of entries.                                                                  |
+| `index_cache_size`    | Integer | -       | Ignored: the catalog session owns the index cache. Configure `index_cache_backend` on the catalog instead.        |
+| `metadata_cache_size` | Integer | -       | Ignored: the catalog session owns the metadata cache. Configure `metadata_cache_backend` on the catalog instead.   |
 | `pushDownFilters`     | Boolean | `true`  | Whether to push down filter predicates to the Lance reader for optimized scanning.                                |
 | `runtime_filter_max_keys` | Integer | `100000` | Maximum accumulated non-null keys accepted from Spark runtime `IN` filters. Oversized filters are ignored.       |
 | `runtime_filter_max_bytes` | Integer | `4194304` | Maximum estimated size in bytes of accumulated Spark runtime filters. Oversized filters are ignored.           |

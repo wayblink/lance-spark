@@ -16,9 +16,12 @@ package org.lance.spark.utils;
 import org.lance.Dataset;
 import org.lance.ReadOptions;
 import org.lance.Ref;
+import org.lance.Session;
 import org.lance.Tag;
 import org.lance.Version;
+import org.lance.namespace.DirectoryNamespace;
 import org.lance.namespace.LanceNamespace;
+import org.lance.namespace.RestNamespace;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
@@ -234,24 +237,14 @@ public class Utils {
 
     private Dataset open(ReadOptions readOptions) {
       if (namespace != null && tableId != null) {
-        return Dataset.open()
-            .allocator(LanceRuntime.allocator())
-            .namespaceClient(namespace)
-            .tableId(tableId)
-            .readOptions(readOptions)
-            .build();
+        return openNamespace(namespace, tableId, readOptions);
       }
       if (runtimeNamespaceImpl != null) {
         LanceNamespace runtimeNamespace =
             LanceRuntime.getOrCreateNamespace(runtimeNamespaceImpl, runtimeNamespaceProperties);
         List<String> effectiveTableId = runtimeTableId != null ? runtimeTableId : tableId;
         if (runtimeNamespace != null && effectiveTableId != null) {
-          return Dataset.open()
-              .allocator(LanceRuntime.allocator())
-              .namespaceClient(runtimeNamespace)
-              .tableId(effectiveTableId)
-              .readOptions(readOptions)
-              .build();
+          return openNamespace(runtimeNamespace, effectiveTableId, readOptions);
         }
       }
       return Dataset.open()
@@ -259,6 +252,42 @@ public class Utils {
           .uri(uri)
           .readOptions(readOptions)
           .build();
+    }
+
+    /**
+     * Opens through a namespace while keeping the catalog session lance-core's namespace path
+     * drops.
+     *
+     * <p>{@code OpenDatasetBuilder.buildFromNamespaceClient} rebuilds the {@link ReadOptions} from
+     * the fields it needs and does not carry the session over, so the dataset would otherwise get a
+     * private session with its own index and metadata caches and its own object store clients. The
+     * defect is fixed upstream but not in the lance-core 14.0.3 this connector builds against.
+     *
+     * <p>Only the native {@link DirectoryNamespace} and {@link RestNamespace} share the catalog
+     * session. Their Rust namespace outlives the Java wrapper, so a cached object store can still
+     * refresh credentials through it. A namespace implemented in Java is opened and closed by the
+     * task that created it, and a cached object store keyed on that namespace could outlive its
+     * client and fail a refresh, so those opens keep a session of their own.
+     */
+    private Dataset openNamespace(
+        LanceNamespace namespaceClient, List<String> effectiveTableId, ReadOptions readOptions) {
+      // A null session leaves lance-core's own per-open session in place.
+      Session session =
+          isNativeNamespace(namespaceClient)
+              ? LanceRuntime.session(catalogName, indexCacheBackend, metadataCacheBackend)
+              : null;
+      return Dataset.open()
+          .allocator(LanceRuntime.allocator())
+          .namespaceClient(namespaceClient)
+          .tableId(effectiveTableId)
+          .readOptions(readOptions)
+          .session(session)
+          .build();
+    }
+
+    private static boolean isNativeNamespace(LanceNamespace namespaceClient) {
+      return namespaceClient instanceof DirectoryNamespace
+          || namespaceClient instanceof RestNamespace;
     }
   }
 

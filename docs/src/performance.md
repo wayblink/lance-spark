@@ -343,6 +343,22 @@ Lance Spark implements two levels of caching:
     - All workers read the same version for snapshot isolation
     - Fragments are pre-loaded and cached per dataset
 
+### Session sharing
+
+Every table open in a Lance catalog shares that catalog's session, so one executor reuses the index
+and metadata caches and the object store clients across the tasks it runs. This covers tables opened
+by URI as well as tables opened through a namespace: `dir` and `rest` namespaces are implemented in
+Rust, and their native side outlives the Java wrapper, so they keep the shared session too.
+
+A namespace implemented in Java (Glue, Hive, Iceberg, Unity, Polaris) is the exception. The task
+that creates the client also closes it, and an object store cached against that namespace could
+outlive its client and then fail to refresh vended credentials, so those opens keep a session of
+their own.
+
+Because the catalog session owns the caches, the `index_cache_size` and `metadata_cache_size` read
+options do not size them; configure the caches on the catalog instead, as described in
+[Cache Backend](#cache-backend).
+
 ### Cache Backend
 
 The index and metadata cache backend can be selected independently for each Spark catalog. For

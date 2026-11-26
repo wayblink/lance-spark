@@ -245,6 +245,31 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
+  void segmentAffinityDoesNotChangeResults() {
+    Assumptions.assumeFalse(
+        spark.version().startsWith("3.4."),
+        "Spark 3.4 table-valued functions do not support named arguments");
+    String fullName = createFiveFragmentTable();
+    String sql =
+        "SELECT id, _distance FROM VECTOR_SEARCH(table => '"
+            + fullName
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 5)";
+
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    spark.conf().set("spark.sql.lance.search.segment.affinity.enabled", "false");
+    List<Row> unpinned = spark.sql(sql).collectAsList();
+
+    spark.conf().set("spark.sql.lance.search.segment.affinity.enabled", "true");
+    List<Row> pinned = spark.sql(sql).collectAsList();
+
+    assertEquals(unpinned.size(), pinned.size(), "affinity must not change the row count");
+    for (int i = 0; i < unpinned.size(); i++) {
+      assertEquals(unpinned.get(i).getInt(0), pinned.get(i).getInt(0));
+      assertEquals(unpinned.get(i).getFloat(1), pinned.get(i).getFloat(1), 1e-6f);
+    }
+  }
+
+  @Test
   void aFilterRequiresAnExplicitPrefilterChoice() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),

@@ -207,6 +207,7 @@ vector-index metadata once per query. Both are fixed by the dataset version, so 
 | `spark.sql.lance.search.dataset.lease.max.entries` | `8` | Idle datasets one executor keeps open, least recently used evicted first. `0` behaves like the lease being off. |
 | `spark.sql.lance.search.dataset.lease.max.age.ms` | `60000` | Maximum age of a reused dataset. After it, the dataset and the executor-side namespace client behind it are rebuilt, which bounds how long a client may serve before credentials are re-fetched. |
 | `spark.sql.lance.search.dataset.lease.idle.timeout.ms` | `60000` | Idle time after which an unused dataset is closed. |
+| `spark.sql.lance.search.segment.affinity.enabled` | `false` | Prefer the same executor host for the same index segment, so a later query on the same version finds the segment in that host's index cache. The preference is advisory: Spark still moves the task when the host is busy, and results are unchanged. `false` leaves placement to the scheduler. |
 | `spark.sql.lance.search.metadata.cache.enabled` | `true` | Reuse the driver's planning metadata (fragments, selected index, its segments, column and metric) for a version that was already planned. |
 | `spark.sql.lance.search.metadata.cache.entries` | `8` | Versions whose planning metadata is kept on the driver, least recently used evicted first. `0` disables the cache. |
 

@@ -501,17 +501,34 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       Set<Integer> fallbackFragments) {
     List<LanceDistributedSearchInputPartition> units = new ArrayList<>();
     DatasetLeaseSettings leaseSettings = DatasetLeaseSettings.fromActiveSession();
+    List<String> hosts = preferredHosts();
     for (UUID segmentUuid : liveSegments) {
       units.add(
           LanceDistributedSearchInputPartition.forIndexSegment(
-              schema, indexedQuery, segmentUuid, batchChunkPlan, scanId, leaseSettings));
+                  schema, indexedQuery, segmentUuid, batchChunkPlan, scanId, leaseSettings)
+              .withPreferredHosts(SegmentAffinity.preferredHost(segmentUuid.toString(), hosts)));
     }
     for (Integer fragmentId : fallbackFragments) {
       units.add(
           LanceDistributedSearchInputPartition.forFragment(
-              schema, fallbackQuery, fragmentId, batchChunkPlan, scanId, leaseSettings));
+                  schema, fallbackQuery, fragmentId, batchChunkPlan, scanId, leaseSettings)
+              .withPreferredHosts(SegmentAffinity.preferredHost("fragment-" + fragmentId, hosts)));
     }
     return units;
+  }
+
+  /** Hosts to pin units to, or none when affinity is off or no executor is visible yet. */
+  private List<String> preferredHosts() {
+    try {
+      SparkSession spark = SparkSession.active();
+      if (!SegmentAffinity.enabled(spark)) {
+        return Collections.emptyList();
+      }
+      return SegmentAffinity.executorHosts(spark.sparkContext());
+    } catch (RuntimeException e) {
+      // Planning outside an active session (unit tests) simply leaves placement to Spark.
+      return Collections.emptyList();
+    }
   }
 
   /**

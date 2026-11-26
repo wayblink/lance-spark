@@ -43,6 +43,9 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
   private final LanceBatchChunkPlan batchChunkPlan;
   private final DatasetLeaseSettings leaseSettings;
 
+  /** Host this unit prefers, or an empty array when placement is left to the scheduler. */
+  private final String[] preferredHosts;
+
   /**
    * The planning scan's tracing id, carried along so an executor log line can be tied back to the
    * driver's planning log for the same scan. It is not part of the unit's identity: units of one
@@ -57,7 +60,8 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
       List<UUID> indexSegments,
       LanceBatchChunkPlan batchChunkPlan,
       String scanId,
-      DatasetLeaseSettings leaseSettings) {
+      DatasetLeaseSettings leaseSettings,
+      String[] preferredHosts) {
     this.schema = schema;
     this.query = query;
     this.fragmentIds = fragmentIds;
@@ -65,6 +69,7 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
     this.batchChunkPlan = batchChunkPlan;
     this.scanId = scanId;
     this.leaseSettings = leaseSettings;
+    this.preferredHosts = preferredHosts == null ? new String[0] : preferredHosts.clone();
   }
 
   /** An indexed unit: search one segment of a vector index through {@code indexSegments(...)}. */
@@ -82,7 +87,8 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
         Collections.singletonList(Objects.requireNonNull(segmentUuid, "segmentUuid")),
         Objects.requireNonNull(batchChunkPlan, "batchChunkPlan"),
         scanId,
-        leaseSettings);
+        leaseSettings,
+        null);
   }
 
   /** A fallback unit: flat KNN over one fragment no index segment covers. */
@@ -100,7 +106,22 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
         Collections.emptyList(),
         Objects.requireNonNull(batchChunkPlan, "batchChunkPlan"),
         scanId,
-        leaseSettings);
+        leaseSettings,
+        null);
+  }
+
+  /**
+   * The same unit, preferring {@code hosts}. An empty array leaves placement to the scheduler.
+   * Correlating units to hosts happens on the driver, so a task never recomputes it.
+   */
+  public LanceDistributedSearchInputPartition withPreferredHosts(String[] hosts) {
+    return new LanceDistributedSearchInputPartition(
+        schema, query, fragmentIds, indexSegments, batchChunkPlan, scanId, leaseSettings, hosts);
+  }
+
+  @Override
+  public String[] preferredLocations() {
+    return preferredHosts.clone();
   }
 
   public StructType getSchema() {

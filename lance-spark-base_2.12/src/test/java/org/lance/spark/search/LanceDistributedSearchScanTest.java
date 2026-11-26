@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -202,6 +203,41 @@ class LanceDistributedSearchScanTest {
             .getNearest()
             .get();
     assertEquals(0, defaulted.getQueryParallelism(), "unset keeps lance-core's automatic policy");
+  }
+
+  @Test
+  void aUnitCarriesTheHostItPrefers() {
+    LanceSearchQuery query =
+        LanceSearchQuery.builder(SearchType.VECTOR)
+            .tableId(Arrays.asList("ns", "table"))
+            .namespaceImpl("dir")
+            .vector(Collections.singletonList(0.0f))
+            .vectorColumn("vector")
+            .build();
+    LanceDistributedSearchInputPartition unit =
+        LanceDistributedSearchInputPartition.forIndexSegment(
+                new StructType(),
+                query,
+                UUID.randomUUID(),
+                LanceBatchChunkPlan.singleQuery(),
+                "test-scan",
+                DatasetLeaseSettings.defaults())
+            .withPreferredHosts(new String[] {"host-a"});
+
+    assertArrayEquals(new String[] {"host-a"}, unit.preferredLocations());
+
+    LanceDistributedSearchInputPartition unpinned =
+        LanceDistributedSearchInputPartition.forIndexSegment(
+            new StructType(),
+            query,
+            UUID.randomUUID(),
+            LanceBatchChunkPlan.singleQuery(),
+            "test-scan",
+            DatasetLeaseSettings.defaults());
+    assertArrayEquals(
+        new String[0],
+        unpinned.preferredLocations(),
+        "without affinity the scheduler keeps full freedom");
   }
 
   @Test

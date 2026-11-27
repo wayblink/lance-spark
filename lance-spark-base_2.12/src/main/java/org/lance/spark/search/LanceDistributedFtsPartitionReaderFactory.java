@@ -16,6 +16,7 @@ package org.lance.spark.search;
 import org.lance.Dataset;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
+import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.read.metric.LanceCustomMetrics;
 import org.lance.spark.utils.FullTextQueryUtils;
@@ -27,6 +28,8 @@ import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.connector.read.PartitionReaderFactory;
+import org.apache.spark.sql.types.StructField;
+import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
 
 import java.io.IOException;
@@ -83,8 +86,13 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
     private void open() throws IOException {
       try {
         LanceSparkReadOptions readOptions = partition.getReadOptions();
-        dataset = Utils.openDatasetBuilder(readOptions).build();
-        ScanOptions options =
+        // The storage options the driver resolved at planning time travel with the partition, so a
+        // task does not have to resolve them again.
+        dataset =
+            Utils.openDatasetBuilder(readOptions)
+                .initialStorageOptions(partition.getInitialStorageOptions())
+                .build();
+        ScanOptions.Builder options =
             new ScanOptions.Builder()
                 .fragmentIds(partition.getFragmentIds())
                 .columns(partition.getOutputColumns())
@@ -93,14 +101,28 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
                     FullTextQueryUtils.stringToFullTextQuery(partition.getFullTextQueryJson()))
                 .ftsSegments(Collections.singletonList(partition.getSegmentUuid()))
                 .ftsCorpusStatistics(partition.getCorpusStatistics())
-                .build();
-        scanner = dataset.newScan(options);
+                // The partition projects _score itself when it is selected; auto-projection is the
+                // deprecated path and warns once per segment task.
+                .disableScoringAutoprojection(true);
+        if (schemaHasRowId(partition.getSchema())) {
+          options.withRowId(true);
+        }
+        scanner = dataset.newScan(options.build());
         reader = scanner.scanBatches();
       } catch (RuntimeException e) {
         close();
         throw new IOException(
             "Failed to open the FTS segment scan for " + partition.getSegmentUuid(), e);
       }
+    }
+
+    private static boolean schemaHasRowId(StructType schema) {
+      for (StructField field : schema.fields()) {
+        if (field.name().equals(LanceConstant.ROW_ID)) {
+          return true;
+        }
+      }
+      return false;
     }
 
     @Override

@@ -15,6 +15,8 @@ package org.lance.spark.search;
 
 import org.lance.Dataset;
 import org.lance.ipc.FullTextQuery;
+import org.lance.spark.LanceConstant;
+import org.lance.spark.LanceRef;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.read.metric.LanceCustomMetrics;
 import org.lance.spark.utils.Utils;
@@ -31,7 +33,10 @@ import org.apache.spark.sql.types.StructType;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -49,6 +54,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
 
   private final StructType schema;
   private final LanceSparkReadOptions readOptions;
+  private final Map<String, String> initialStorageOptions;
   private final String fullTextQueryJson;
   private final String column;
   private final String queryText;
@@ -58,10 +64,15 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   public LanceDistributedFtsScan(
       StructType schema,
       LanceSparkReadOptions readOptions,
+      Map<String, String> initialStorageOptions,
       FullTextQuery.MatchQuery query,
       int limit) {
     this.schema = schema;
     this.readOptions = readOptions;
+    this.initialStorageOptions =
+        initialStorageOptions == null
+            ? Collections.emptyMap()
+            : Collections.unmodifiableMap(new HashMap<>(initialStorageOptions));
     this.fullTextQueryJson = org.lance.spark.utils.FullTextQueryUtils.fullTextQueryToString(query);
     this.column = query.getColumn();
     this.queryText = query.getQueryText();
@@ -86,8 +97,18 @@ public class LanceDistributedFtsScan implements Scan, Batch {
 
   @Override
   public InputPartition[] planInputPartitions() {
-    try (Dataset dataset = Utils.openDatasetBuilder(readOptions).build()) {
-      String datasetUri = readOptions.getDatasetUri();
+    try (Dataset dataset =
+        Utils.openDatasetBuilder(readOptions)
+            .initialStorageOptions(initialStorageOptions)
+            .build()) {
+      // Planning reads the version, the segment list and the corpus statistics from the snapshot
+      // this open resolved. Unless the caller asked for a fixed version that open is a "latest"
+      // read, so the version has to be pinned onto the read options the tasks get: a concurrent
+      // commit or compaction between planning and execution would otherwise open a different
+      // snapshot than the one the fragment scope and the statistics were computed from.
+      LanceRef pinnedRef = Utils.pinOpenedRef(dataset, readOptions.getRef());
+      LanceSparkReadOptions pinnedOptions = readOptions.withRef(pinnedRef);
+      String datasetUri = pinnedOptions.getDatasetUri();
       long version = dataset.getVersion().getId();
       String segmentsJson =
           FtsPlanCache.segments(
@@ -126,7 +147,8 @@ public class LanceDistributedFtsScan implements Scan, Batch {
         partitions.add(
             new LanceDistributedFtsInputPartition(
                 schema,
-                readOptions,
+                pinnedOptions,
+                initialStorageOptions,
                 fullTextQueryJson,
                 UUID.fromString(segment.path("uuid").asText()),
                 fragments,
@@ -155,23 +177,20 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   }
 
   /**
-   * The columns the native scan must project: every output field except {@code _score}, which the
-   * scanner adds itself for a full-text query.
+   * The columns the native scan must project: every output field except {@code _rowid}, which the
+   * task asks for through {@code withRowId} instead of as a data column.
+   *
+   * <p>{@code _score} stays in this list: the task requests it explicitly and disables Lance's
+   * scoring auto-projection, which is the deprecated path (it also logs a warning per task) and
+   * which would otherwise attach the score column to the result implicitly.
    */
   private static List<String> outputColumns(StructType schema) {
     List<String> columns = new ArrayList<>(schema.fields().length);
     for (StructField field : schema.fields()) {
-      if (!field.name().equals(LanceConstantName.SCORE)) {
+      if (!field.name().equals(LanceConstant.ROW_ID)) {
         columns.add(field.name());
       }
     }
     return columns;
-  }
-
-  /** The metadata column the scanner fills with the BM25 score. */
-  private static final class LanceConstantName {
-    private static final String SCORE = "_score";
-
-    private LanceConstantName() {}
   }
 }

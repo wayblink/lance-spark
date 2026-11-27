@@ -19,18 +19,24 @@ import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.types.StructType;
 
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
  * One index segment of a distributed full-text search: the task searches only these fragments
  * through {@code ftsSegments}, and scores them with the corpus-wide statistics computed once on the
  * driver so the result matches a scan over the whole index.
+ *
+ * <p>The read options carry the version the driver planned against, and {@code
+ * initialStorageOptions} are the storage options that same open fetched, so the task does not have
+ * to resolve either again.
  */
 public class LanceDistributedFtsInputPartition implements InputPartition {
   private static final long serialVersionUID = 6609257189277528734L;
 
   private final StructType schema;
   private final LanceSparkReadOptions readOptions;
+  private final Map<String, String> initialStorageOptions;
   private final String fullTextQueryJson;
   private final UUID segmentUuid;
   private final List<Integer> fragmentIds;
@@ -41,6 +47,7 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
   public LanceDistributedFtsInputPartition(
       StructType schema,
       LanceSparkReadOptions readOptions,
+      Map<String, String> initialStorageOptions,
       String fullTextQueryJson,
       UUID segmentUuid,
       List<Integer> fragmentIds,
@@ -49,6 +56,7 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
       List<String> outputColumns) {
     this.schema = schema;
     this.readOptions = readOptions;
+    this.initialStorageOptions = initialStorageOptions;
     this.fullTextQueryJson = fullTextQueryJson;
     this.segmentUuid = segmentUuid;
     this.fragmentIds = fragmentIds;
@@ -63,6 +71,10 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
 
   public LanceSparkReadOptions getReadOptions() {
     return readOptions;
+  }
+
+  public Map<String, String> getInitialStorageOptions() {
+    return initialStorageOptions;
   }
 
   public String getFullTextQueryJson() {

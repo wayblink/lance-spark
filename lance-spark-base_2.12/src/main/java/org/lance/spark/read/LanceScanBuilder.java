@@ -229,6 +229,7 @@ public class LanceScanBuilder
         return new LanceDistributedFtsScan(
             schema,
             readOptions,
+            initialStorageOptions,
             (FullTextQuery.MatchQuery) readOptions.getFullTextQuery(),
             searchLimit);
       }

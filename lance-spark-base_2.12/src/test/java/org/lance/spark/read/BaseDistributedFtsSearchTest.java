@@ -21,10 +21,13 @@ import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.FullTextQuery;
+import org.lance.spark.LanceRef;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.search.DistributedFtsSettings;
 import org.lance.spark.search.FtsStatsTestSupport;
+import org.lance.spark.search.LanceDistributedFtsInputPartition;
 import org.lance.spark.search.LanceDistributedFtsScan;
+import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
@@ -38,9 +41,14 @@ import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.connector.read.InputPartition;
+import org.apache.spark.sql.connector.read.PartitionReader;
+import org.apache.spark.sql.connector.read.PartitionReaderFactory;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.vectorized.ColumnarBatch;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -52,10 +60,14 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -407,6 +419,171 @@ public abstract class BaseDistributedFtsSearchTest {
             + ")");
   }
 
+  /**
+   * One insert with a rising "beta" frequency. Every row ends up with its own BM25 score, so a
+   * top-k comparison cannot be undone by a tie at the boundary.
+   */
+  private void insertTextRows(String table, int rows) {
+    StringBuilder values = new StringBuilder();
+    for (int id = 0; id < rows; id++) {
+      if (values.length() > 0) {
+        values.append(", ");
+      }
+      values.append('(').append(id).append(", 'alpha").append(" beta".repeat(id + 1)).append("')");
+    }
+    spark.sql("INSERT INTO " + table + " VALUES " + values);
+  }
+
+  /**
+   * Runs the planned segment tasks the way Spark runs them, then applies the global top-k merge.
+   */
+  private static List<Row> readPartitions(
+      LanceDistributedFtsScan scan, InputPartition[] partitions, int k) throws IOException {
+    PartitionReaderFactory factory = scan.createReaderFactory();
+    List<Row> rows = new ArrayList<>();
+    for (InputPartition partition : partitions) {
+      try (PartitionReader<ColumnarBatch> reader = factory.createColumnarReader(partition)) {
+        while (reader.next()) {
+          ColumnarBatch batch = reader.get();
+          for (int row = 0; row < batch.numRows(); row++) {
+            rows.add(RowFactory.create(batch.column(0).getInt(row), batch.column(1).getFloat(row)));
+          }
+        }
+      }
+    }
+    rows.sort((left, right) -> Float.compare(right.getFloat(1), left.getFloat(1)));
+    return new ArrayList<>(rows.subList(0, Math.min(k, rows.size())));
+  }
+
+  private static String locationOf(String table) {
+    List<Row> rows =
+        spark.sql("DESCRIBE EXTENDED " + table).filter("col_name = 'Location'").collectAsList();
+    assertFalse(rows.isEmpty(), "DESCRIBE EXTENDED must report the table location");
+    return rows.get(0).getString(1);
+  }
+
+  /**
+   * Planning fixes the version, the segment list, the fragment scope and the corpus statistics from
+   * one snapshot, so the tasks must read that same snapshot. A commit that lands between planning
+   * and execution (here: deleting the current best hit) must not leak into the planned search.
+   */
+  @Test
+  void aPlannedSearchKeepsTheVersionItPlannedAgainst() throws Exception {
+    String table = "dist_fts_pinned";
+    spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");
+    insertTextRows(table, 6);
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
+
+    String querySql =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> plannedTopK = spark.sql(querySql).collectAsList();
+    assertEquals(3, plannedTopK.size(), "the fixture must have at least three hits");
+
+    // Plan against the version the namespace path just answered from.
+    LanceSparkReadOptions readOptions = LanceSparkReadOptions.from(locationOf(table));
+    Map<String, String> initialStorageOptions = Collections.singletonMap("aws_region", "us-east-1");
+    StructType outputSchema =
+        new StructType().add("id", DataTypes.IntegerType).add("_score", DataTypes.FloatType);
+    FullTextQuery.MatchQuery match =
+        (FullTextQuery.MatchQuery) FullTextQuery.match("alpha beta", "body");
+    LanceDistributedFtsScan scan =
+        new LanceDistributedFtsScan(outputSchema, readOptions, initialStorageOptions, match, 3);
+
+    long plannedVersion;
+    try (Dataset dataset =
+        Utils.openDatasetBuilder(readOptions)
+            .initialStorageOptions(initialStorageOptions)
+            .build()) {
+      plannedVersion = dataset.getVersion().getId();
+    }
+    InputPartition[] partitions = scan.planInputPartitions();
+    assertTrue(partitions.length > 0, "the indexed table must plan at least one segment task");
+    for (InputPartition partition : partitions) {
+      LanceDistributedFtsInputPartition ftsPartition =
+          (LanceDistributedFtsInputPartition) partition;
+      LanceRef pinnedRef = ftsPartition.getReadOptions().getRef();
+      assertNotNull(pinnedRef, "the planned task must carry a pinned ref");
+      assertTrue(
+          pinnedRef.getVersionNumber().isPresent(),
+          "every task must be pinned to the version the planning read");
+      assertEquals(
+          plannedVersion,
+          pinnedRef.getVersionNumber().get().longValue(),
+          "every task must open the snapshot the planning read");
+      assertEquals(
+          initialStorageOptions,
+          ftsPartition.getInitialStorageOptions(),
+          "the driver's storage options must ride along instead of being resolved again");
+    }
+
+    // A concurrent commit that removes the current best hit from a planned fragment.
+    int removed = plannedTopK.get(0).getInt(0);
+    try (Dataset dataset =
+        Utils.openDatasetBuilder(readOptions)
+            .initialStorageOptions(initialStorageOptions)
+            .build()) {
+      dataset.delete("id = " + removed);
+    }
+
+    List<Row> plannedRows = readPartitions(scan, partitions, 3);
+    assertEquals(plannedTopK, plannedRows, "the planned search must ignore the later commit");
+    assertTrue(
+        plannedRows.stream().anyMatch(row -> row.getInt(0) == removed),
+        "the deleted row must still be returned by a plan made before the delete");
+
+    // A plan made after the commit does move with it, which is what makes the check above
+    // meaningful instead of a no-op.
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> afterCommitBaseline = spark.sql(querySql).collectAsList();
+    assertFalse(
+        plannedTopK.equals(afterCommitBaseline),
+        "the delete must change the top-k: " + afterCommitBaseline);
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    LanceDistributedFtsScan replanned =
+        new LanceDistributedFtsScan(outputSchema, readOptions, initialStorageOptions, match, 3);
+    assertEquals(
+        afterCommitBaseline,
+        readPartitions(replanned, replanned.planInputPartitions(), 3),
+        "a fresh plan must read the committed version");
+  }
+
+  @Test
+  void distributedFtsReturnsTheSelectedRowId() {
+    String table = "dist_fts_rowid";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_rowid`, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+    assertFalse(baseline.isEmpty(), "the namespace path should return hits");
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+    assertTrue(
+        plan.contains("LanceDistributedFtsScan"),
+        "a rowid projection must keep the distributed plan:\n" + plan);
+    List<Row> distributed = spark.sql(query).collectAsList();
+
+    assertEquals(baseline.size(), distributed.size(), "same number of rows");
+    for (int i = 0; i < baseline.size(); i++) {
+      assertEquals(baseline.get(i).getInt(0), distributed.get(i).getInt(0), "row " + i);
+      assertEquals(baseline.get(i).getLong(1), distributed.get(i).getLong(1), "rowid " + i);
+      assertEquals(
+          baseline.get(i).getFloat(2), distributed.get(i).getFloat(2), 1e-6f, "score " + i);
+    }
+  }
+
   @Test
   void aPartialIndexIsRejected() throws Exception {
     String uri = tempDir.resolve("partial_fts.lance").toUri().toString();
@@ -477,7 +654,8 @@ public abstract class BaseDistributedFtsSearchTest {
     LanceSparkReadOptions readOptions = LanceSparkReadOptions.from(uri);
     FullTextQuery.MatchQuery query =
         (FullTextQuery.MatchQuery) FullTextQuery.match("alpha", "body");
-    LanceDistributedFtsScan scan = new LanceDistributedFtsScan(outputSchema, readOptions, query, 3);
+    LanceDistributedFtsScan scan =
+        new LanceDistributedFtsScan(outputSchema, readOptions, Collections.emptyMap(), query, 3);
 
     IllegalArgumentException error =
         assertThrows(IllegalArgumentException.class, scan::planInputPartitions);

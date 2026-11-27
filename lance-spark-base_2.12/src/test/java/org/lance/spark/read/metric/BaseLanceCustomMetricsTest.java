@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -309,5 +310,53 @@ public abstract class BaseLanceCustomMetricsTest {
         defNames,
         taskNames,
         "Task metric names must match definition names for Spark to aggregate");
+  }
+
+  @Test
+  void testPlainTrackerDeclaresNoLeaseMetrics() {
+    // The plain read path holds no dataset lease, so it must not report counters the read scan
+    // does not declare: Spark would drop those values silently and the declaration guard would
+    // stop catching name drift.
+    Set<String> names = new HashSet<>();
+    for (CustomTaskMetric metric : new LanceReadMetricsTracker().currentMetricsValues()) {
+      names.add(metric.name());
+    }
+    assertEquals(14, names.size());
+    assertFalse(
+        names.contains(LanceCustomMetrics.NUM_DATASET_OPENS),
+        "plain read must not report numDatasetOpens");
+    assertFalse(
+        names.contains(LanceCustomMetrics.NUM_DATASET_LEASE_HITS),
+        "plain read must not report numDatasetLeaseHits");
+  }
+
+  @Test
+  void testLeaseAwareTrackerReportsTheLeaseCounters() {
+    // The distributed search reader acquires a lease, so its tracker reports the two extra
+    // counters. Every name it reports must be declared by the search scan node.
+    LanceReadMetricsTracker tracker = new LanceReadMetricsTracker(true);
+    CustomTaskMetric[] values = tracker.currentMetricsValues();
+    assertEquals(16, values.length);
+
+    Set<String> declared = new HashSet<>();
+    for (CustomMetric definition : LanceCustomMetrics.distributedSearchMetrics()) {
+      declared.add(definition.name());
+    }
+    for (CustomTaskMetric metric : values) {
+      assertTrue(
+          declared.contains(metric.name()),
+          "search task reports '"
+              + metric.name()
+              + "', which supportedCustomMetrics() does not declare");
+    }
+
+    tracker.addDatasetLease(true, false);
+    tracker.addDatasetLease(false, true);
+    tracker.addDatasetLease(false, true);
+    Map<String, Long> snapshot = metricValues(tracker);
+    assertEquals(Long.valueOf(1L), snapshot.get(LanceCustomMetrics.NUM_DATASET_OPENS));
+    assertEquals(Long.valueOf(2L), snapshot.get(LanceCustomMetrics.NUM_DATASET_LEASE_HITS));
+    assertEquals(1L, tracker.getNumDatasetOpens());
+    assertEquals(2L, tracker.getNumDatasetLeaseHits());
   }
 }

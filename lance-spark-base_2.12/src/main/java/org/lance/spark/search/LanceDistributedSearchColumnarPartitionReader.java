@@ -80,7 +80,7 @@ public class LanceDistributedSearchColumnarPartitionReader
 
   private final LanceDistributedSearchInputPartition partition;
   private final LanceBatchChunkPlan chunkPlan;
-  private final LanceReadMetricsTracker metricsTracker = new LanceReadMetricsTracker();
+  private final LanceReadMetricsTracker metricsTracker = new LanceReadMetricsTracker(true);
   private final LanceBatchChunkMetrics batchMetrics = new LanceBatchChunkMetrics();
   private final CustomTaskMetric[] taskMetrics;
 

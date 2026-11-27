@@ -19,6 +19,17 @@ import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.metric.CustomMetric;
+import org.apache.spark.sql.connector.metric.CustomTaskMetric;
+import org.apache.spark.sql.connector.read.Batch;
+import org.apache.spark.sql.connector.read.InputPartition;
+import org.apache.spark.sql.connector.read.PartitionReader;
+import org.apache.spark.sql.connector.read.PartitionReaderFactory;
+import org.apache.spark.sql.connector.read.Scan;
+import org.apache.spark.sql.execution.SparkPlan;
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec;
+import org.apache.spark.sql.execution.adaptive.QueryStageExec;
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec;
+import org.apache.spark.sql.vectorized.ColumnarBatch;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,12 +38,16 @@ import scala.collection.JavaConverters;
 
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public abstract class BaseLanceReadMetricsIntegrationTest {
@@ -305,5 +320,75 @@ public abstract class BaseLanceReadMetricsIntegrationTest {
     assertTrue(
         metrics.getOrDefault(LanceCustomMetrics.NUM_INDEX_COMPARISONS, 0L) >= 0,
         "numIndexComparisons should be >= 0 for COUNT(*)");
+  }
+
+  /**
+   * The plain read scan declares exactly the 14 read-path metrics (no dataset-lease counters), and
+   * the reader it creates reports exactly that set. Spark builds the SQL tab's custom-metric
+   * columns from {@code supportedCustomMetrics()} and drops a task value whose name is missing
+   * there, so a reader that reported more would be silently invisible rather than fail.
+   */
+  @Test
+  void testPlainSelectDeclaresAndReportsOnlyTheReadMetrics() throws Exception {
+    Dataset<Row> result = spark.sql(String.format("SELECT * FROM %s", fullTable));
+    result.collectAsList();
+
+    BatchScanExec scanExec = findBatchScan(result.queryExecution().executedPlan());
+    assertNotNull(scanExec, "plain SELECT must plan a BatchScanExec");
+    Scan scan = scanExec.scan();
+    Set<String> declared = metricNames(scan.supportedCustomMetrics());
+    assertEquals(14, declared.size(), "plain SELECT scan node declares 14 read metrics");
+    assertFalse(
+        declared.contains(LanceCustomMetrics.NUM_DATASET_OPENS),
+        "plain SELECT must not declare numDatasetOpens");
+    assertFalse(
+        declared.contains(LanceCustomMetrics.NUM_DATASET_LEASE_HITS),
+        "plain SELECT must not declare numDatasetLeaseHits");
+
+    Batch batch = (Batch) scan;
+    InputPartition[] partitions = batch.planInputPartitions();
+    assertTrue(partitions.length > 0, "plain scan must plan at least one partition");
+    PartitionReaderFactory readerFactory = batch.createReaderFactory();
+    PartitionReader<ColumnarBatch> reader = readerFactory.createColumnarReader(partitions[0]);
+    try {
+      assertEquals(declared, taskMetricNames(reader.currentMetricsValues()));
+    } finally {
+      reader.close();
+    }
+  }
+
+  private static BatchScanExec findBatchScan(SparkPlan plan) {
+    if (plan instanceof BatchScanExec) {
+      return (BatchScanExec) plan;
+    }
+    if (plan instanceof AdaptiveSparkPlanExec) {
+      return findBatchScan(((AdaptiveSparkPlanExec) plan).executedPlan());
+    }
+    if (plan instanceof QueryStageExec) {
+      return findBatchScan(((QueryStageExec) plan).plan());
+    }
+    for (SparkPlan child : JavaConverters.seqAsJavaList(plan.children())) {
+      BatchScanExec found = findBatchScan(child);
+      if (found != null) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  private static Set<String> metricNames(CustomMetric[] metrics) {
+    Set<String> names = new HashSet<>();
+    for (CustomMetric metric : metrics) {
+      names.add(metric.name());
+    }
+    return names;
+  }
+
+  private static Set<String> taskMetricNames(CustomTaskMetric[] metrics) {
+    Set<String> names = new HashSet<>();
+    for (CustomTaskMetric metric : metrics) {
+      names.add(metric.name());
+    }
+    return names;
   }
 }

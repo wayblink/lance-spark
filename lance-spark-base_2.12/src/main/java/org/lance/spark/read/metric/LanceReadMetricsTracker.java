@@ -17,7 +17,10 @@ import org.lance.ipc.ScanStats;
 
 import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
+import java.util.function.LongSupplier;
 
 /**
  * Accumulates read-path metrics on the executor side. Thread-confined (one instance per
@@ -28,6 +31,13 @@ import java.util.Optional;
  * <p>The {@link CustomTaskMetric} array and per-metric instances are allocated once per tracker
  * (not per call): each {@code value()} invocation reads the current long field directly, so {@code
  * currentMetricsValues()} is allocation-free on the hot path.
+ *
+ * <p>The dataset-lease counters ({@code numDatasetOpens}, {@code numDatasetLeaseHits}) belong only
+ * to a lease-aware reader. Spark builds the scan node's metric columns from {@code
+ * Scan.supportedCustomMetrics()}, so a tracker that reported a name its scan did not declare would
+ * either be dropped or fail the task; the plain read path holds no lease and therefore declares the
+ * 14 read-path metrics, while the distributed search reader declares those plus the two lease
+ * counters.
  */
 public class LanceReadMetricsTracker {
   private long numFragmentsScanned;
@@ -47,185 +57,55 @@ public class LanceReadMetricsTracker {
   private long scannerCreateTimeNs;
   private long batchLoadTimeNs;
 
-  private final CustomTaskMetric[] taskMetrics =
-      new CustomTaskMetric[] {
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_FRAGMENTS_SCANNED;
-          }
+  private final CustomTaskMetric[] taskMetrics;
 
-          @Override
-          public long value() {
-            return numFragmentsScanned;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_BATCHES_LOADED;
-          }
+  /** Plain read path: it holds no dataset lease, so the lease counters are not declared. */
+  public LanceReadMetricsTracker() {
+    this(false);
+  }
 
-          @Override
-          public long value() {
-            return numBatchesLoaded;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_ROWS_SCANNED;
-          }
+  /**
+   * @param leaseAware true for a reader that acquires a dataset lease and reports {@code
+   *     numDatasetOpens} / {@code numDatasetLeaseHits}; false for the plain read path, whose scan
+   *     declares only the 14 read-path metrics.
+   */
+  public LanceReadMetricsTracker(boolean leaseAware) {
+    List<CustomTaskMetric> metrics = new ArrayList<>(leaseAware ? 16 : 14);
+    metrics.add(metric(LanceCustomMetrics.NUM_FRAGMENTS_SCANNED, () -> numFragmentsScanned));
+    metrics.add(metric(LanceCustomMetrics.NUM_BATCHES_LOADED, () -> numBatchesLoaded));
+    metrics.add(metric(LanceCustomMetrics.NUM_ROWS_SCANNED, () -> numRowsScanned));
+    metrics.add(metric(LanceCustomMetrics.NUM_IOPS, () -> numIops));
+    metrics.add(metric(LanceCustomMetrics.NUM_REQUESTS, () -> numRequests));
+    metrics.add(metric(LanceCustomMetrics.NUM_BYTES_READ, () -> numBytesRead));
+    metrics.add(metric(LanceCustomMetrics.NUM_INDICES_LOADED, () -> numIndicesLoaded));
+    metrics.add(metric(LanceCustomMetrics.NUM_PARTS_LOADED, () -> numPartsLoaded));
+    metrics.add(metric(LanceCustomMetrics.NUM_INDEX_COMPARISONS, () -> numIndexComparisons));
+    metrics.add(metric(LanceCustomMetrics.NUM_INDEX_CACHE_HITS, () -> numIndexCacheHits));
+    metrics.add(metric(LanceCustomMetrics.NUM_INDEX_CACHE_MISSES, () -> numIndexCacheMisses));
+    metrics.add(metric(LanceCustomMetrics.DATASET_OPEN_TIME_NS, () -> datasetOpenTimeNs));
+    if (leaseAware) {
+      metrics.add(metric(LanceCustomMetrics.NUM_DATASET_OPENS, () -> numDatasetOpens));
+      metrics.add(metric(LanceCustomMetrics.NUM_DATASET_LEASE_HITS, () -> numDatasetLeaseHits));
+    }
+    metrics.add(metric(LanceCustomMetrics.SCANNER_CREATE_TIME_NS, () -> scannerCreateTimeNs));
+    metrics.add(metric(LanceCustomMetrics.BATCH_LOAD_TIME_NS, () -> batchLoadTimeNs));
+    this.taskMetrics = metrics.toArray(new CustomTaskMetric[0]);
+  }
 
-          @Override
-          public long value() {
-            return numRowsScanned;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_IOPS;
-          }
+  /** One live view: {@code value()} reads the tracker field on every poll. */
+  private static CustomTaskMetric metric(String metricName, LongSupplier valueSupplier) {
+    return new CustomTaskMetric() {
+      @Override
+      public String name() {
+        return metricName;
+      }
 
-          @Override
-          public long value() {
-            return numIops;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_REQUESTS;
-          }
-
-          @Override
-          public long value() {
-            return numRequests;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_BYTES_READ;
-          }
-
-          @Override
-          public long value() {
-            return numBytesRead;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_INDICES_LOADED;
-          }
-
-          @Override
-          public long value() {
-            return numIndicesLoaded;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_PARTS_LOADED;
-          }
-
-          @Override
-          public long value() {
-            return numPartsLoaded;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_INDEX_COMPARISONS;
-          }
-
-          @Override
-          public long value() {
-            return numIndexComparisons;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_INDEX_CACHE_HITS;
-          }
-
-          @Override
-          public long value() {
-            return numIndexCacheHits;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_INDEX_CACHE_MISSES;
-          }
-
-          @Override
-          public long value() {
-            return numIndexCacheMisses;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.DATASET_OPEN_TIME_NS;
-          }
-
-          @Override
-          public long value() {
-            return datasetOpenTimeNs;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_DATASET_OPENS;
-          }
-
-          @Override
-          public long value() {
-            return numDatasetOpens;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_DATASET_LEASE_HITS;
-          }
-
-          @Override
-          public long value() {
-            return numDatasetLeaseHits;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.SCANNER_CREATE_TIME_NS;
-          }
-
-          @Override
-          public long value() {
-            return scannerCreateTimeNs;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.BATCH_LOAD_TIME_NS;
-          }
-
-          @Override
-          public long value() {
-            return batchLoadTimeNs;
-          }
-        },
-      };
+      @Override
+      public long value() {
+        return valueSupplier.getAsLong();
+      }
+    };
+  }
 
   public void addNumFragmentsScanned(long n) {
     numFragmentsScanned += n;

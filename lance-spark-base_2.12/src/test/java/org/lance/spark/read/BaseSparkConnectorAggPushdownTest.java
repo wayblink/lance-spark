@@ -166,11 +166,22 @@ public abstract class BaseSparkConnectorAggPushdownTest {
     assertEquals(
         "{\"n\":0}", lanceDataset.filter("id < 0").selectExpr("count(name) AS n").toJSON().first());
 
-    Dataset<Row> residualCount = lanceDataset.filter("length(name) = 1").selectExpr("count(name)");
+    // Division is not a strict-equivalent predicate, so the filter stays in Spark and the
+    // aggregation must not be pushed. Every row matches, so the count is unchanged.
+    Dataset<Row> residualCount = lanceDataset.filter("id / 2 > 0").selectExpr("count(name)");
     String residualPlan =
         residualCount.queryExecution().explainString(ExplainMode.fromString("formatted"));
     assertTrue(residualPlan.contains("pushedAggregation: Optional.empty"), residualPlan);
     assertEquals(3L, residualCount.first().getLong(0));
+
+    // length() is a strict-equivalent pushed filter (char_length) since #3263, so no residual
+    // predicate remains and COUNT(column) stays pushed down; the answer must not change.
+    Dataset<Row> lengthCount = lanceDataset.filter("length(name) = 1").selectExpr("count(name)");
+    String lengthPlan =
+        lengthCount.queryExecution().explainString(ExplainMode.fromString("formatted"));
+    assertTrue(lengthPlan.contains("pushedAggregation: Optional["), lengthPlan);
+    assertTrue(lengthPlan.contains("char_length(name)"), lengthPlan);
+    assertEquals(3L, lengthCount.first().getLong(0));
 
     String emptyTable = "lance.default.count_column_empty_dataset";
     lanceDataset.limit(0).writeTo(emptyTable).create();

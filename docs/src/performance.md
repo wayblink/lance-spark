@@ -163,6 +163,12 @@ Lance Spark reports per-task custom metrics on the Spark UI Scan node, viewable 
 physical plan. These are useful for diagnosing read-path performance — pruning effectiveness, JNI
 overhead, and where time is being spent.
 
+A plain table read declares the 14 metrics in the table below. The two dataset-lease counters
+(`numDatasetOpens`, `numDatasetLeaseHits`) are declared only by the distributed search scan, whose
+tasks can hold a lease; a plain `SELECT` scan node has no such columns. The distinction matters
+because Spark builds the scan node's custom-metric columns from `Scan.supportedCustomMetrics()`: a
+task value whose name is not declared there is dropped from the SQL tab instead of being shown.
+
 Naming conventions:
 
 - Counters use the `num*` prefix.
@@ -259,7 +265,9 @@ reading — can show zeros even though it did the work.
 
 A distributed search opens the dataset in every task and reads the fragment list and the vector
 index metadata in every planning pass. Both are version-fixed, so a later task or query on the same
-version reuses them. Three counters make the effect visible:
+version reuses them. Three counters make the effect visible (both lease counters are declared on
+the distributed search scan node only; a plain `SELECT` reports the 14 read-path metrics and no
+lease columns):
 
 - `numDatasetOpens` is the number of datasets the task had to open. Without the lease it equals the
   number of search tasks; with it, one task per executor opens and the rest report

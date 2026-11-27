@@ -629,7 +629,9 @@ public class LanceScanBuilder
     if (match.getColumn() == null || match.getColumn().isEmpty()) {
       return false;
     }
-    if (match.getFuzziness().isPresent()) {
+    // fuzziness=0 disables expansion, so the literal query tokens are the whole vocabulary and
+    // the corpus statistics computed from the query text stay consistent with the scan.
+    if (match.getFuzziness().isPresent() && match.getFuzziness().get() > 0) {
       return false;
     }
     if (pushedAggregation.isPresent() || hasResidualPredicates) {

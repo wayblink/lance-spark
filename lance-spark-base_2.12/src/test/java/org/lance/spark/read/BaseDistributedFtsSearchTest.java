@@ -193,6 +193,34 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   @Test
+  void fuzzinessZeroSelectsTheDistributedPlan() {
+    String table = "dist_fts_nofuzz";
+    createTextTable(table);
+    // The standard benchmark harness passes `fuzziness=0`; it disables expansion, so the plan
+    // must still be the segment-parallel one.
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta', 'fuzziness=0')"
+            + " ORDER BY `_score` DESC LIMIT 2";
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "true");
+    String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+    assertTrue(
+        plan.contains("LanceDistributedFtsScan"),
+        "fuzziness=0 must keep the distributed plan:\n" + plan);
+    List<Row> distributed = spark.sql(query).collectAsList();
+    assertEquals(baseline.size(), distributed.size());
+    for (int i = 0; i < baseline.size(); i++) {
+      assertEquals(baseline.get(i).getInt(0), distributed.get(i).getInt(0));
+      assertEquals(baseline.get(i).getFloat(1), distributed.get(i).getFloat(1), 1e-6f);
+    }
+  }
+
+  @Test
   void aFilteredQueryKeepsTheNamespacePath() {
     String table = "dist_fts_filtered";
     createTextTable(table);

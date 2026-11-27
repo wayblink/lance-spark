@@ -173,6 +173,15 @@ default path if that matters.
 Planning costs are cached per dataset version on the driver: the segment coverage and the corpus
 statistics for a given query text are read or computed once per version.
 
+Once the statistics have been computed, the driver persists them next to the dataset under
+`<dataset-root>/_lance_spark/fts_stats/`, so a later driver or a restarted job serving the same
+query text at the same version reads them back instead of scanning the index dictionaries again.
+The entry is keyed by the dataset version, the query text and a fingerprint of the index segments;
+a new commit or an index rebuild invalidates it, and a missing, read-only or unsupported location
+falls back to the in-memory computation. A query text that was never computed still needs one
+native statistics pass. Set `spark.sql.lance.search.fts.stats.sidecar.enabled=false` to disable the
+persistence entirely.
+
 ## Known Limitations
 
 - **No local pushed ranked retrieval.** Local per-fragment scans score all matching rows before Spark applies `ORDER BY _score DESC LIMIT k`.

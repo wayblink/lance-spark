@@ -108,11 +108,13 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       }
 
       byte[] statistics =
-          FtsPlanCache.statistics(
+          FtsStatsCache.statistics(
               datasetUri,
+              dataset.uri(),
               version,
               column,
               queryText,
+              segmentsJson,
               () -> dataset.ftsCorpusStatistics(column, queryText));
       JsonNode segments = root.path("segments");
       List<InputPartition> partitions = new ArrayList<>(segments.size());

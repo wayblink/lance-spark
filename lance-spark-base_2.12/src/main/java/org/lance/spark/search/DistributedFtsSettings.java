@@ -15,19 +15,40 @@ package org.lance.spark.search;
 
 import org.apache.spark.sql.SparkSession;
 
-/** Reads the switch that moves full-text search from {@code queryTable} to Spark tasks. */
+/** Reads the switches that control how full-text search is planned and cached. */
 public final class DistributedFtsSettings {
   public static final String ENABLED_CONF = "spark.sql.lance.search.fts.distributed.enabled";
   public static final boolean DEFAULT_ENABLED = false;
 
+  /**
+   * Whether the driver may read and write the corpus statistics sidecar next to the dataset.
+   *
+   * <p>Disabling it keeps every query on the in-process cache and leaves the dataset untouched,
+   * which is the escape hatch for a table the driver must not write to.
+   */
+  public static final String SIDECAR_ENABLED_CONF =
+      "spark.sql.lance.search.fts.stats.sidecar.enabled";
+
+  public static final boolean DEFAULT_SIDECAR_ENABLED = true;
+
   private DistributedFtsSettings() {}
 
+  /** Whether a full-text query should run as one Spark task per FTS index segment. */
   public static boolean enabled() {
+    return booleanConf(ENABLED_CONF, DEFAULT_ENABLED);
+  }
+
+  /** Whether the corpus statistics may be persisted and reused through the sidecar. */
+  public static boolean sidecarEnabled() {
+    return booleanConf(SIDECAR_ENABLED_CONF, DEFAULT_SIDECAR_ENABLED);
+  }
+
+  private static boolean booleanConf(String key, boolean defaultValue) {
     try {
       return Boolean.parseBoolean(
-          SparkSession.active().conf().get(ENABLED_CONF, String.valueOf(DEFAULT_ENABLED)).trim());
+          SparkSession.active().conf().get(key, String.valueOf(defaultValue)).trim());
     } catch (RuntimeException e) {
-      return DEFAULT_ENABLED;
+      return defaultValue;
     }
   }
 }

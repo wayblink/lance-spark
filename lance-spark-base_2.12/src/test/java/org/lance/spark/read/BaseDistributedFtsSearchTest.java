@@ -22,6 +22,8 @@ import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.FullTextQuery;
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.search.DistributedFtsSettings;
+import org.lance.spark.search.FtsStatsTestSupport;
 import org.lance.spark.search.LanceDistributedFtsScan;
 
 import org.apache.arrow.c.ArrowArrayStream;
@@ -293,6 +295,83 @@ public abstract class BaseDistributedFtsSearchTest {
       assertEquals(baseline.get(i).getInt(0), distributed.get(i).getInt(0), "row " + i);
       assertEquals(
           baseline.get(i).getFloat(1), distributed.get(i).getFloat(1), 1e-6f, "score " + i);
+    }
+  }
+
+  @Test
+  void theSidecarServesTheStatisticsToANewPlanningInstance() {
+    String table = "dist_fts_sidecar";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+    assertFalse(baseline.isEmpty(), "the namespace path should return hits");
+
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+
+      FtsStatsTestSupport.reset();
+      List<Row> first = spark.sql(query).collectAsList();
+      FtsStatsTestSupport.Snapshot written = FtsStatsTestSupport.snapshot();
+      assertEquals(1, written.nativeLoads, "one native scan computes the statistics");
+      assertTrue(written.sidecarWrites >= 1, "the statistics must be persisted");
+
+      // A new driver: the in-memory plan cache is empty, the sidecar file is still there.
+      FtsStatsTestSupport.reset();
+      List<Row> second = spark.sql(query).collectAsList();
+      FtsStatsTestSupport.Snapshot reread = FtsStatsTestSupport.snapshot();
+      assertEquals(0, reread.nativeLoads, "the sidecar must replace the native statistics scan");
+      assertTrue(reread.sidecarHits >= 1, "the new plan must read the sidecar entry");
+
+      assertScoresMatch(baseline, first);
+      assertScoresMatch(baseline, second);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void aDisabledSidecarStillAnswersTheQuery() {
+    String table = "dist_fts_sidecar_off";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "false");
+      FtsStatsTestSupport.reset();
+
+      List<Row> rows = spark.sql(query).collectAsList();
+
+      FtsStatsTestSupport.Snapshot snapshot = FtsStatsTestSupport.snapshot();
+      assertEquals(1, snapshot.nativeLoads, "statistics are still computed in memory");
+      assertEquals(0, snapshot.sidecarMisses, "a disabled sidecar does not touch the store");
+      assertEquals(0, snapshot.sidecarWrites, "a disabled sidecar does not write");
+      assertScoresMatch(baseline, rows);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /** Compares the {@code (id, _score)} rows of the namespace and the distributed plan. */
+  private static void assertScoresMatch(List<Row> expected, List<Row> actual) {
+    assertEquals(expected.size(), actual.size(), "same number of rows");
+    for (int i = 0; i < expected.size(); i++) {
+      assertEquals(expected.get(i).getInt(0), actual.get(i).getInt(0), "row " + i);
+      assertEquals(expected.get(i).getFloat(1), actual.get(i).getFloat(1), 1e-6f, "score " + i);
     }
   }
 

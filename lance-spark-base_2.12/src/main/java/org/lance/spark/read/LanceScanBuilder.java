@@ -23,6 +23,7 @@ import org.lance.index.IndexDescription;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.ipc.ColumnOrdering;
+import org.lance.ipc.FullTextQuery;
 import org.lance.memwal.ShardingField;
 import org.lance.memwal.ShardingSpec;
 import org.lance.schema.LanceField;
@@ -32,6 +33,8 @@ import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.internal.ArrowBatchAdapter;
+import org.lance.spark.search.DistributedFtsSettings;
+import org.lance.spark.search.LanceDistributedFtsScan;
 import org.lance.spark.search.LanceSearchQuery;
 import org.lance.spark.search.LanceSearchScan;
 import org.lance.spark.sharding.SparkLanceShardingUtils;
@@ -107,6 +110,9 @@ public class LanceScanBuilder
   // pushPredicates because Spark pushes filters before those operators.
   private boolean hasResidualPredicates = false;
   private Optional<Integer> limit = Optional.empty();
+  // Top-N bound recorded for the segment-parallel FTS plan; Spark keeps the global Sort and
+  // Limit above the scan, so this only bounds each segment task.
+  private Optional<Integer> distributedFtsLimit = Optional.empty();
   private Optional<Integer> offset = Optional.empty();
   private Optional<List<ColumnOrdering>> topNSortOrders = Optional.empty();
   private Optional<Aggregation> pushedAggregation = Optional.empty();
@@ -218,6 +224,15 @@ public class LanceScanBuilder
       // partition). A full-text query without a namespace, or against a catalog-only namespace such
       // as Glue that does not implement queryTable, falls through to the local per-fragment scan
       // below. COUNT(*) is excluded because countTableRows has no full-text field.
+      if (isDistributedFtsCandidate() && distributedFtsLimit.isPresent()) {
+        int searchLimit = distributedFtsLimit.get() + (offset.isPresent() ? offset.get() : 0);
+        return new LanceDistributedFtsScan(
+            schema,
+            readOptions,
+            (FullTextQuery.MatchQuery) readOptions.getFullTextQuery(),
+            searchLimit);
+      }
+
       if (shouldNamespaceFtsScan()) {
         return buildNamespaceFtsScan();
       }
@@ -597,6 +612,35 @@ public class LanceScanBuilder
     }
   }
 
+  /**
+   * Whether this full-text query should run as one Spark task per FTS index segment.
+   *
+   * <p>Restricted to a simple match query whose column is set and whose fuzziness is unset: the
+   * driver computes corpus statistics from the query text, so fuzzy expansion would need the
+   * vocabulary before it could ship statistics. A residual predicate, an aggregation or an
+   * unbounded result disables the per-segment top-k bound this plan relies on, and so does a moving
+   * ref.
+   */
+  private boolean isDistributedFtsCandidate() {
+    if (!(readOptions.getFullTextQuery() instanceof FullTextQuery.MatchQuery)) {
+      return false;
+    }
+    FullTextQuery.MatchQuery match = (FullTextQuery.MatchQuery) readOptions.getFullTextQuery();
+    if (match.getColumn() == null || match.getColumn().isEmpty()) {
+      return false;
+    }
+    if (match.getFuzziness().isPresent()) {
+      return false;
+    }
+    if (pushedAggregation.isPresent() || hasResidualPredicates) {
+      return false;
+    }
+    if (readOptions.getRef() != null && readOptions.getRef().isBranchOrTag()) {
+      return false;
+    }
+    return DistributedFtsSettings.enabled();
+  }
+
   boolean shouldNamespaceFtsScan() {
     LanceRef ref = readOptions.getRef();
     if (ref != null && ref.isBranchOrTag()) {
@@ -702,6 +746,11 @@ public class LanceScanBuilder
     if (hasResidualPredicates) {
       return false;
     }
+    if (isDistributedFtsCandidate()) {
+      // The distributed FTS plan returns each segment's top-k and lets Spark keep the global
+      // Limit above the scan, so it must not claim the limit here.
+      return false;
+    }
     this.limit = Optional.of(limit);
     return true;
   }
@@ -735,6 +784,15 @@ public class LanceScanBuilder
       return false;
     }
     if (readOptions.getFullTextQuery() != null) {
+      if (isDistributedFtsCandidate()
+          && orders.length == 1
+          && orders[0].expression() instanceof FieldReference
+          && ((FieldReference) orders[0].expression()).fieldNames()[0].equals(LanceConstant.SCORE)
+          && orders[0].direction() == SortDirection.DESCENDING) {
+        // Keep Spark's global Sort and Limit: each segment task only needs to emit its own top-k.
+        distributedFtsLimit = Optional.of(limit);
+        return false;
+      }
       if (orders.length != 1
           || !(orders[0].expression() instanceof FieldReference)
           || !((FieldReference) orders[0].expression()).fieldNames()[0].equals(LanceConstant.SCORE)

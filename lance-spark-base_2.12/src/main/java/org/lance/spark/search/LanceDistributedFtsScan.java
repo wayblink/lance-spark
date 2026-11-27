@@ -1,0 +1,157 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.lance.spark.search;
+
+import org.lance.Dataset;
+import org.lance.ipc.FullTextQuery;
+import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.utils.Utils;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.spark.sql.connector.read.Batch;
+import org.apache.spark.sql.connector.read.InputPartition;
+import org.apache.spark.sql.connector.read.PartitionReaderFactory;
+import org.apache.spark.sql.connector.read.Scan;
+import org.apache.spark.sql.types.StructField;
+import org.apache.spark.sql.types.StructType;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Runs a full-text match as one Spark task per FTS index segment.
+ *
+ * <p>The namespace {@code queryTable} path answers a text query in a single task, which leaves the
+ * work sequential and gives the executor's index cache one open per segment to pay for. This scan
+ * plans one partition per committed segment, hands each task the fragment scope and the corpus-wide
+ * statistics the driver computed once, and lets Spark merge the per-segment top-k. The scores are
+ * therefore identical to a scan over the whole index.
+ */
+public class LanceDistributedFtsScan implements Scan, Batch {
+  private static final long serialVersionUID = -2982129340073669543L;
+  private static final ObjectMapper MAPPER = new ObjectMapper();
+
+  private final StructType schema;
+  private final LanceSparkReadOptions readOptions;
+  private final String fullTextQueryJson;
+  private final String column;
+  private final String queryText;
+  private final int limit;
+  private final List<String> outputColumns;
+
+  public LanceDistributedFtsScan(
+      StructType schema,
+      LanceSparkReadOptions readOptions,
+      FullTextQuery.MatchQuery query,
+      int limit) {
+    this.schema = schema;
+    this.readOptions = readOptions;
+    this.fullTextQueryJson = org.lance.spark.utils.FullTextQueryUtils.fullTextQueryToString(query);
+    this.column = query.getColumn();
+    this.queryText = query.getQueryText();
+    this.limit = limit;
+    this.outputColumns = outputColumns(schema);
+  }
+
+  @Override
+  public StructType readSchema() {
+    return schema;
+  }
+
+  @Override
+  public String description() {
+    return "LanceDistributedFtsScan(column=" + column + ", segments=" + "planned" + ")";
+  }
+
+  @Override
+  public Batch toBatch() {
+    return this;
+  }
+
+  @Override
+  public InputPartition[] planInputPartitions() {
+    try (Dataset dataset = Utils.openDatasetBuilder(readOptions).build()) {
+      JsonNode root = MAPPER.readTree(dataset.ftsIndexSegments(column));
+      int totalFragments = root.path("totalFragments").asInt();
+      int coveredFragments = root.path("coveredFragments").asInt();
+      if (totalFragments == 0 || coveredFragments != totalFragments) {
+        throw new IllegalArgumentException(
+            "Distributed full-text search needs the FTS index to cover every fragment of the table"
+                + " (covered "
+                + coveredFragments
+                + " of "
+                + totalFragments
+                + "); rebuild the index or disable "
+                + DistributedFtsSettings.ENABLED_CONF
+                + " to use the namespace queryTable path");
+      }
+
+      byte[] statistics = dataset.ftsCorpusStatistics(column, queryText);
+      JsonNode segments = root.path("segments");
+      List<InputPartition> partitions = new ArrayList<>(segments.size());
+      for (JsonNode segment : segments) {
+        List<Integer> fragments = new ArrayList<>();
+        for (JsonNode fragmentId : segment.path("fragments")) {
+          fragments.add(fragmentId.asInt());
+        }
+        partitions.add(
+            new LanceDistributedFtsInputPartition(
+                schema,
+                readOptions,
+                fullTextQueryJson,
+                UUID.fromString(segment.path("uuid").asText()),
+                fragments,
+                statistics,
+                limit,
+                outputColumns));
+      }
+      if (partitions.isEmpty()) {
+        throw new IllegalArgumentException(
+            "Distributed full-text search found no FTS index segments for column '" + column + "'");
+      }
+      return partitions.toArray(new InputPartition[0]);
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to parse the FTS index description", e);
+    }
+  }
+
+  @Override
+  public PartitionReaderFactory createReaderFactory() {
+    return new LanceDistributedFtsPartitionReaderFactory();
+  }
+
+  /**
+   * The columns the native scan must project: every output field except {@code _score}, which the
+   * scanner adds itself for a full-text query.
+   */
+  private static List<String> outputColumns(StructType schema) {
+    List<String> columns = new ArrayList<>(schema.fields().length);
+    for (StructField field : schema.fields()) {
+      if (!field.name().equals(LanceConstantName.SCORE)) {
+        columns.add(field.name());
+      }
+    }
+    return columns;
+  }
+
+  /** The metadata column the scanner fills with the BM25 score. */
+  private static final class LanceConstantName {
+    private static final String SCORE = "_score";
+
+    private LanceConstantName() {}
+  }
+}

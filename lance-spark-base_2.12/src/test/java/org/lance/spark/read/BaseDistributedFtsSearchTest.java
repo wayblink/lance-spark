@@ -172,6 +172,27 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   @Test
+  void aPhraseQueryKeepsTheNamespacePath() {
+    String table = "dist_fts_phrase";
+    createTextTable(table);
+    String query =
+        "SELECT id FROM "
+            + table
+            + " WHERE lance_match_phrase(body, 'alpha beta')"
+            + " ORDER BY `_score` DESC LIMIT 2";
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "true");
+    String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+    assertFalse(
+        plan.contains("LanceDistributedFtsScan"),
+        "only a simple match on one column is planned per segment:\n" + plan);
+    assertEquals(baseline, spark.sql(query).collectAsList());
+  }
+
+  @Test
   void aFilteredQueryKeepsTheNamespacePath() {
     String table = "dist_fts_filtered";
     createTextTable(table);

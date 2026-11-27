@@ -148,6 +148,31 @@ If the table has a stored column named `_score`, Spark resolves `_score` to that
 !!! warning "Rebuild existing FTS indexes when upgrading to Lance 14+"
     Lance 14 updated stop-word lists for English and other Latin-script languages. `OPTIMIZE INDEX` merges segments without re-tokenizing existing postings, so rebuild pre-14 FTS indexes with `ALTER TABLE ... CREATE INDEX <name> USING fts (...)` when stop-word filtering (`remove_stop_words = true`) is enabled.
 
+## Distributed execution
+
+A text query answers in one Spark task through the namespace `queryTable` path by default. Set
+`spark.sql.lance.search.fts.distributed.enabled=true` to plan one task per FTS index segment
+instead: the driver reads the segment coverage and computes the corpus statistics once, then each
+task searches only its own fragments and scores them with those statistics, so the merged result
+matches a whole-index scan.
+
+The distributed plan applies only when every condition holds; otherwise the query silently keeps
+the default path:
+
+- the predicate is `lance_match` with an explicit column and no `fuzziness`
+- the query has `ORDER BY _score DESC LIMIT k`, which bounds each task's local top-k
+- the FTS index covers every fragment of the table; a partial index fails planning instead of
+  ranking fewer rows
+- no other filter is pushed down, no aggregation is requested, and the read is not on a branch or
+  tag
+
+Scores and ordering are the same as the default path when scores do not tie. Tied scores are merged
+on `_score` alone, so which of the tied rows survives the global limit is not defined; keep the
+default path if that matters.
+
+Planning costs are cached per dataset version on the driver: the segment coverage and the corpus
+statistics for a given query text are read or computed once per version.
+
 ## Known Limitations
 
 - **No local pushed ranked retrieval.** Local per-fragment scans score all matching rows before Spark applies `ORDER BY _score DESC LIMIT k`.

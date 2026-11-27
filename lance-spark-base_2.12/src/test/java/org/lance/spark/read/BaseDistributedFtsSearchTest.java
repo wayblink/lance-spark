@@ -154,6 +154,103 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   @Test
+  void aFilteredQueryKeepsTheNamespacePath() {
+    String table = "dist_fts_filtered";
+    createTextTable(table);
+    String query =
+        "SELECT id FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') AND id > 0"
+            + " ORDER BY `_score` DESC LIMIT 2";
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "true");
+    String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+    assertFalse(
+        plan.contains("LanceDistributedFtsScan"),
+        "a pushed scalar filter must keep the namespace path:\n" + plan);
+    List<Row> rows = spark.sql(query).collectAsList();
+    assertEquals(baseline, rows);
+  }
+
+  @Test
+  void aNonScoreOrderKeepsTheNamespacePath() {
+    String table = "dist_fts_order";
+    createTextTable(table);
+    String query =
+        "SELECT id FROM " + table + " WHERE lance_match(body, 'alpha beta') ORDER BY id LIMIT 2";
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "true");
+    String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+    assertFalse(
+        plan.contains("LanceDistributedFtsScan"),
+        "only ORDER BY _score DESC bounds the per-segment top-k:\n" + plan);
+    assertEquals(baseline, spark.sql(query).collectAsList());
+  }
+
+  @Test
+  void distributedFtsMatchesTheNamespacePathOnALargerCorpus() {
+    String table = "dist_fts_large";
+    spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");
+    for (int id = 0; id < 20; id++) {
+      // Vary the beta frequency and the document length so every document has a distinct BM25
+      // score: the global merge sorts on the score alone, and tied rows could be ordered either
+      // way (tracked on the card).
+      String body = "alpha" + " beta".repeat(id % 4 + 1) + " x".repeat(id % 5);
+      spark.sql("INSERT INTO " + table + " VALUES (" + id + ", '" + body + "')");
+    }
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
+
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "true");
+    List<Row> distributed = spark.sql(query).collectAsList();
+
+    assertEquals(baseline.size(), distributed.size(), "same number of rows");
+    for (int i = 0; i < baseline.size(); i++) {
+      assertEquals(baseline.get(i).getInt(0), distributed.get(i).getInt(0), "row " + i);
+      assertEquals(
+          baseline.get(i).getFloat(1), distributed.get(i).getFloat(1), 1e-6f, "score " + i);
+    }
+  }
+
+  private void createTextTable(String table) {
+    spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");
+    List<String> docs =
+        java.util.Arrays.asList(
+            "alpha beta",
+            "alpha beta gamma",
+            "alpha beta gamma delta",
+            "alpha beta alpha",
+            "beta gamma",
+            "alpha delta epsilon");
+    for (int id = 0; id < docs.size(); id++) {
+      spark.sql("INSERT INTO " + table + " VALUES (" + id + ", '" + docs.get(id) + "')");
+    }
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
+  }
+
+  @Test
   void aPartialIndexIsRejected() throws Exception {
     String uri = tempDir.resolve("partial_fts.lance").toUri().toString();
     try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {

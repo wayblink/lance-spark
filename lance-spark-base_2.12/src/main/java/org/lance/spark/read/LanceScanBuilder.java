@@ -635,6 +635,11 @@ public class LanceScanBuilder
     if (pushedAggregation.isPresent() || hasResidualPredicates) {
       return false;
     }
+    if (pushedPredicates.length > 0) {
+      // A pushed scalar filter is applied by the fragment scan, not by the FTS scan options this
+      // plan builds; keep the namespace path rather than return unfiltered rows.
+      return false;
+    }
     if (readOptions.getRef() != null && readOptions.getRef().isBranchOrTag()) {
       return false;
     }

@@ -85,7 +85,12 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   @Override
   public InputPartition[] planInputPartitions() {
     try (Dataset dataset = Utils.openDatasetBuilder(readOptions).build()) {
-      JsonNode root = MAPPER.readTree(dataset.ftsIndexSegments(column));
+      String datasetUri = readOptions.getDatasetUri();
+      long version = dataset.getVersion().getId();
+      String segmentsJson =
+          FtsPlanCache.segments(
+              datasetUri, version, column, () -> dataset.ftsIndexSegments(column));
+      JsonNode root = MAPPER.readTree(segmentsJson);
       int totalFragments = root.path("totalFragments").asInt();
       int coveredFragments = root.path("coveredFragments").asInt();
       if (totalFragments == 0 || coveredFragments != totalFragments) {
@@ -100,7 +105,13 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                 + " to use the namespace queryTable path");
       }
 
-      byte[] statistics = dataset.ftsCorpusStatistics(column, queryText);
+      byte[] statistics =
+          FtsPlanCache.statistics(
+              datasetUri,
+              version,
+              column,
+              queryText,
+              () -> dataset.ftsCorpusStatistics(column, queryText));
       JsonNode segments = root.path("segments");
       List<InputPartition> partitions = new ArrayList<>(segments.size());
       for (JsonNode segment : segments) {

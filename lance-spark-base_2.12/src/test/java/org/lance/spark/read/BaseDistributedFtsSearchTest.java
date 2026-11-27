@@ -13,20 +13,48 @@
  */
 package org.lance.spark.read;
 
+import org.lance.Dataset;
+import org.lance.WriteParams;
+import org.lance.index.Index;
+import org.lance.index.IndexOptions;
+import org.lance.index.IndexParams;
+import org.lance.index.IndexType;
+import org.lance.index.scalar.ScalarIndexParams;
+import org.lance.ipc.FullTextQuery;
+import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.search.LanceDistributedFtsScan;
+
+import org.apache.arrow.c.ArrowArrayStream;
+import org.apache.arrow.c.Data;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -123,5 +151,82 @@ public abstract class BaseDistributedFtsSearchTest {
       assertEquals(
           baseline.get(i).getFloat(1), distributed.get(i).getFloat(1), 1e-6f, "score " + i);
     }
+  }
+
+  @Test
+  void aPartialIndexIsRejected() throws Exception {
+    String uri = tempDir.resolve("partial_fts.lance").toUri().toString();
+    try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      org.apache.arrow.vector.types.pojo.Schema arrowSchema =
+          new org.apache.arrow.vector.types.pojo.Schema(
+              java.util.Arrays.asList(
+                  Field.nullable("id", new ArrowType.Int(32, true)),
+                  Field.nullable("body", ArrowType.Utf8.INSTANCE)),
+              null);
+      List<String> docs =
+          java.util.Arrays.asList("alpha beta", "alpha gamma", "beta delta", "alpha epsilon");
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(arrowSchema, allocator)) {
+        IntVector ids = (IntVector) root.getVector("id");
+        VarCharVector body = (VarCharVector) root.getVector("body");
+        ids.allocateNew(docs.size());
+        body.allocateNew();
+        for (int i = 0; i < docs.size(); i++) {
+          ids.setSafe(i, i);
+          body.setSafe(i, docs.get(i).getBytes(StandardCharsets.UTF_8));
+        }
+        root.setRowCount(docs.size());
+        try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+          writer.start();
+          writer.writeBatch();
+          writer.end();
+        }
+      }
+
+      ScalarIndexParams scalarParams =
+          ScalarIndexParams.create(
+              "inverted",
+              "{\"base_tokenizer\":\"simple\",\"language\":\"English\",\"with_position\":true}");
+      IndexParams indexParams = IndexParams.builder().setScalarIndexParams(scalarParams).build();
+
+      try (ArrowStreamReader reader =
+              new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+          ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+        Data.exportArrayStream(allocator, reader, stream);
+        WriteParams writeParams =
+            new WriteParams.Builder()
+                .withMode(WriteParams.WriteMode.CREATE)
+                .withMaxRowsPerFile(2)
+                .build();
+        try (Dataset dataset = Dataset.create(allocator, stream, uri, writeParams)) {
+          assertEquals(2, dataset.getFragments().size(), "two fragments expected");
+          Index segment =
+              dataset.createIndex(
+                  IndexOptions.builder(
+                          java.util.Collections.singletonList("body"),
+                          IndexType.INVERTED,
+                          indexParams)
+                      .withFragmentIds(java.util.Collections.singletonList(0))
+                      .withIndexName("fts_body")
+                      .build());
+          dataset.commitExistingIndexSegments(
+              "fts_body", "body", java.util.Collections.singletonList(segment));
+        }
+      }
+    }
+
+    StructType outputSchema =
+        new StructType()
+            .add("id", DataTypes.IntegerType)
+            .add("body", DataTypes.StringType)
+            .add("_score", DataTypes.FloatType);
+    LanceSparkReadOptions readOptions = LanceSparkReadOptions.from(uri);
+    FullTextQuery.MatchQuery query =
+        (FullTextQuery.MatchQuery) FullTextQuery.match("alpha", "body");
+    LanceDistributedFtsScan scan = new LanceDistributedFtsScan(outputSchema, readOptions, query, 3);
+
+    IllegalArgumentException error =
+        assertThrows(IllegalArgumentException.class, scan::planInputPartitions);
+    assertTrue(error.getMessage().contains("cover every fragment"), error.getMessage());
   }
 }

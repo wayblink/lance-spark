@@ -154,6 +154,24 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   @Test
+  void distributedFtsReportsSegmentMetrics() {
+    String table = "dist_fts_metrics";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 2";
+
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "true");
+    org.apache.spark.sql.Dataset<Row> rows = spark.sql(query);
+    rows.collectAsList();
+    String metrics = scanMetrics(rows.queryExecution().executedPlan());
+    assertTrue(
+        metrics.contains("numFtsSegmentsSearched"),
+        "the segment task metric must be declared and reported:\n" + metrics);
+  }
+
+  @Test
   void aFilteredQueryKeepsTheNamespacePath() {
     String table = "dist_fts_filtered";
     createTextTable(table);
@@ -227,6 +245,17 @@ public abstract class BaseDistributedFtsSearchTest {
       assertEquals(
           baseline.get(i).getFloat(1), distributed.get(i).getFloat(1), 1e-6f, "score " + i);
     }
+  }
+
+  /** Metrics of every plan node, flattened; the scan node carries the FTS counters. */
+  private static String scanMetrics(org.apache.spark.sql.execution.SparkPlan plan) {
+    StringBuilder all = new StringBuilder(plan.metrics().toString());
+    scala.collection.Iterator<org.apache.spark.sql.execution.SparkPlan> children =
+        plan.children().iterator();
+    while (children.hasNext()) {
+      all.append(scanMetrics(children.next()));
+    }
+    return all.toString();
   }
 
   private void createTextTable(String table) {

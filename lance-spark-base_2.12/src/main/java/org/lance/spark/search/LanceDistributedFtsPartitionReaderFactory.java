@@ -17,11 +17,13 @@ import org.lance.Dataset;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.read.metric.LanceCustomMetrics;
 import org.lance.spark.utils.FullTextQueryUtils;
 import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.connector.read.PartitionReaderFactory;
@@ -104,6 +106,34 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
     @Override
     public ColumnarBatch get() {
       return current;
+    }
+
+    @Override
+    public CustomTaskMetric[] currentMetricsValues() {
+      return new CustomTaskMetric[] {
+        new CustomTaskMetric() {
+          @Override
+          public String name() {
+            return LanceCustomMetrics.NUM_FTS_SEGMENTS_SEARCHED;
+          }
+
+          @Override
+          public long value() {
+            return 1L;
+          }
+        },
+        new CustomTaskMetric() {
+          @Override
+          public String name() {
+            return LanceCustomMetrics.NUM_FTS_FRAGMENTS_SEARCHED;
+          }
+
+          @Override
+          public long value() {
+            return partition.getFragmentIds().size();
+          }
+        },
+      };
     }
 
     @Override

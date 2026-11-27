@@ -16,10 +16,12 @@ package org.lance.spark.search;
 import org.lance.Dataset;
 import org.lance.ipc.FullTextQuery;
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.read.metric.LanceCustomMetrics;
 import org.lance.spark.utils.Utils;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.spark.sql.connector.metric.CustomMetric;
 import org.apache.spark.sql.connector.read.Batch;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.PartitionReaderFactory;
@@ -143,6 +145,11 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   @Override
   public PartitionReaderFactory createReaderFactory() {
     return new LanceDistributedFtsPartitionReaderFactory();
+  }
+
+  @Override
+  public CustomMetric[] supportedCustomMetrics() {
+    return LanceCustomMetrics.distributedFtsMetrics();
   }
 
   /**

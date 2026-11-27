@@ -55,6 +55,9 @@ public final class LanceCustomMetrics {
   public static final String NUM_BATCH_CHUNK_QUERIES = "numBatchChunkQueries";
   public static final String NUM_BATCH_CHUNK_BYTES = "numBatchChunkBytes";
 
+  public static final String NUM_FTS_SEGMENTS_SEARCHED = "numFtsSegmentsSearched";
+  public static final String NUM_FTS_FRAGMENTS_SEARCHED = "numFtsFragmentsSearched";
+
   public static final String NUM_DATASET_OPENS = "numDatasetOpens";
   public static final String NUM_DATASET_LEASE_HITS = "numDatasetLeaseHits";
 
@@ -318,6 +321,39 @@ public final class LanceCustomMetrics {
     public String description() {
       return "driver time to discover and select vector index";
     }
+  }
+
+  public static class NumFtsSegmentsSearchedMetric extends CustomSumMetric {
+    @Override
+    public String name() {
+      return NUM_FTS_SEGMENTS_SEARCHED;
+    }
+
+    @Override
+    public String description() {
+      return "number of FTS index segments this task searched";
+    }
+  }
+
+  public static class NumFtsFragmentsSearchedMetric extends CustomSumMetric {
+    @Override
+    public String name() {
+      return NUM_FTS_FRAGMENTS_SEARCHED;
+    }
+
+    @Override
+    public String description() {
+      return "number of data fragments this FTS segment task scanned";
+    }
+  }
+
+  /** Declared by the segment-parallel FTS scan; the plain read path does not report them. */
+  private static final CustomMetric[] DISTRIBUTED_FTS_METRICS = {
+    new NumFtsSegmentsSearchedMetric(), new NumFtsFragmentsSearchedMetric(),
+  };
+
+  public static CustomMetric[] distributedFtsMetrics() {
+    return DISTRIBUTED_FTS_METRICS.clone();
   }
 
   private static final CustomMetric[] ALL_METRICS = {

@@ -182,12 +182,16 @@ cost, so both are paid once per executor rather than once per task:
   The preference is advisory: Spark still moves the task when the host is busy, and the rows are
   identical either way.
 - with `spark.sql.lance.search.fts.segment.grouping.enabled=true` the driver groups the segments by
-  the host each of them prefers and plans one task per host instead of one per segment. That task
-  searches all of its host's segments in one native scan, so a table with more segments than free
-  executor slots runs the index in one scheduling wave instead of one per slot, and it reads only
-  the segments its own host has cached. It is off by default because it gives up the parallelism
-  inside a host - one task per host rather than one per segment - so measure it on the deployment at
-  hand. Affinity off, or no executor visible at planning time, leaves no host to group by, and the
+  the host each of them prefers, splits each host's segments into
+  `min(spark.executor.cores, segments on that host)` balanced chunks and plans one task per chunk.
+  That keeps every core of the host busy while each task searches only a few segments in one native
+  scan, so a table with more segments than free executor slots runs the index in one scheduling wave
+  instead of one per slot, and every task reads the segments its own host has cached. For a 100M
+  table with 317 segments on 36 executors and 4 cores each this is about 144 tasks of 2-3 segments
+  instead of 317 tasks in three waves. `spark.executor.cores` is read on the driver; anything it
+  cannot answer falls back to `4`, which only makes the chunks slightly coarser or finer. The switch
+  is off by default because the best chunking depends on the deployment, so measure it there.
+  Affinity off, or no executor visible at planning time, leaves no host to group by, and the
   segment-per-task plan stays; grouping never drops a segment.
 
 Planning costs are cached per dataset version on the driver: the segment coverage and the corpus

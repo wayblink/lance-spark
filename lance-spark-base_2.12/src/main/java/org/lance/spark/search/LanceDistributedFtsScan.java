@@ -56,14 +56,20 @@ import java.util.function.Supplier;
  * statistics the driver computed once, and lets Spark merge the per-segment top-k. The scores are
  * therefore identical to a scan over the whole index.
  *
- * <p>With {@code spark.sql.lance.search.fts.segment.grouping.enabled} the scan plans one task per
- * executor host instead, and that task searches all of the host's segments in one native scan.
+ * <p>With {@code spark.sql.lance.search.fts.segment.grouping.enabled} the scan plans the segments
+ * host by host instead, at most one task per executor core, and each task searches its chunk of the
+ * host's segments in one native scan.
  */
 public class LanceDistributedFtsScan implements Scan, Batch {
   private static final long serialVersionUID = -2982129340073669543L;
   private static final ObjectMapper MAPPER = new ObjectMapper();
   private static final Logger LOG = LoggerFactory.getLogger(LanceDistributedFtsScan.class);
   private static final long NANOS_PER_MILLI = 1_000_000L;
+
+  /** The Spark conf that states how many FTS tasks one host should run at a time. */
+  static final String EXECUTOR_CORES_CONF = "spark.executor.cores";
+
+  static final int DEFAULT_EXECUTOR_CORES = 4;
 
   private final StructType schema;
   private final LanceSparkReadOptions readOptions;
@@ -82,6 +88,9 @@ public class LanceDistributedFtsScan implements Scan, Batch {
    * means "ask the session". Package-private so a test can plan placement without a cluster.
    */
   private List<String> affinityHostsOverride;
+
+  /** Slots per host the grouping uses; {@code null} means "ask the session's executor cores". */
+  private Integer groupingSlotsOverride;
 
   public LanceDistributedFtsScan(
       StructType schema,
@@ -195,9 +204,11 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       // Without a host there is nothing to group by - affinity is off, no executor is visible yet,
       // or planning runs outside a session - so the segment-per-task shape stays.
       boolean grouped = DistributedFtsSettings.segmentGroupingEnabled() && !hosts.isEmpty();
+      int slotsPerHost = grouped ? groupingSlots() : 0;
       List<InputPartition> partitions = new ArrayList<>();
       if (grouped) {
-        for (FtsSegmentGrouping.Group group : FtsSegmentGrouping.byHost(planned, hosts)) {
+        for (FtsSegmentGrouping.Group group :
+            FtsSegmentGrouping.byHost(planned, hosts, slotsPerHost)) {
           partitions.add(
               new LanceDistributedFtsInputPartition(
                   schema,
@@ -242,7 +253,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       if (profileEnabled) {
         LOG.warn(
             "FTS_PLAN_METRICS plan_ms={} open_ms={} segments_ms={} stats_ms={} partitions={}"
-                + " version={} stats_source={} grouped={}",
+                + " version={} stats_source={} grouped={} slots_per_host={}",
             (System.nanoTime() - planStart) / NANOS_PER_MILLI,
             openNs / NANOS_PER_MILLI,
             segmentsNs / NANOS_PER_MILLI,
@@ -254,7 +265,8 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                 FtsStatsCache.stats(),
                 vocabularyBefore,
                 FtsVocabularySidecar.stats()),
-            grouped);
+            grouped,
+            slotsPerHost);
       }
       return partitions.toArray(new InputPartition[0]);
     } catch (IOException e) {
@@ -285,6 +297,33 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   /** Plans placement against {@code hosts} instead of the executors. Only tests use it. */
   void pinToHostsForTest(List<String> hosts) {
     this.affinityHostsOverride = hosts;
+  }
+
+  /** Groups against {@code slots} instead of the session's executor cores. Only tests use it. */
+  void pinGroupingSlotsForTest(int slots) {
+    this.groupingSlotsOverride = slots;
+  }
+
+  /**
+   * How many grouped tasks one host should run at a time: its executor cores. Grouping needs the
+   * number on the driver while planning, and the executor size is a static Spark conf, so it is
+   * read here instead of from a live executor. Anything unreadable falls back to the default, which
+   * only makes the tasks slightly coarser or finer - never incorrect.
+   */
+  int groupingSlots() {
+    if (groupingSlotsOverride != null) {
+      return Math.max(1, groupingSlotsOverride);
+    }
+    try {
+      return Math.max(
+          1,
+          SparkSession.active()
+              .sparkContext()
+              .getConf()
+              .getInt(EXECUTOR_CORES_CONF, DEFAULT_EXECUTOR_CORES));
+    } catch (RuntimeException e) {
+      return DEFAULT_EXECUTOR_CORES;
+    }
   }
 
   /**

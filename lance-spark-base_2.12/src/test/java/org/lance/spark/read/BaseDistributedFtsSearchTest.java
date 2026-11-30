@@ -292,19 +292,21 @@ public abstract class BaseDistributedFtsSearchTest {
 
   /**
    * Grouping is a planning change only: every segment must still be searched exactly once, in the
-   * group whose host it already prefers, and a group's fragment scope must be the union of its
-   * segments' fragments.
+   * chunk of the host it already prefers, and a chunk's fragment scope must be the union of its
+   * segments' fragments. Each host gets one task per core, capped by its segment count.
    */
   @Test
-  void groupingPlansOneTaskPerHostCoveringEverySegment() {
+  void groupingPlansOneTaskPerHostPerCoreCoveringEverySegment() {
     String table = "dist_fts_grouping_plan";
     createTextTable(table);
     spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
     spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "true");
+    int slots = 2;
     try {
       spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
       LanceDistributedFtsScan scan = scanOf(table);
       FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      FtsPlacementTestSupport.pinGroupingSlots(scan, slots);
       InputPartition[] perSegment = scan.planInputPartitions();
       assertTrue(perSegment.length > 1, "the fixture must plan more than one segment");
 
@@ -317,34 +319,96 @@ public abstract class BaseDistributedFtsSearchTest {
         hostOfSegment.put(uuid, segment.preferredLocations()[0]);
         fragmentsOfSegment.put(uuid, segment.getFragmentIds());
       }
+      Map<String, List<UUID>> segmentsOfHost = new LinkedHashMap<>();
+      for (Map.Entry<UUID, String> entry : hostOfSegment.entrySet()) {
+        segmentsOfHost
+            .computeIfAbsent(entry.getValue(), host -> new ArrayList<>())
+            .add(entry.getKey());
+      }
 
       spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
       InputPartition[] grouped = scan.planInputPartitions();
-      long distinctHosts = hostOfSegment.values().stream().distinct().count();
-      assertEquals((int) distinctHosts, grouped.length, "one task per host that owns a segment");
-      assertTrue(grouped.length < perSegment.length, "grouping must plan fewer tasks");
 
+      int expectedTasks = 0;
+      for (List<UUID> hostSegments : segmentsOfHost.values()) {
+        expectedTasks += Math.min(slots, hostSegments.size());
+      }
+      assertEquals(
+          expectedTasks, grouped.length, "one task per core, capped by the host's segments");
+
+      Map<String, List<UUID>> plannedOfHost = new LinkedHashMap<>();
       Set<UUID> searched = new LinkedHashSet<>();
       for (InputPartition partition : grouped) {
         LanceDistributedFtsInputPartition group = (LanceDistributedFtsInputPartition) partition;
-        assertEquals(1, group.preferredLocations().length, "a group prefers its one host");
+        assertEquals(1, group.preferredLocations().length, "a task prefers its one host");
         String host = group.preferredLocations()[0];
-        List<UUID> expectedSegments = new ArrayList<>();
-        Set<Integer> expectedFragments = new LinkedHashSet<>();
-        for (Map.Entry<UUID, String> entry : hostOfSegment.entrySet()) {
-          if (entry.getValue().equals(host)) {
-            expectedSegments.add(entry.getKey());
-            expectedFragments.addAll(fragmentsOfSegment.get(entry.getKey()));
-          }
-        }
-        assertEquals(expectedSegments, group.getSegmentUuids(), "the segments of " + host);
-        assertEquals(
-            new ArrayList<>(expectedFragments), group.getFragmentIds(), "the fragments of " + host);
+        assertTrue(segmentsOfHost.containsKey(host), "a task only prefers a host with segments");
+        plannedOfHost
+            .computeIfAbsent(host, key -> new ArrayList<>())
+            .addAll(group.getSegmentUuids());
         for (UUID uuid : group.getSegmentUuids()) {
+          assertEquals(hostOfSegment.get(uuid), host, "a task only searches its host's segments");
           assertTrue(searched.add(uuid), "segment " + uuid + " must be searched exactly once");
         }
+        Set<Integer> expectedFragments = new LinkedHashSet<>();
+        for (UUID uuid : group.getSegmentUuids()) {
+          expectedFragments.addAll(fragmentsOfSegment.get(uuid));
+        }
+        assertEquals(
+            new ArrayList<>(expectedFragments), group.getFragmentIds(), "fragments of " + host);
       }
       assertEquals(hostOfSegment.keySet(), searched, "grouping must not lose a segment");
+      assertEquals(
+          segmentsOfHost, plannedOfHost, "a host's tasks must cover its segments in plan order");
+      for (Map.Entry<String, List<UUID>> entry : segmentsOfHost.entrySet()) {
+        int hostTasks = 0;
+        for (InputPartition partition : grouped) {
+          if (((LanceDistributedFtsInputPartition) partition)
+              .preferredLocations()[0].equals(entry.getKey())) {
+            hostTasks++;
+          }
+        }
+        assertEquals(
+            Math.min(slots, entry.getValue().size()),
+            hostTasks,
+            "the task count of " + entry.getKey() + " must be its core budget");
+        assertTrue(hostTasks <= slots, "a host must never run more tasks than its cores");
+      }
+    } finally {
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * Without a pinned slot budget the scan reads {@code spark.executor.cores}; the test session
+   * leaves it unset, so the default four applies and every host gets at most four tasks.
+   */
+  @Test
+  void groupingSplitsEachHostByItsExecutorCores() {
+    String table = "dist_fts_grouping_cores";
+    createTextTable(table);
+    // The scan reads the same conf on the driver; this is the number the plan must follow.
+    int cores = spark.sparkContext().getConf().getInt("spark.executor.cores", 4);
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
+    try {
+      LanceDistributedFtsScan scan = scanOf(table);
+      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      InputPartition[] perSegment = scan.planInputPartitions();
+      Map<String, Integer> segmentsPerHost = new LinkedHashMap<>();
+      for (InputPartition partition : perSegment) {
+        String host = ((LanceDistributedFtsInputPartition) partition).preferredLocations()[0];
+        segmentsPerHost.merge(host, 1, Integer::sum);
+      }
+      int expected = 0;
+      for (int onHost : segmentsPerHost.values()) {
+        expected += Math.min(cores, onHost);
+      }
+      assertEquals(
+          expected,
+          scan.planInputPartitions().length,
+          "the default core budget of " + cores + " must split each host");
     } finally {
       spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
       spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
@@ -381,6 +445,8 @@ public abstract class BaseDistributedFtsSearchTest {
     try {
       LanceDistributedFtsScan scan = scanOf(table);
       FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      // Two slots per host force multi-segment tasks, which is the shape the switch exists for.
+      FtsPlacementTestSupport.pinGroupingSlots(scan, 2);
       List<Row> perSegment = readPartitions(scan, scan.planInputPartitions(), 3);
 
       spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
@@ -408,6 +474,9 @@ public abstract class BaseDistributedFtsSearchTest {
     try {
       LanceDistributedFtsScan scan = scanOf(table);
       FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      // One slot per host: the six segments of this fixture fit in that budget, so every task owns
+      // more than one segment and the per-task counters are what the grouping is measured by.
+      FtsPlacementTestSupport.pinGroupingSlots(scan, 1);
       PartitionReaderFactory factory = scan.createReaderFactory();
       Set<UUID> allSegments = new LinkedHashSet<>();
       Set<Integer> allFragments = new LinkedHashSet<>();
@@ -439,7 +508,7 @@ public abstract class BaseDistributedFtsSearchTest {
         reportedFragments += group.getFragmentIds().size();
         sawGroup |= group.getSegmentUuids().size() > 1;
       }
-      assertTrue(sawGroup, "three hosts must leave at least one group with several segments");
+      assertTrue(sawGroup, "one slot per host must leave at least one task with several segments");
       assertEquals(allSegments.size(), reportedSegments, "each segment is searched once");
       assertEquals(allFragments.size(), reportedFragments, "each fragment is searched once");
     } finally {

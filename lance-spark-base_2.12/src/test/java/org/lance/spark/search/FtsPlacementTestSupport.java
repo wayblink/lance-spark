@@ -30,4 +30,9 @@ public final class FtsPlacementTestSupport {
   public static void pinToHosts(LanceDistributedFtsScan scan, List<String> hosts) {
     scan.pinToHostsForTest(hosts);
   }
+
+  /** Groups {@code scan}'s segments into {@code slots} tasks per host, not executor cores. */
+  public static void pinGroupingSlots(LanceDistributedFtsScan scan, int slots) {
+    scan.pinGroupingSlotsForTest(slots);
+  }
 }

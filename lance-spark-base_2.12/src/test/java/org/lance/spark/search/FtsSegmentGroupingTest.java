@@ -33,7 +33,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Grouping is a pure planning function: it must partition the segment list by the host each segment
- * already prefers, keep the plan order inside a group, and never lose or duplicate a segment.
+ * already prefers, split each host's segments into one balanced chunk per core, keep the plan order
+ * inside a host, and never lose or duplicate a segment.
  */
 class FtsSegmentGroupingTest {
 
@@ -42,7 +43,7 @@ class FtsSegmentGroupingTest {
   @Test
   void everySegmentLandsInExactlyOneGroupOfItsPreferredHost() {
     List<FtsSegmentGrouping.Segment> segments = segments(100);
-    List<FtsSegmentGrouping.Group> groups = FtsSegmentGrouping.byHost(segments, HOSTS);
+    List<FtsSegmentGrouping.Group> groups = FtsSegmentGrouping.byHost(segments, HOSTS, 4);
 
     List<UUID> planned = new ArrayList<>();
     for (FtsSegmentGrouping.Group group : groups) {
@@ -57,22 +58,61 @@ class FtsSegmentGroupingTest {
         new LinkedHashSet<>(uuids(segments)),
         new LinkedHashSet<>(planned),
         "grouping must keep every segment");
-    assertTrue(groups.size() > 1, "three hosts must receive segments from a hundred segments");
+    assertTrue(groups.size() > HOSTS.size(), "four slots per host must split the segments");
   }
 
   @Test
-  void oneGroupPerHostThatOwnsASegment() {
+  void oneChunkPerCoreUpToTheSegmentsOfTheHost() {
     List<FtsSegmentGrouping.Segment> segments = segments(100);
-    Set<String> expectedHosts = new LinkedHashSet<>();
+    Map<String, Integer> segmentsPerHost = new LinkedHashMap<>();
     for (FtsSegmentGrouping.Segment segment : segments) {
-      expectedHosts.add(SegmentAffinity.preferredHost(segment.uuid().toString(), HOSTS)[0]);
+      String host = SegmentAffinity.preferredHost(segment.uuid().toString(), HOSTS)[0];
+      segmentsPerHost.merge(host, 1, Integer::sum);
     }
-    List<FtsSegmentGrouping.Group> groups = FtsSegmentGrouping.byHost(segments, HOSTS);
-    assertEquals(expectedHosts.size(), groups.size(), "one task per host that owns a segment");
+
+    int slots = 4;
+    List<FtsSegmentGrouping.Group> groups = FtsSegmentGrouping.byHost(segments, HOSTS, slots);
+    Map<String, Integer> tasksPerHost = new LinkedHashMap<>();
+    for (FtsSegmentGrouping.Group group : groups) {
+      tasksPerHost.merge(group.host(), 1, Integer::sum);
+    }
+    assertEquals(
+        segmentsPerHost.keySet(), tasksPerHost.keySet(), "one host must not lose its tasks");
+    int expected = 0;
+    for (Map.Entry<String, Integer> entry : segmentsPerHost.entrySet()) {
+      int segmentsOnHost = entry.getValue();
+      int tasks = tasksPerHost.get(entry.getKey());
+      assertEquals(
+          Math.min(slots, segmentsOnHost),
+          tasks,
+          "a host gets one task per core, capped by its segments");
+      expected += tasks;
+    }
+    assertEquals(expected, groups.size(), "the task count is the sum over the hosts");
   }
 
   @Test
-  void aGroupKeepsTheSegmentOrderOfThePlan() {
+  void aHostSplitsItsSegmentsIntoBalancedContiguousChunks() {
+    List<FtsSegmentGrouping.Segment> segments = segments(31);
+    int slots = 4;
+    for (FtsSegmentGrouping.Group group : FtsSegmentGrouping.byHost(segments, HOSTS, slots)) {
+      int onHost = 0;
+      for (FtsSegmentGrouping.Segment segment : segments) {
+        if (SegmentAffinity.preferredHost(segment.uuid().toString(), HOSTS)[0].equals(
+            group.host())) {
+          onHost++;
+        }
+      }
+      int tasks = Math.min(slots, onHost);
+      assertTrue(
+          group.segmentUuids().size() >= onHost / tasks
+              && group.segmentUuids().size() <= (onHost + tasks - 1) / tasks,
+          "chunks of " + group.host() + " hold " + onHost + " segments in " + tasks + " tasks");
+    }
+  }
+
+  @Test
+  void theChunksOfAHostKeepTheSegmentOrderOfThePlan() {
     List<FtsSegmentGrouping.Segment> segments = segments(100);
     Map<String, List<UUID>> expected = new LinkedHashMap<>();
     for (FtsSegmentGrouping.Segment segment : segments) {
@@ -82,29 +122,29 @@ class FtsSegmentGroupingTest {
               host -> new ArrayList<>())
           .add(segment.uuid());
     }
-    for (FtsSegmentGrouping.Group group : FtsSegmentGrouping.byHost(segments, HOSTS)) {
-      assertEquals(
-          expected.get(group.host()), group.segmentUuids(), "order inside " + group.host());
+    Map<String, List<UUID>> planned = new LinkedHashMap<>();
+    for (FtsSegmentGrouping.Group group : FtsSegmentGrouping.byHost(segments, HOSTS, 4)) {
+      planned.computeIfAbsent(group.host(), host -> new ArrayList<>()).addAll(group.segmentUuids());
     }
+    assertEquals(expected, planned, "concatenating a host's chunks must restore its plan order");
   }
 
   @Test
-  void aGroupCoversEachFragmentOnce() {
+  void aChunkCoversEachFragmentOnce() {
     List<FtsSegmentGrouping.Segment> segments = new ArrayList<>();
     for (int i = 0; i < 30; i++) {
-      // Two segments per fragment so a group has to de-duplicate the union.
+      // Two segments per fragment so a chunk has to de-duplicate the union.
       segments.add(
           new FtsSegmentGrouping.Segment(
               UUID.nameUUIDFromBytes(("segment-" + i).getBytes(StandardCharsets.UTF_8)),
               Arrays.asList(i, i + 1)));
     }
-    for (FtsSegmentGrouping.Group group : FtsSegmentGrouping.byHost(segments, HOSTS)) {
+    Set<UUID> seen = new LinkedHashSet<>();
+    for (FtsSegmentGrouping.Group group : FtsSegmentGrouping.byHost(segments, HOSTS, 4)) {
       Set<Integer> expected = new LinkedHashSet<>();
-      for (UUID uuid : group.segmentUuids()) {
-        for (FtsSegmentGrouping.Segment segment : segments) {
-          if (segment.uuid().equals(uuid)) {
-            expected.addAll(segment.fragmentIds());
-          }
+      for (FtsSegmentGrouping.Segment segment : segments) {
+        if (group.segmentUuids().contains(segment.uuid())) {
+          expected.addAll(segment.fragmentIds());
         }
       }
       assertEquals(new ArrayList<>(expected), group.fragmentIds(), group.host() + " fragments");
@@ -112,14 +152,18 @@ class FtsSegmentGroupingTest {
           new LinkedHashSet<>(group.fragmentIds()).size(),
           group.fragmentIds().size(),
           "a group lists each fragment once");
+      for (UUID uuid : group.segmentUuids()) {
+        assertTrue(seen.add(uuid), "segment " + uuid + " must be planned once");
+      }
     }
+    assertEquals(segments.size(), seen.size(), "no segment may be dropped");
   }
 
   @Test
   void theSameSegmentsAndHostsAlwaysGroupTheSameWay() {
     List<FtsSegmentGrouping.Segment> segments = segments(50);
-    List<FtsSegmentGrouping.Group> first = FtsSegmentGrouping.byHost(segments, HOSTS);
-    List<FtsSegmentGrouping.Group> second = FtsSegmentGrouping.byHost(segments(50), HOSTS);
+    List<FtsSegmentGrouping.Group> first = FtsSegmentGrouping.byHost(segments, HOSTS, 4);
+    List<FtsSegmentGrouping.Group> second = FtsSegmentGrouping.byHost(segments(50), HOSTS, 4);
     assertEquals(first.size(), second.size());
     for (int i = 0; i < first.size(); i++) {
       assertEquals(first.get(i).host(), second.get(i).host(), "group " + i);
@@ -128,21 +172,43 @@ class FtsSegmentGroupingTest {
   }
 
   @Test
-  void aSingleHostOwnsEverySegment() {
+  void aSingleSlotGivesEachHostExactlyOneTask() {
     List<FtsSegmentGrouping.Segment> segments = segments(7);
     List<FtsSegmentGrouping.Group> groups =
-        FtsSegmentGrouping.byHost(segments, Collections.singletonList("only-host"));
-    assertEquals(1, groups.size(), "one host means one task");
+        FtsSegmentGrouping.byHost(segments, Collections.singletonList("only-host"), 1);
+    assertEquals(1, groups.size(), "one host and one slot means one task");
     assertEquals("only-host", groups.get(0).host());
     assertEquals(uuids(segments), groups.get(0).segmentUuids());
     assertFalse(groups.get(0).segmentUuids().isEmpty());
   }
 
   @Test
+  void aHostWithFewerSegmentsThanCoresGetsNoEmptyTask() {
+    List<FtsSegmentGrouping.Segment> segments = segments(2);
+    List<FtsSegmentGrouping.Group> groups =
+        FtsSegmentGrouping.byHost(segments, Collections.singletonList("only-host"), 4);
+    assertEquals(2, groups.size(), "two segments cannot fill four tasks");
+    for (FtsSegmentGrouping.Group group : groups) {
+      assertEquals(1, group.segmentUuids().size());
+    }
+  }
+
+  @Test
+  void aZeroSlotBudgetStillPlansEverySegment() {
+    List<FtsSegmentGrouping.Segment> segments = segments(5);
+    List<FtsSegmentGrouping.Group> groups = FtsSegmentGrouping.byHost(segments, HOSTS, 0);
+    List<UUID> planned = new ArrayList<>();
+    for (FtsSegmentGrouping.Group group : groups) {
+      planned.addAll(group.segmentUuids());
+    }
+    assertEquals(new LinkedHashSet<>(uuids(segments)), new LinkedHashSet<>(planned));
+  }
+
+  @Test
   void groupingRefusesToDropSegmentsWithoutAHost() {
     assertThrows(
         IllegalArgumentException.class,
-        () -> FtsSegmentGrouping.byHost(segments(3), Collections.emptyList()),
+        () -> FtsSegmentGrouping.byHost(segments(3), Collections.emptyList(), 4),
         "without a host the planner must fall back instead of returning no group");
   }
 

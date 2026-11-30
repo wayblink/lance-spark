@@ -22,17 +22,23 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Groups FTS index segments by the executor host that should search them.
+ * Groups FTS index segments by the executor host that should search them, and splits each host's
+ * segments into one task per core the host runs.
  *
  * <p>A segment-per-task plan turns every segment into its own Spark task, so a table whose segment
  * count exceeds the slots one executor has runs the index in several scheduling waves: a task can
  * only start once the scheduler frees a slot, and the tasks of the last wave still pay the locality
- * wait and the cold index load. Grouping instead plans one task per host, and that task searches
- * the host's segments in one native scan, so the whole index runs in one wave and every task reads
- * the segments its own host has cached.
+ * wait and the cold index load. Grouping instead plans the segments host by host, so the whole
+ * index runs in one wave and every task reads the segments its own host has cached.
  *
- * <p>The grouping is a pure function of the segment list and the host list: the same input always
- * produces the same groups, a segment never moves to another host, and no segment is dropped.
+ * <p>One task per host would be too coarse: the segments of a host would be searched by a single
+ * core one after another, which is slower than the scheduling waves it removes. Each host therefore
+ * gets {@code min(cores, segments on that host)} tasks, balanced contiguous chunks of its segment
+ * list, so the host's slots are all busy and every task still only searches a few segments.
+ *
+ * <p>The grouping is a pure function of the segment list, the host list and the slot budget: the
+ * same input always produces the same groups, a segment never moves to another host, and no segment
+ * is dropped or planned twice.
  */
 public final class FtsSegmentGrouping {
 
@@ -55,7 +61,7 @@ public final class FtsSegmentGrouping {
     }
   }
 
-  /** The segments one host searches, and the fragments they cover between them. */
+  /** One task: a contiguous chunk of one host's segments, and the fragments they cover. */
   public static final class Group {
     private final String host;
     private final List<UUID> segmentUuids;
@@ -67,7 +73,7 @@ public final class FtsSegmentGrouping {
       this.fragmentIds = fragmentIds;
     }
 
-    /** The host this group is pinned to. */
+    /** The host this task is pinned to. */
     public String host() {
       return host;
     }
@@ -77,7 +83,7 @@ public final class FtsSegmentGrouping {
       return segmentUuids;
     }
 
-    /** Every fragment the group's segments cover, listed once. */
+    /** Every fragment the chunk's segments cover, listed once. */
     public List<Integer> fragmentIds() {
       return fragmentIds;
     }
@@ -87,32 +93,47 @@ public final class FtsSegmentGrouping {
 
   /**
    * Groups {@code segments} by the host {@link SegmentAffinity#preferredHost} picks for each of
-   * them, preserving the plan order both between and inside the groups.
+   * them, then splits each host's segments into at most {@code slotsPerHost} balanced contiguous
+   * chunks. The plan order is preserved both between and inside the groups.
    *
    * <p>{@code hosts} must not be empty: without a host there is nothing to group by, and returning
    * no group would silently drop segments. The caller plans one task per segment instead.
    */
-  public static List<Group> byHost(List<Segment> segments, List<String> hosts) {
+  public static List<Group> byHost(List<Segment> segments, List<String> hosts, int slotsPerHost) {
     if (hosts == null || hosts.isEmpty()) {
       throw new IllegalArgumentException(
           "Grouping FTS segments needs at least one executor host to group them by");
     }
-    Map<String, List<UUID>> segmentsByHost = new LinkedHashMap<>();
-    Map<String, Set<Integer>> fragmentsByHost = new LinkedHashMap<>();
+    Map<String, List<Segment>> segmentsByHost = new LinkedHashMap<>();
     for (Segment segment : segments) {
       String host = SegmentAffinity.preferredHost(segment.uuid().toString(), hosts)[0];
-      segmentsByHost.computeIfAbsent(host, key -> new ArrayList<>()).add(segment.uuid());
-      fragmentsByHost
-          .computeIfAbsent(host, key -> new LinkedHashSet<>())
-          .addAll(segment.fragmentIds());
+      segmentsByHost.computeIfAbsent(host, key -> new ArrayList<>()).add(segment);
     }
-    List<Group> groups = new ArrayList<>(segmentsByHost.size());
-    for (Map.Entry<String, List<UUID>> entry : segmentsByHost.entrySet()) {
-      groups.add(
-          new Group(
-              entry.getKey(),
-              entry.getValue(),
-              new ArrayList<>(fragmentsByHost.get(entry.getKey()))));
+    int slots = Math.max(1, slotsPerHost);
+    List<Group> groups = new ArrayList<>();
+    for (Map.Entry<String, List<Segment>> entry : segmentsByHost.entrySet()) {
+      groups.addAll(chunks(entry.getKey(), entry.getValue(), slots));
+    }
+    return groups;
+  }
+
+  /** Splits one host's ordered segments into {@code min(slots, segments)} balanced chunks. */
+  private static List<Group> chunks(String host, List<Segment> hostSegments, int slots) {
+    int count = Math.min(slots, hostSegments.size());
+    int base = hostSegments.size() / count;
+    int extra = hostSegments.size() % count;
+    List<Group> groups = new ArrayList<>(count);
+    int from = 0;
+    for (int chunk = 0; chunk < count; chunk++) {
+      int size = base + (chunk < extra ? 1 : 0);
+      List<UUID> uuids = new ArrayList<>(size);
+      Set<Integer> fragments = new LinkedHashSet<>();
+      for (Segment segment : hostSegments.subList(from, from + size)) {
+        uuids.add(segment.uuid());
+        fragments.addAll(segment.fragmentIds());
+      }
+      groups.add(new Group(host, uuids, new ArrayList<>(fragments)));
+      from += size;
     }
     return groups;
   }

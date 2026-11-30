@@ -60,15 +60,16 @@ public final class DistributedFtsSettings {
   public static final boolean DEFAULT_AFFINITY_ENABLED = true;
 
   /**
-   * Whether the driver groups the FTS segments by the host each of them prefers, planning one task
-   * per host instead of one per segment.
+   * Whether the driver groups the FTS segments by the host each of them prefers, planning at most
+   * one task per executor core instead of one per segment.
    *
-   * <p>Each grouped task searches all of its host's segments in one native scan, which removes the
-   * scheduling waves a segment-per-task plan pays when the segments outnumber the executor slots,
-   * and lets the task read the segments that host already has cached. It requires {@link
-   * #AFFINITY_ENABLED_CONF}: without a host there is nothing to group by, so planning keeps one
-   * task per segment. The trade-off is parallelism inside a host - one task per host instead of one
-   * per segment - so it is off by default and should be measured on the deployment at hand.
+   * <p>The driver splits each host's segments into {@code min(spark.executor.cores, segments on the
+   * host)} balanced chunks, and each chunk is one task that searches its segments in one native
+   * scan. The index then runs in one scheduling wave instead of one per free slot, every task reads
+   * the segments its own host already has cached, and the host's cores all stay busy - one task per
+   * host would leave all but one core idle. It requires {@link #AFFINITY_ENABLED_CONF}: without a
+   * host there is nothing to group by, so planning keeps one task per segment. Off by default,
+   * because the best chunking depends on the deployment and should be measured there.
    */
   public static final String SEGMENT_GROUPING_ENABLED_CONF =
       "spark.sql.lance.search.fts.segment.grouping.enabled";

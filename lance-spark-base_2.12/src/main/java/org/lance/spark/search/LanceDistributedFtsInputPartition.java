@@ -30,8 +30,9 @@ import java.util.UUID;
  * segments through {@code ftsSegments}, and scores them with the corpus-wide statistics computed
  * once on the driver so the result matches a scan over the whole index.
  *
- * <p>A partition normally carries one segment. When segment grouping is on it carries every segment
- * the same host owns, and the task searches them in one native scan.
+ * <p>A partition normally carries one segment. When segment grouping is on it carries one chunk of
+ * a host's segments - at most one chunk per executor core - and the task searches the chunk in one
+ * native scan.
  *
  * <p>The read options carry the version the driver planned against, and {@code
  * initialStorageOptions} are the storage options that same open fetched, so the task does not have

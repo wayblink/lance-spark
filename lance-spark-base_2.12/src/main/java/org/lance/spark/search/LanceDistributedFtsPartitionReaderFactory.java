@@ -16,6 +16,7 @@ package org.lance.spark.search;
 import org.lance.Dataset;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
+import org.lance.ipc.ScanStats;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.internal.DatasetLease;
@@ -23,6 +24,7 @@ import org.lance.spark.read.metric.LanceCustomMetrics;
 import org.lance.spark.utils.FullTextQueryUtils;
 
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.spark.TaskContext;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import org.apache.spark.sql.connector.read.InputPartition;
@@ -31,9 +33,16 @@ import org.apache.spark.sql.connector.read.PartitionReaderFactory;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.function.LongSupplier;
 
 /**
@@ -41,9 +50,19 @@ import java.util.function.LongSupplier;
  * executor-side lease, so a segment task on an executor that already searched the same pinned
  * version under the same credentials reuses that open instead of paying for its own manifest read
  * and getting a cold index cache with it.
+ *
+ * <p>The optional profile (see {@link DistributedFtsSettings#PROFILE_ENABLED_CONF}) is resolved on
+ * the driver when the scan creates this factory and travels to the tasks, so a task never has to
+ * read the SQL conf on an executor.
  */
 public class LanceDistributedFtsPartitionReaderFactory implements PartitionReaderFactory {
   private static final long serialVersionUID = -3163072556286678602L;
+
+  private final boolean profileEnabled;
+
+  public LanceDistributedFtsPartitionReaderFactory(boolean profileEnabled) {
+    this.profileEnabled = profileEnabled;
+  }
 
   @Override
   public boolean supportColumnarReads(InputPartition partition) {
@@ -57,12 +76,18 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
 
   @Override
   public PartitionReader<ColumnarBatch> createColumnarReader(InputPartition partition) {
-    return new LanceDistributedFtsPartitionReader((LanceDistributedFtsInputPartition) partition);
+    return new LanceDistributedFtsPartitionReader(
+        (LanceDistributedFtsInputPartition) partition, profileEnabled);
   }
 
   /** Reads one segment's top-k rows for the query. */
   static class LanceDistributedFtsPartitionReader implements PartitionReader<ColumnarBatch> {
+    private static final Logger LOG =
+        LoggerFactory.getLogger(LanceDistributedFtsPartitionReader.class);
+    private static final long NANOS_PER_MILLI = 1_000_000L;
+
     private final LanceDistributedFtsInputPartition partition;
+    private final boolean profileEnabled;
     private final CustomTaskMetric[] taskMetrics;
 
     /** The lease this task holds; closing it releases the dataset for the next task. */
@@ -75,8 +100,20 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
     private boolean datasetOpened;
     private boolean datasetReused;
 
-    LanceDistributedFtsPartitionReader(LanceDistributedFtsInputPartition partition) {
+    private long openNs;
+    private long scannerCreateNs;
+    private long batchLoadNs;
+    private long rows;
+    // -1 means "not measured": either profiling is off, or the scanner did not report stats.
+    private long indexCacheHits = -1L;
+    private long indexCacheMisses = -1L;
+    private boolean statsCaptured;
+    private boolean metricsLogged;
+
+    LanceDistributedFtsPartitionReader(
+        LanceDistributedFtsInputPartition partition, boolean profileEnabled) {
       this.partition = partition;
+      this.profileEnabled = profileEnabled;
       this.taskMetrics = buildTaskMetrics();
     }
 
@@ -85,12 +122,18 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
       if (reader == null) {
         open();
       }
-      if (!reader.loadNextBatch()) {
+      long batchStart = System.nanoTime();
+      boolean hasNext = reader.loadNextBatch();
+      batchLoadNs += System.nanoTime() - batchStart;
+      if (!hasNext) {
+        // Publish the scanner counters before the task-completion listener samples the metrics.
+        captureScanStats();
         return false;
       }
       current =
           LanceSearchColumnarPartitionReader.toColumnarBatch(
               reader.getVectorSchemaRoot(), partition.getSchema());
+      rows += current.numRows();
       return true;
     }
 
@@ -101,6 +144,8 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
         // task does not have to resolve them again. The lease adds the reuse: an earlier segment
         // task on this executor opened the same pinned version under the same credentials, so this
         // one joins that open - manifest read and index cache included - instead of starting cold.
+        // The timer wraps the lease so the profile reports the reuse as an almost free open.
+        long openStart = System.nanoTime();
         datasetLease =
             DatasetLease.acquire(
                 readOptions,
@@ -113,6 +158,7 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
         dataset = datasetLease.dataset();
         datasetOpened = datasetLease.opened();
         datasetReused = datasetLease.reused();
+        openNs = System.nanoTime() - openStart;
         ScanOptions.Builder options =
             new ScanOptions.Builder()
                 .fragmentIds(partition.getFragmentIds())
@@ -128,8 +174,16 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
         if (schemaHasRowId(partition.getSchema())) {
           options.withRowId(true);
         }
+        // Stats are the only source of the native index cache counters, and they are only
+        // recorded when asked for; without the flag the scanner reports nothing and the counters
+        // stay -1 instead of pretending to be zero.
+        if (profileEnabled) {
+          options.collectStats(true);
+        }
+        long scanStart = System.nanoTime();
         scanner = dataset.newScan(options.build());
         reader = scanner.scanBatches();
+        scannerCreateNs = System.nanoTime() - scanStart;
       } catch (RuntimeException e) {
         close();
         throw new IOException(
@@ -137,33 +191,82 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
       }
     }
 
-    private static boolean schemaHasRowId(StructType schema) {
-      for (StructField field : schema.fields()) {
-        if (field.name().equals(LanceConstant.ROW_ID)) {
-          return true;
-        }
+    /**
+     * Reads the scanner's cache counters once. They are cumulative for the one scan this task ran,
+     * and the scanner is closed in {@link #close()}, so this must happen first.
+     */
+    private void captureScanStats() {
+      if (!profileEnabled || statsCaptured || scanner == null) {
+        return;
       }
-      return false;
+      statsCaptured = true;
+      try {
+        Optional<ScanStats> stats = scanner.getStats();
+        if (stats.isPresent()) {
+          indexCacheHits = stats.get().getIndexCacheHits();
+          indexCacheMisses = stats.get().getIndexCacheMisses();
+        }
+      } catch (Throwable ignored) {
+        // Diagnostics only: a scanner that cannot answer must not fail the query.
+      }
     }
 
-    @Override
-    public ColumnarBatch get() {
-      return current;
+    /** One structured line per segment task, only under the profile switch. */
+    private void logTaskMetrics() {
+      if (!profileEnabled || metricsLogged) {
+        return;
+      }
+      metricsLogged = true;
+      TaskContext context = TaskContext.get();
+      int partitionId = context == null ? -1 : context.partitionId();
+      LOG.warn(
+          taskMetricsLine(
+              openNs,
+              scannerCreateNs + batchLoadNs,
+              rows,
+              indexCacheHits,
+              indexCacheMisses,
+              partitionId,
+              partition.getSegmentUuid()));
+    }
+
+    static String taskMetricsLine(
+        long openNs, long scanNs, long rows, long hits, long misses, int partition, UUID segment) {
+      return String.format(
+          Locale.ROOT,
+          "FTS_TASK_METRICS open_ms=%d scan_ms=%d rows=%d hits=%d misses=%d partition=%d"
+              + " segment=%s",
+          openNs / NANOS_PER_MILLI,
+          scanNs / NANOS_PER_MILLI,
+          rows,
+          hits,
+          misses,
+          partition,
+          segment);
     }
 
     /**
-     * The two segment counters plus the lease counters. The array holds live views, so Spark reads
-     * the final values without an allocation per poll.
+     * The two segment counters the scan always declares, the lease counters it declares with them,
+     * and the profile counters when the switch is on. The array holds live views, so Spark sees the
+     * final values without an allocation per poll.
      */
     private CustomTaskMetric[] buildTaskMetrics() {
-      return new CustomTaskMetric[] {
-        metric(LanceCustomMetrics.NUM_FTS_SEGMENTS_SEARCHED, () -> 1L),
-        metric(
-            LanceCustomMetrics.NUM_FTS_FRAGMENTS_SEARCHED,
-            () -> (long) partition.getFragmentIds().size()),
-        metric(LanceCustomMetrics.NUM_DATASET_OPENS, () -> datasetOpened ? 1L : 0L),
-        metric(LanceCustomMetrics.NUM_DATASET_LEASE_HITS, () -> datasetReused ? 1L : 0L),
-      };
+      List<CustomTaskMetric> metrics = new ArrayList<>(profileEnabled ? 9 : 4);
+      metrics.add(metric(LanceCustomMetrics.NUM_FTS_SEGMENTS_SEARCHED, () -> 1L));
+      metrics.add(
+          metric(
+              LanceCustomMetrics.NUM_FTS_FRAGMENTS_SEARCHED,
+              () -> (long) partition.getFragmentIds().size()));
+      if (profileEnabled) {
+        metrics.add(metric(LanceCustomMetrics.DATASET_OPEN_TIME_NS, () -> openNs));
+        metrics.add(metric(LanceCustomMetrics.SCANNER_CREATE_TIME_NS, () -> scannerCreateNs));
+        metrics.add(metric(LanceCustomMetrics.BATCH_LOAD_TIME_NS, () -> batchLoadNs));
+        metrics.add(metric(LanceCustomMetrics.NUM_INDEX_CACHE_HITS, () -> indexCacheHits));
+        metrics.add(metric(LanceCustomMetrics.NUM_INDEX_CACHE_MISSES, () -> indexCacheMisses));
+      }
+      metrics.add(metric(LanceCustomMetrics.NUM_DATASET_OPENS, () -> datasetOpened ? 1L : 0L));
+      metrics.add(metric(LanceCustomMetrics.NUM_DATASET_LEASE_HITS, () -> datasetReused ? 1L : 0L));
+      return metrics.toArray(new CustomTaskMetric[0]);
     }
 
     private static CustomTaskMetric metric(String name, LongSupplier value) {
@@ -180,6 +283,20 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
       };
     }
 
+    private static boolean schemaHasRowId(StructType schema) {
+      for (StructField field : schema.fields()) {
+        if (field.name().equals(LanceConstant.ROW_ID)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    @Override
+    public ColumnarBatch get() {
+      return current;
+    }
+
     @Override
     public CustomTaskMetric[] currentMetricsValues() {
       return taskMetrics;
@@ -187,6 +304,9 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
 
     @Override
     public void close() throws IOException {
+      // Before any handle is closed: the counters live on the scanner.
+      captureScanStats();
+      logTaskMetrics();
       try {
         if (current != null) {
           current.close();

@@ -356,6 +356,26 @@ public final class LanceCustomMetrics {
     return DISTRIBUTED_FTS_METRICS.clone();
   }
 
+  /**
+   * The segment counters plus the read-path timings and native index cache counters a profiling
+   * segment task reports. They reuse the read path's names and descriptions on purpose: the UI and
+   * the benchmark evidence then compare like with like, and a query that turns profiling off keeps
+   * exactly the two {@link #distributedFtsMetrics()} counters.
+   */
+  private static final CustomMetric[] DISTRIBUTED_FTS_PROFILE_METRICS = {
+    new NumFtsSegmentsSearchedMetric(),
+    new NumFtsFragmentsSearchedMetric(),
+    new DatasetOpenTimeNsMetric(),
+    new ScannerCreateTimeNsMetric(),
+    new BatchLoadTimeNsMetric(),
+    new NumIndexCacheHitsMetric(),
+    new NumIndexCacheMissesMetric(),
+  };
+
+  public static CustomMetric[] distributedFtsProfileMetrics() {
+    return DISTRIBUTED_FTS_PROFILE_METRICS.clone();
+  }
+
   private static final CustomMetric[] ALL_METRICS = {
     new NumFragmentsScannedMetric(),
     new NumBatchesLoadedMetric(),

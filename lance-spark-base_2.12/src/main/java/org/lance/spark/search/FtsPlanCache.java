@@ -26,7 +26,9 @@ import java.util.function.Supplier;
  * Bounded by entry count with least-recently-used eviction.
  */
 public final class FtsPlanCache {
-  static final int DEFAULT_ENTRIES = 8;
+  // 64 entries: the text benchmark rotates 20 query texts plus k variants, and the driver-side
+  // vocabulary lookup behind a miss was measured at ~0.6 s per new text on the 100M corpus.
+  static final int DEFAULT_ENTRIES = 64;
 
   private static final Cache<String> SEGMENTS = new Cache<>(DEFAULT_ENTRIES);
   private static final Cache<byte[]> STATISTICS = new Cache<>(DEFAULT_ENTRIES);

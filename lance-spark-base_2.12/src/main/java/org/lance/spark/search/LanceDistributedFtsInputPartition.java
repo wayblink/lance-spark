@@ -19,20 +19,25 @@ import org.lance.spark.internal.DatasetLeaseSettings;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.types.StructType;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 /**
- * One index segment of a distributed full-text search: the task searches only these fragments
- * through {@code ftsSegments}, and scores them with the corpus-wide statistics computed once on the
- * driver so the result matches a scan over the whole index.
+ * One task of a distributed full-text search: the task searches the fragments of these index
+ * segments through {@code ftsSegments}, and scores them with the corpus-wide statistics computed
+ * once on the driver so the result matches a scan over the whole index.
+ *
+ * <p>A partition normally carries one segment. When segment grouping is on it carries every segment
+ * the same host owns, and the task searches them in one native scan.
  *
  * <p>The read options carry the version the driver planned against, and {@code
  * initialStorageOptions} are the storage options that same open fetched, so the task does not have
  * to resolve either again. The partition also carries what the task should not decide for itself:
- * the dataset lease settings the driver resolved, and the host the segment should run on so a later
- * query finds the segment in that host's index cache.
+ * the dataset lease settings the driver resolved, and the host the segments should run on so a
+ * later query finds them in that host's index cache.
  */
 public class LanceDistributedFtsInputPartition implements InputPartition {
   private static final long serialVersionUID = 6609257189277528734L;
@@ -41,14 +46,14 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
   private final LanceSparkReadOptions readOptions;
   private final Map<String, String> initialStorageOptions;
   private final String fullTextQueryJson;
-  private final UUID segmentUuid;
+  private final List<UUID> segmentUuids;
   private final List<Integer> fragmentIds;
   private final byte[] corpusStatistics;
   private final int limit;
   private final List<String> outputColumns;
   private final DatasetLeaseSettings leaseSettings;
 
-  /** Host this segment prefers, or an empty array when placement is left to the scheduler. */
+  /** Host these segments prefer, or an empty array when placement is left to the scheduler. */
   private final String[] preferredHosts;
 
   public LanceDistributedFtsInputPartition(
@@ -56,7 +61,7 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
       LanceSparkReadOptions readOptions,
       Map<String, String> initialStorageOptions,
       String fullTextQueryJson,
-      UUID segmentUuid,
+      List<UUID> segmentUuids,
       List<Integer> fragmentIds,
       byte[] corpusStatistics,
       int limit,
@@ -67,7 +72,10 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
     this.readOptions = readOptions;
     this.initialStorageOptions = initialStorageOptions;
     this.fullTextQueryJson = fullTextQueryJson;
-    this.segmentUuid = segmentUuid;
+    this.segmentUuids =
+        segmentUuids == null
+            ? new ArrayList<>()
+            : Collections.unmodifiableList(new ArrayList<>(segmentUuids));
     this.fragmentIds = fragmentIds;
     this.corpusStatistics = corpusStatistics;
     this.limit = limit;
@@ -77,7 +85,7 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
   }
 
   /**
-   * The same segment, preferring {@code hosts}. An empty array leaves placement to the scheduler.
+   * The same segments, preferring {@code hosts}. An empty array leaves placement to the scheduler.
    * Correlating segments to hosts happens on the driver, so a task never recomputes it.
    */
   public LanceDistributedFtsInputPartition withPreferredHosts(String[] hosts) {
@@ -86,7 +94,7 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
         readOptions,
         initialStorageOptions,
         fullTextQueryJson,
-        segmentUuid,
+        segmentUuids,
         fragmentIds,
         corpusStatistics,
         limit,
@@ -116,8 +124,9 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
     return fullTextQueryJson;
   }
 
-  public UUID getSegmentUuid() {
-    return segmentUuid;
+  /** The segments this task searches; one unless segment grouping is on. */
+  public List<UUID> getSegmentUuids() {
+    return segmentUuids;
   }
 
   public List<Integer> getFragmentIds() {

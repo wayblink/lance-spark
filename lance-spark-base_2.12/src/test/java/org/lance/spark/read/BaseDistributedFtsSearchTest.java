@@ -25,6 +25,7 @@ import org.lance.spark.LanceRef;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.internal.DatasetLease;
 import org.lance.spark.internal.LeaseRegistry;
+import org.lance.spark.read.metric.LanceCustomMetrics;
 import org.lance.spark.search.DistributedFtsSettings;
 import org.lance.spark.search.FtsPlacementTestSupport;
 import org.lance.spark.search.FtsStatsTestSupport;
@@ -46,6 +47,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.connector.read.PartitionReaderFactory;
@@ -65,8 +67,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -93,6 +100,10 @@ public abstract class BaseDistributedFtsSearchTest {
       "{\"base_tokenizer\":\"simple\",\"language\":\"English\",\"max_token_length\":40,"
           + "\"lower_case\":true,\"stem\":false,\"remove_stop_words\":false,"
           + "\"ascii_folding\":false,\"with_position\":true}";
+
+  /** Three hosts pinned onto the planner so grouping can be observed without a cluster. */
+  private static final List<String> GROUPING_HOSTS =
+      java.util.Arrays.asList("host-a", "host-b", "host-c");
 
   private static SparkSession spark;
   private static Path namespaceRoot;
@@ -245,7 +256,7 @@ public abstract class BaseDistributedFtsSearchTest {
       for (int i = 0; i < first.length; i++) {
         LanceDistributedFtsInputPartition left = (LanceDistributedFtsInputPartition) first[i];
         LanceDistributedFtsInputPartition right = (LanceDistributedFtsInputPartition) second[i];
-        assertEquals(left.getSegmentUuid(), right.getSegmentUuid(), "segment " + i);
+        assertEquals(left.getSegmentUuids(), right.getSegmentUuids(), "segment " + i);
         String[] preferred = left.preferredLocations();
         assertEquals(1, preferred.length, "affinity pins a segment to exactly one host");
         assertTrue(hosts.contains(preferred[0]), "a segment only prefers an executor host");
@@ -276,6 +287,203 @@ public abstract class BaseDistributedFtsSearchTest {
       }
     } finally {
       spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "true");
+    }
+  }
+
+  /**
+   * Grouping is a planning change only: every segment must still be searched exactly once, in the
+   * group whose host it already prefers, and a group's fragment scope must be the union of its
+   * segments' fragments.
+   */
+  @Test
+  void groupingPlansOneTaskPerHostCoveringEverySegment() {
+    String table = "dist_fts_grouping_plan";
+    createTextTable(table);
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "true");
+    try {
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
+      LanceDistributedFtsScan scan = scanOf(table);
+      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      InputPartition[] perSegment = scan.planInputPartitions();
+      assertTrue(perSegment.length > 1, "the fixture must plan more than one segment");
+
+      Map<UUID, String> hostOfSegment = new LinkedHashMap<>();
+      Map<UUID, List<Integer>> fragmentsOfSegment = new LinkedHashMap<>();
+      for (InputPartition partition : perSegment) {
+        LanceDistributedFtsInputPartition segment = (LanceDistributedFtsInputPartition) partition;
+        assertEquals(1, segment.getSegmentUuids().size(), "a per-segment plan owns one segment");
+        UUID uuid = segment.getSegmentUuids().get(0);
+        hostOfSegment.put(uuid, segment.preferredLocations()[0]);
+        fragmentsOfSegment.put(uuid, segment.getFragmentIds());
+      }
+
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
+      InputPartition[] grouped = scan.planInputPartitions();
+      long distinctHosts = hostOfSegment.values().stream().distinct().count();
+      assertEquals((int) distinctHosts, grouped.length, "one task per host that owns a segment");
+      assertTrue(grouped.length < perSegment.length, "grouping must plan fewer tasks");
+
+      Set<UUID> searched = new LinkedHashSet<>();
+      for (InputPartition partition : grouped) {
+        LanceDistributedFtsInputPartition group = (LanceDistributedFtsInputPartition) partition;
+        assertEquals(1, group.preferredLocations().length, "a group prefers its one host");
+        String host = group.preferredLocations()[0];
+        List<UUID> expectedSegments = new ArrayList<>();
+        Set<Integer> expectedFragments = new LinkedHashSet<>();
+        for (Map.Entry<UUID, String> entry : hostOfSegment.entrySet()) {
+          if (entry.getValue().equals(host)) {
+            expectedSegments.add(entry.getKey());
+            expectedFragments.addAll(fragmentsOfSegment.get(entry.getKey()));
+          }
+        }
+        assertEquals(expectedSegments, group.getSegmentUuids(), "the segments of " + host);
+        assertEquals(
+            new ArrayList<>(expectedFragments), group.getFragmentIds(), "the fragments of " + host);
+        for (UUID uuid : group.getSegmentUuids()) {
+          assertTrue(searched.add(uuid), "segment " + uuid + " must be searched exactly once");
+        }
+      }
+      assertEquals(hostOfSegment.keySet(), searched, "grouping must not lose a segment");
+    } finally {
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void groupedSegmentsReturnTheSameTopK() throws IOException {
+    String table = "dist_fts_grouping_rows";
+    spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");
+    for (int id = 0; id < 8; id++) {
+      // A rising term frequency and a varying document length give every row its own BM25 score,
+      // so the global top-k cannot be undone by a tie at the boundary.
+      String body = "alpha" + " beta".repeat(id % 4 + 1) + " x".repeat(id % 5);
+      spark.sql("INSERT INTO " + table + " VALUES (" + id + ", '" + body + "')");
+    }
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+    assertFalse(baseline.isEmpty(), "the namespace path should return hits");
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    try {
+      LanceDistributedFtsScan scan = scanOf(table);
+      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      List<Row> perSegment = readPartitions(scan, scan.planInputPartitions(), 3);
+
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
+      List<Row> grouped = readPartitions(scan, scan.planInputPartitions(), 3);
+
+      assertEquals(baseline, perSegment, "the per-segment plan matches the namespace path");
+      assertEquals(perSegment, grouped, "grouping must not change the merged top-k");
+
+      // Through the planner: a local session reports one executor host, so the query runs as a
+      // single grouped task that searches every segment in one scan.
+      List<Row> viaSession = spark.sql(query).collectAsList();
+      assertEquals(baseline, viaSession, "the grouped plan must match end to end");
+    } finally {
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void aGroupedTaskReportsEverySegmentItSearches() throws IOException {
+    String table = "dist_fts_grouping_metrics";
+    createTextTable(table);
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
+    try {
+      LanceDistributedFtsScan scan = scanOf(table);
+      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      PartitionReaderFactory factory = scan.createReaderFactory();
+      Set<UUID> allSegments = new LinkedHashSet<>();
+      Set<Integer> allFragments = new LinkedHashSet<>();
+      long reportedSegments = 0;
+      long reportedFragments = 0;
+      boolean sawGroup = false;
+      for (InputPartition partition : scan.planInputPartitions()) {
+        LanceDistributedFtsInputPartition group = (LanceDistributedFtsInputPartition) partition;
+        allSegments.addAll(group.getSegmentUuids());
+        allFragments.addAll(group.getFragmentIds());
+        try (PartitionReader<ColumnarBatch> reader = factory.createColumnarReader(partition)) {
+          while (reader.next()) {
+            reader.get();
+          }
+          Map<String, Long> metrics = new HashMap<>();
+          for (CustomTaskMetric metric : reader.currentMetricsValues()) {
+            metrics.put(metric.name(), metric.value());
+          }
+          assertEquals(
+              (long) group.getSegmentUuids().size(),
+              metrics.get(LanceCustomMetrics.NUM_FTS_SEGMENTS_SEARCHED),
+              "the task reports every segment it owns");
+          assertEquals(
+              (long) group.getFragmentIds().size(),
+              metrics.get(LanceCustomMetrics.NUM_FTS_FRAGMENTS_SEARCHED),
+              "the task reports the fragments it covers");
+        }
+        reportedSegments += group.getSegmentUuids().size();
+        reportedFragments += group.getFragmentIds().size();
+        sawGroup |= group.getSegmentUuids().size() > 1;
+      }
+      assertTrue(sawGroup, "three hosts must leave at least one group with several segments");
+      assertEquals(allSegments.size(), reportedSegments, "each segment is searched once");
+      assertEquals(allFragments.size(), reportedFragments, "each fragment is searched once");
+    } finally {
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * Grouping is a refinement of affinity: without a host to group by there is nothing to group, so
+   * planning keeps one task per segment and no segment is dropped.
+   */
+  @Test
+  void groupingWithoutAHostKeepsOneTaskPerSegment() {
+    String table = "dist_fts_grouping_no_host";
+    createTextTable(table);
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
+    try {
+      LanceDistributedFtsScan scan = scanOf(table);
+      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      int perSegment = scan.planInputPartitions().length;
+      assertTrue(perSegment > 1, "the fixture must plan more than one segment");
+
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
+      // No executor visible at planning time: no host to group by.
+      FtsPlacementTestSupport.pinToHosts(scan, Collections.emptyList());
+      InputPartition[] withoutHost = scan.planInputPartitions();
+      assertEquals(perSegment, withoutHost.length, "every segment keeps its own task");
+      for (InputPartition partition : withoutHost) {
+        assertEquals(
+            0,
+            ((LanceDistributedFtsInputPartition) partition).preferredLocations().length,
+            "there is no host to prefer");
+      }
+
+      // Affinity off leaves placement to the scheduler, so grouping has no host either.
+      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "false");
+      assertEquals(perSegment, scan.planInputPartitions().length, "affinity off must not group");
+    } finally {
+      spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
     }
   }
 

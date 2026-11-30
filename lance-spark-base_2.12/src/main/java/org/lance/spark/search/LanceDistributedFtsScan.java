@@ -55,6 +55,9 @@ import java.util.function.Supplier;
  * plans one partition per committed segment, hands each task the fragment scope and the corpus-wide
  * statistics the driver computed once, and lets Spark merge the per-segment top-k. The scores are
  * therefore identical to a scan over the whole index.
+ *
+ * <p>With {@code spark.sql.lance.search.fts.segment.grouping.enabled} the scan plans one task per
+ * executor host instead, and that task searches all of the host's segments in one native scan.
  */
 public class LanceDistributedFtsScan implements Scan, Batch {
   private static final long serialVersionUID = -2982129340073669543L;
@@ -175,42 +178,71 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       // the host list is only meaningful while planning.
       DatasetLeaseSettings leaseSettings = DatasetLeaseSettings.fromActiveSession();
       List<String> hosts = affinityHosts();
-      List<InputPartition> partitions = new ArrayList<>(segments.size());
+      List<FtsSegmentGrouping.Segment> planned = new ArrayList<>(segments.size());
       for (JsonNode segment : segments) {
         List<Integer> fragments = new ArrayList<>();
         for (JsonNode fragmentId : segment.path("fragments")) {
           fragments.add(fragmentId.asInt());
         }
-        UUID segmentUuid = UUID.fromString(segment.path("uuid").asText());
-        partitions.add(
-            new LanceDistributedFtsInputPartition(
-                schema,
-                pinnedOptions,
-                initialStorageOptions,
-                fullTextQueryJson,
-                segmentUuid,
-                fragments,
-                statistics,
-                limit,
-                outputColumns,
-                leaseSettings,
-                SegmentAffinity.preferredHost(segmentUuid.toString(), hosts)));
+        planned.add(
+            new FtsSegmentGrouping.Segment(
+                UUID.fromString(segment.path("uuid").asText()), fragments));
       }
-      if (partitions.isEmpty()) {
+      if (planned.isEmpty()) {
         throw new IllegalArgumentException(
             "Distributed full-text search found no FTS index segments for column '" + column + "'");
       }
+      // Without a host there is nothing to group by - affinity is off, no executor is visible yet,
+      // or planning runs outside a session - so the segment-per-task shape stays.
+      boolean grouped = DistributedFtsSettings.segmentGroupingEnabled() && !hosts.isEmpty();
+      List<InputPartition> partitions = new ArrayList<>();
+      if (grouped) {
+        for (FtsSegmentGrouping.Group group : FtsSegmentGrouping.byHost(planned, hosts)) {
+          partitions.add(
+              new LanceDistributedFtsInputPartition(
+                  schema,
+                  pinnedOptions,
+                  initialStorageOptions,
+                  fullTextQueryJson,
+                  group.segmentUuids(),
+                  group.fragmentIds(),
+                  statistics,
+                  limit,
+                  outputColumns,
+                  leaseSettings,
+                  new String[] {group.host()}));
+        }
+      } else {
+        for (FtsSegmentGrouping.Segment segment : planned) {
+          partitions.add(
+              new LanceDistributedFtsInputPartition(
+                  schema,
+                  pinnedOptions,
+                  initialStorageOptions,
+                  fullTextQueryJson,
+                  Collections.singletonList(segment.uuid()),
+                  segment.fragmentIds(),
+                  statistics,
+                  limit,
+                  outputColumns,
+                  leaseSettings,
+                  SegmentAffinity.preferredHost(segment.uuid().toString(), hosts)));
+        }
+      }
       if (LOG.isDebugEnabled()) {
         LOG.debug(
-            "Lance distributed FTS plan: column={}, segments={}, affinityHosts={}",
+            "Lance distributed FTS plan: column={}, segments={}, partitions={}, affinityHosts={},"
+                + " grouped={}",
             column,
+            planned.size(),
             partitions.size(),
-            hosts.size());
+            hosts.size(),
+            grouped);
       }
       if (profileEnabled) {
         LOG.warn(
             "FTS_PLAN_METRICS plan_ms={} open_ms={} segments_ms={} stats_ms={} partitions={}"
-                + " version={} stats_source={}",
+                + " version={} stats_source={} grouped={}",
             (System.nanoTime() - planStart) / NANOS_PER_MILLI,
             openNs / NANOS_PER_MILLI,
             segmentsNs / NANOS_PER_MILLI,
@@ -221,7 +253,8 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                 sidecarBefore,
                 FtsStatsCache.stats(),
                 vocabularyBefore,
-                FtsVocabularySidecar.stats()));
+                FtsVocabularySidecar.stats()),
+            grouped);
       }
       return partitions.toArray(new InputPartition[0]);
     } catch (IOException e) {

@@ -343,7 +343,7 @@ public final class LanceCustomMetrics {
 
     @Override
     public String description() {
-      return "number of data fragments this FTS segment task scanned";
+      return "number of data fragments this FTS task scanned";
     }
   }
 

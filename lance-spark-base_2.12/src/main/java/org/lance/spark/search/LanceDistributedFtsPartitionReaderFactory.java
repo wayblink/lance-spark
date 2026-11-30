@@ -44,6 +44,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
 
 /**
  * Creates one reader per FTS segment partition; each reader borrows the dataset through the
@@ -80,7 +81,7 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
         (LanceDistributedFtsInputPartition) partition, profileEnabled);
   }
 
-  /** Reads one segment's top-k rows for the query. */
+  /** Reads one partition's top-k rows for the query. */
   static class LanceDistributedFtsPartitionReader implements PartitionReader<ColumnarBatch> {
     private static final Logger LOG =
         LoggerFactory.getLogger(LanceDistributedFtsPartitionReader.class);
@@ -166,7 +167,9 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
                 .limit(partition.getLimit())
                 .fullTextQuery(
                     FullTextQueryUtils.stringToFullTextQuery(partition.getFullTextQueryJson()))
-                .ftsSegments(Collections.singletonList(partition.getSegmentUuid()))
+                // One segment unless grouping is on, in which case the task searches every segment
+                // its host owns in this one scan.
+                .ftsSegments(partition.getSegmentUuids())
                 .ftsCorpusStatistics(partition.getCorpusStatistics())
                 // The partition projects _score itself when it is selected; auto-projection is the
                 // deprecated path and warns once per segment task.
@@ -187,7 +190,7 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
       } catch (RuntimeException e) {
         close();
         throw new IOException(
-            "Failed to open the FTS segment scan for " + partition.getSegmentUuid(), e);
+            "Failed to open the FTS segment scan for " + partition.getSegmentUuids(), e);
       }
     }
 
@@ -227,11 +230,21 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
               indexCacheHits,
               indexCacheMisses,
               partitionId,
-              partition.getSegmentUuid()));
+              partition.getSegmentUuids()));
     }
 
+    /**
+     * The {@code segment} field lists every segment the task searched, comma separated; it stays a
+     * single UUID unless segment grouping is on.
+     */
     static String taskMetricsLine(
-        long openNs, long scanNs, long rows, long hits, long misses, int partition, UUID segment) {
+        long openNs,
+        long scanNs,
+        long rows,
+        long hits,
+        long misses,
+        int partition,
+        List<UUID> segments) {
       return String.format(
           Locale.ROOT,
           "FTS_TASK_METRICS open_ms=%d scan_ms=%d rows=%d hits=%d misses=%d partition=%d"
@@ -242,7 +255,7 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
           hits,
           misses,
           partition,
-          segment);
+          segments.stream().map(UUID::toString).collect(Collectors.joining(",")));
     }
 
     /**
@@ -252,7 +265,10 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
      */
     private CustomTaskMetric[] buildTaskMetrics() {
       List<CustomTaskMetric> metrics = new ArrayList<>(profileEnabled ? 9 : 4);
-      metrics.add(metric(LanceCustomMetrics.NUM_FTS_SEGMENTS_SEARCHED, () -> 1L));
+      metrics.add(
+          metric(
+              LanceCustomMetrics.NUM_FTS_SEGMENTS_SEARCHED,
+              () -> (long) partition.getSegmentUuids().size()));
       metrics.add(
           metric(
               LanceCustomMetrics.NUM_FTS_FRAGMENTS_SEARCHED,

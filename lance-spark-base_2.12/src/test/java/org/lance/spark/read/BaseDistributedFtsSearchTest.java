@@ -64,6 +64,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -326,6 +328,9 @@ public abstract class BaseDistributedFtsSearchTest {
     try {
       spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
       spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+      // This test pins the per-query sidecar behaviour; the vocabulary export would answer the
+      // statistics first and leave the per-query entries unused.
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "false");
 
       FtsStatsTestSupport.reset();
       List<Row> first = spark.sql(query).collectAsList();
@@ -343,6 +348,7 @@ public abstract class BaseDistributedFtsSearchTest {
       assertScoresMatch(baseline, first);
       assertScoresMatch(baseline, second);
     } finally {
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
       spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
       spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
     }
@@ -375,6 +381,139 @@ public abstract class BaseDistributedFtsSearchTest {
     } finally {
       spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
       spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void theVocabularyAnswersNewQueriesWithoutANativeStatisticsScan() throws IOException {
+    String table = "dist_fts_vocabulary";
+    createTextTable(table);
+    String firstQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+    String secondQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'gamma delta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baselineFirst = spark.sql(firstQuery).collectAsList();
+    List<Row> baselineSecond = spark.sql(secondQuery).collectAsList();
+
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      FtsStatsTestSupport.reset();
+
+      List<Row> first = spark.sql(firstQuery).collectAsList();
+      FtsStatsTestSupport.Snapshot afterFirst = FtsStatsTestSupport.snapshot();
+      assertEquals(1, afterFirst.vocabularyExports, "the first plan exports the vocabulary once");
+      assertTrue(hasVocabularyExport(table), "the export must be written under _lance_spark");
+
+      // A different query text cannot come from the in-process cache: it must be answered by the
+      // exported vocabulary, without another native statistics scan.
+      List<Row> second = spark.sql(secondQuery).collectAsList();
+      FtsStatsTestSupport.Snapshot afterSecond = FtsStatsTestSupport.snapshot();
+      assertEquals(0, afterSecond.nativeLoads, "a new query reads the exported vocabulary");
+      assertTrue(afterSecond.vocabularyHits >= 2, "both queries are answered from the vocabulary");
+
+      assertScoresMatch(baselineFirst, first);
+      assertScoresMatch(baselineSecond, second);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void aRemovedVocabularyExportFallsBackToTheNativeStatistics() throws IOException {
+    String table = "dist_fts_vocabulary_gone";
+    createTextTable(table);
+    String firstQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+    String secondQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'gamma delta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baseline = spark.sql(secondQuery).collectAsList();
+
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      FtsStatsTestSupport.reset();
+      spark.sql(firstQuery).collectAsList();
+
+      List<Path> exports = vocabularyExports(table);
+      assertEquals(1, exports.size(), "one export per dataset version");
+      Files.delete(exports.get(0));
+
+      FtsStatsTestSupport.Snapshot before = FtsStatsTestSupport.snapshot();
+      List<Row> second = spark.sql(secondQuery).collectAsList();
+      FtsStatsTestSupport.Snapshot after = FtsStatsTestSupport.snapshot();
+
+      assertEquals(
+          1,
+          after.vocabularyFallbacks - before.vocabularyFallbacks,
+          "the missing export must be reported as a fallback");
+      assertTrue(
+          after.nativeLoads - before.nativeLoads >= 1,
+          "the fallback computes the statistics natively");
+      assertScoresMatch(baseline, second);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void aDisabledVocabularyKeepsTheNativeStatisticsPath() {
+    String table = "dist_fts_vocabulary_off";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "false");
+      FtsStatsTestSupport.reset();
+
+      List<Row> rows = spark.sql(query).collectAsList();
+
+      FtsStatsTestSupport.Snapshot snapshot = FtsStatsTestSupport.snapshot();
+      assertEquals(1, snapshot.nativeLoads, "the per-query statistics path is still used");
+      assertEquals(0, snapshot.vocabularyExports, "a disabled vocabulary writes nothing");
+      assertEquals(0, snapshot.vocabularyHits, "a disabled vocabulary answers nothing");
+      assertScoresMatch(baseline, rows);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /** Whether the vocabulary export of this table exists under the shared namespace root. */
+  private static boolean hasVocabularyExport(String table) throws IOException {
+    return !vocabularyExports(table).isEmpty();
+  }
+
+  private static List<Path> vocabularyExports(String table) throws IOException {
+    try (Stream<Path> files = Files.walk(namespaceRoot)) {
+      return files
+          .filter(path -> path.toString().contains(table))
+          .filter(path -> path.toString().endsWith(".tdf"))
+          .collect(Collectors.toList());
     }
   }
 

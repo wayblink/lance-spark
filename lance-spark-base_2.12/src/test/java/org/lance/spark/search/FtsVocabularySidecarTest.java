@@ -1,0 +1,300 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.lance.spark.search;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The vocabulary sidecar decides when an export is needed, caches that decision per dataset
+ * version, and degrades to the native statistics path on every failure. None of those decisions may
+ * make a query fail.
+ */
+class FtsVocabularySidecarTest {
+  private static final String COLUMN = "body";
+  private static final String QUERY = "alpha beta";
+  private static final long VERSION = 7L;
+  private static final String SUMMARY =
+      "{\"column\":\"body\",\"output_path\":\"ignored\",\"segments\":1,"
+          + "\"total_fragments\":1,\"covered_fragments\":1,\"num_docs\":6,\"total_tokens\":9,"
+          + "\"terms\":5,\"blocks\":1,\"bytes\":4096,\"fingerprint\":\"abc123\"}";
+  private static final String STATISTICS =
+      "{\"total_tokens\":9,\"num_docs\":6,\"token_docs\":{\"alpha\":5,\"beta\":3}}";
+
+  @TempDir Path tempDir;
+
+  private URI datasetRoot;
+  private InMemoryFileStore files;
+  private FtsVocabularySidecar sidecar;
+
+  @BeforeEach
+  void setUp() {
+    FtsVocabularySidecar.resetForTest();
+    datasetRoot = tempDir.resolve("table.lance").toUri();
+    files = new InMemoryFileStore();
+    sidecar = new FtsVocabularySidecar(files);
+  }
+
+  @Test
+  void theTableLivesOutsideTheDirectoriesLanceManages() {
+    URI entry = FtsVocabularySidecar.entryUri(datasetRoot, VERSION, COLUMN);
+    String path = entry.getPath();
+
+    assertTrue(path.startsWith(datasetRoot.getPath()), path);
+    assertTrue(path.contains("/_lance_spark/fts_vocabulary/"), path);
+    assertFalse(
+        path.contains("/_indices/"), "cleanup_old_versions may delete unreferenced indices");
+    assertTrue(path.endsWith("/" + COLUMN + "/v" + VERSION + ".tdf"), path);
+    assertTrue(
+        FtsVocabularySidecar.entryUri(datasetRoot, VERSION + 1, COLUMN)
+            .getPath()
+            .endsWith("/v" + (VERSION + 1) + ".tdf"),
+        "the version is part of the file name");
+    assertFalse(
+        FtsVocabularySidecar.entryUri(datasetRoot, VERSION, "title")
+            .getPath()
+            .contains("/" + COLUMN + "/"),
+        "the column is part of the directory name");
+  }
+
+  @Test
+  void aColumnNameThatIsNotAPathSegmentIsEscaped() {
+    String path = FtsVocabularySidecar.entryUri(datasetRoot, VERSION, "a/b c").getPath();
+
+    assertFalse(path.contains("/a/b c/"), path);
+    assertTrue(path.contains("/_lance_spark/fts_vocabulary/"), path);
+  }
+
+  @Test
+  void anExistingExportIsNotRewritten() {
+    files.existing.add(FtsVocabularySidecar.entryUri(datasetRoot, VERSION, COLUMN));
+    int[] exports = {0};
+
+    Optional<FtsVocabularySidecar.Export> export =
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, path -> exports[0]++ + "");
+
+    assertTrue(export.isPresent(), "an existing export is usable");
+    assertEquals(0, exports[0], "no export is needed when the file is already there");
+    assertEquals(0, FtsVocabularySidecar.stats().exports);
+    assertEquals(1, files.existsCalls);
+  }
+
+  @Test
+  void theExportRunsOncePerDatasetVersionAndColumn() {
+    int[] exports = {0};
+    FtsVocabularySidecar.Exporter exporter =
+        path -> {
+          exports[0]++;
+          return SUMMARY;
+        };
+
+    Optional<FtsVocabularySidecar.Export> first =
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, exporter);
+    Optional<FtsVocabularySidecar.Export> second =
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, exporter);
+
+    assertTrue(first.isPresent());
+    assertTrue(second.isPresent());
+    assertEquals(1, exports[0], "the process cache must not export again");
+    assertEquals(1, files.existsCalls, "a cache hit must not stat the file system again");
+    assertEquals("abc123", first.get().fingerprint);
+    assertEquals(6, first.get().numDocs);
+    assertEquals(9, first.get().totalTokens);
+    assertEquals(4096, first.get().bytes);
+    assertEquals(1, FtsVocabularySidecar.stats().exports);
+
+    sidecar.ensureExport(datasetRoot, VERSION + 1, COLUMN, exporter);
+    assertEquals(2, exports[0], "a new dataset version needs its own export");
+
+    sidecar.ensureExport(datasetRoot, VERSION + 1, "title", exporter);
+    assertEquals(3, exports[0], "a new column needs its own export");
+  }
+
+  @Test
+  void aFailedExportIsCachedAsUnusable() {
+    FtsVocabularySidecar.Exporter failing =
+        path -> {
+          throw new IllegalStateException("read-only table");
+        };
+
+    assertFalse(sidecar.ensureExport(datasetRoot, VERSION, COLUMN, failing).isPresent());
+    assertFalse(sidecar.ensureExport(datasetRoot, VERSION, COLUMN, failing).isPresent());
+
+    FtsVocabularySidecar.Stats stats = FtsVocabularySidecar.stats();
+    assertEquals(1, stats.exportFailures, "the failure is reported once, not retried per query");
+    assertEquals(0, stats.exports);
+  }
+
+  @Test
+  void aSummaryWithoutTheCorpusTotalsIsUnusable() {
+    files.existing.clear();
+    String noTotals =
+        "{\"column\":\"body\",\"segments\":1,\"bytes\":4096,\"fingerprint\":\"abc123\"}";
+
+    assertFalse(sidecar.ensureExport(datasetRoot, VERSION, COLUMN, path -> noTotals).isPresent());
+    assertTrue(
+        files.deleted.contains(FtsVocabularySidecar.entryUri(datasetRoot, VERSION, COLUMN)),
+        "an export that cannot be trusted is removed so a later version can retry");
+    assertEquals(1, FtsVocabularySidecar.stats().exportFailures);
+  }
+
+  @Test
+  void aSummaryForAnotherColumnOrWithoutBytesIsUnusable() {
+    String otherColumn = SUMMARY.replace("\"column\":\"body\"", "\"column\":\"title\"");
+    String noBytes = SUMMARY.replace("\"bytes\":4096", "\"bytes\":0");
+
+    assertFalse(
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, path -> otherColumn).isPresent());
+    // A new version is a new decision, so the second bad summary is exported and rejected again
+    // instead of being hidden by the cached failure of the first.
+    assertFalse(
+        sidecar.ensureExport(datasetRoot, VERSION + 1, COLUMN, path -> noBytes).isPresent());
+    assertEquals(2, FtsVocabularySidecar.stats().exportFailures);
+  }
+
+  @Test
+  void aLookupHitReturnsTheScorerPayload() {
+    String[] lookedUpPath = {null};
+    Optional<byte[]> statistics =
+        sidecar.statistics(
+            datasetRoot,
+            VERSION,
+            COLUMN,
+            QUERY,
+            path -> SUMMARY,
+            (column, queryText, path) -> {
+              assertEquals(COLUMN, column);
+              assertEquals(QUERY, queryText);
+              lookedUpPath[0] = path;
+              return STATISTICS;
+            });
+
+    assertTrue(statistics.isPresent());
+    assertArrayEquals(STATISTICS.getBytes(StandardCharsets.UTF_8), statistics.get());
+    assertTrue(lookedUpPath[0].endsWith("/" + COLUMN + "/v" + VERSION + ".tdf"), lookedUpPath[0]);
+    FtsVocabularySidecar.Stats stats = FtsVocabularySidecar.stats();
+    assertEquals(1, stats.hits);
+    assertEquals(0, stats.fallbacks);
+  }
+
+  @Test
+  void aFailedLookupFallsBackAndForgetsTheBrokenExport() {
+    int[] exports = {0};
+    int[] lookups = {0};
+    FtsVocabularySidecar.Exporter exporter =
+        path -> {
+          exports[0]++;
+          return SUMMARY;
+        };
+
+    Optional<byte[]> first =
+        sidecar.statistics(
+            datasetRoot,
+            VERSION,
+            COLUMN,
+            QUERY,
+            exporter,
+            (column, queryText, path) -> {
+              lookups[0]++;
+              throw new IllegalStateException("file is not a corpus statistics table");
+            });
+    assertFalse(first.isPresent(), "a failed lookup degrades to the native path");
+
+    assertEquals(1, FtsVocabularySidecar.stats().fallbacks);
+    assertEquals(
+        FtsVocabularySidecar.entryUri(datasetRoot, VERSION, COLUMN),
+        files.deleted.get(0),
+        "the damaged export is removed so it can be rebuilt");
+
+    // The cache was invalidated, so the next plan exports again instead of using the same file.
+    sidecar.statistics(
+        datasetRoot,
+        VERSION,
+        COLUMN,
+        QUERY,
+        exporter,
+        (column, queryText, path) -> {
+          lookups[0]++;
+          return STATISTICS;
+        });
+    assertEquals(2, lookups[0]);
+    assertEquals(2, exports[0], "a failed lookup forces a fresh export");
+  }
+
+  @Test
+  void anUnreadableFileSystemDegradesInsteadOfFailing() {
+    FtsVocabularySidecar failing = new FtsVocabularySidecar(new FailingFileStore());
+
+    Optional<byte[]> statistics =
+        failing.statistics(
+            datasetRoot,
+            VERSION,
+            COLUMN,
+            QUERY,
+            path -> {
+              throw new IOException("read denied");
+            },
+            (column, queryText, path) -> STATISTICS);
+
+    assertFalse(statistics.isPresent());
+    assertEquals(1, FtsVocabularySidecar.stats().exportFailures);
+  }
+
+  /** Counts the file-system calls the sidecar makes, so the cache can be observed. */
+  private static final class InMemoryFileStore implements FtsVocabularySidecar.FileStore {
+    final Set<URI> existing = new HashSet<>();
+    final List<URI> deleted = new ArrayList<>();
+    int existsCalls;
+
+    @Override
+    public boolean exists(URI file) {
+      existsCalls++;
+      return existing.contains(file);
+    }
+
+    @Override
+    public void delete(URI file) {
+      deleted.add(file);
+      existing.remove(file);
+    }
+  }
+
+  private static final class FailingFileStore implements FtsVocabularySidecar.FileStore {
+    @Override
+    public boolean exists(URI file) throws IOException {
+      throw new IOException("no file system for the scheme");
+    }
+
+    @Override
+    public void delete(URI file) throws IOException {
+      throw new IOException("no file system for the scheme");
+    }
+  }
+}

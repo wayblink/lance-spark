@@ -99,6 +99,30 @@ class FtsStatsCacheTest {
     assertEquals(1, stats.sidecarWriteFailures);
   }
 
+  @Test
+  void aVocabularyHitSkipsBothTheSidecarAndTheNativeLoader() throws Exception {
+    byte[] result =
+        FtsStatsCache.statistics(
+            PLAN_KEY,
+            datasetRoot,
+            7L,
+            "body",
+            QUERY,
+            SEGMENTS_JSON,
+            () -> java.util.Optional.of(STATISTICS),
+            () -> {
+              nativeLoads.incrementAndGet();
+              return STATISTICS;
+            });
+
+    assertEquals(MAPPER.readTree(STATISTICS), MAPPER.readTree(result));
+    assertEquals(0, nativeLoads.get(), "the vocabulary payload is the statistics");
+    FtsStatsCache.Stats stats = FtsStatsCache.stats();
+    assertEquals(0, stats.nativeLoads);
+    assertEquals(0, stats.sidecarMisses, "a vocabulary hit must not read the per-query sidecar");
+    assertEquals(0, stats.sidecarWrites);
+  }
+
   private byte[] load() {
     return FtsStatsCache.statistics(
         PLAN_KEY,

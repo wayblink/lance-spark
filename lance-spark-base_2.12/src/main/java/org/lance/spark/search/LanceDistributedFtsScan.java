@@ -32,12 +32,15 @@ import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Runs a full-text match as one Spark task per FTS index segment.
@@ -136,6 +139,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
               column,
               queryText,
               segmentsJson,
+              vocabularyLoader(dataset, version),
               () -> dataset.ftsCorpusStatistics(column, queryText));
       JsonNode segments = root.path("segments");
       List<InputPartition> partitions = new ArrayList<>(segments.size());
@@ -164,6 +168,36 @@ public class LanceDistributedFtsScan implements Scan, Batch {
     } catch (IOException e) {
       throw new RuntimeException("Failed to parse the FTS index description", e);
     }
+  }
+
+  /**
+   * The vocabulary export lookup for this plan, or {@code null} when the export is disabled or the
+   * dataset root cannot be addressed.
+   *
+   * <p>The loader runs only when the in-process cache misses, so a repeated query never pays for
+   * the one-time export. It writes the export through the native library with the dataset's own
+   * storage options, then asks the native library to tokenize the query and look the tokens up.
+   * Both steps degrade to {@link Optional#empty()}: the per-query statistics path stays correct.
+   */
+  private Supplier<Optional<byte[]>> vocabularyLoader(Dataset dataset, long version) {
+    if (!DistributedFtsSettings.vocabularyEnabled()) {
+      return null;
+    }
+    Optional<URI> root = FtsVocabularySidecar.parseRoot(dataset.uri());
+    if (!root.isPresent()) {
+      return null;
+    }
+    return () ->
+        FtsStatsCache.vocabulary()
+            .statistics(
+                root.get(),
+                version,
+                column,
+                queryText,
+                path -> dataset.writeFtsCorpusStats(column, path),
+                (lookupColumn, lookupQuery, vocabularyPath) ->
+                    dataset.ftsCorpusStatisticsFromVocabulary(
+                        lookupColumn, lookupQuery, vocabularyPath));
   }
 
   @Override

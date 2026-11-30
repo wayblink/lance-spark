@@ -36,6 +36,7 @@ public final class FtsStatsTestSupport {
   public static Snapshot snapshot() {
     FtsPlanCache.Stats memory = FtsPlanCache.statisticsStats();
     FtsStatsCache.Stats sidecar = FtsStatsCache.stats();
+    FtsVocabularySidecar.Stats vocabulary = FtsVocabularySidecar.stats();
     return new Snapshot(
         memory.hits,
         memory.misses,
@@ -43,7 +44,12 @@ public final class FtsStatsTestSupport {
         sidecar.sidecarMisses,
         sidecar.sidecarWrites,
         sidecar.sidecarWriteFailures,
-        sidecar.nativeLoads);
+        sidecar.nativeLoads,
+        vocabulary.exports,
+        vocabulary.exportFailures,
+        vocabulary.hits,
+        vocabulary.misses,
+        vocabulary.fallbacks);
   }
 
   /** An immutable view of the planning counters. */
@@ -55,6 +61,11 @@ public final class FtsStatsTestSupport {
     public final long sidecarWrites;
     public final long sidecarWriteFailures;
     public final long nativeLoads;
+    public final long vocabularyExports;
+    public final long vocabularyExportFailures;
+    public final long vocabularyHits;
+    public final long vocabularyMisses;
+    public final long vocabularyFallbacks;
 
     Snapshot(
         long memoryHits,
@@ -63,7 +74,12 @@ public final class FtsStatsTestSupport {
         long sidecarMisses,
         long sidecarWrites,
         long sidecarWriteFailures,
-        long nativeLoads) {
+        long nativeLoads,
+        long vocabularyExports,
+        long vocabularyExportFailures,
+        long vocabularyHits,
+        long vocabularyMisses,
+        long vocabularyFallbacks) {
       this.memoryHits = memoryHits;
       this.memoryMisses = memoryMisses;
       this.sidecarHits = sidecarHits;
@@ -71,6 +87,11 @@ public final class FtsStatsTestSupport {
       this.sidecarWrites = sidecarWrites;
       this.sidecarWriteFailures = sidecarWriteFailures;
       this.nativeLoads = nativeLoads;
+      this.vocabularyExports = vocabularyExports;
+      this.vocabularyExportFailures = vocabularyExportFailures;
+      this.vocabularyHits = vocabularyHits;
+      this.vocabularyMisses = vocabularyMisses;
+      this.vocabularyFallbacks = vocabularyFallbacks;
     }
   }
 }

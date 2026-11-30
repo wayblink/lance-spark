@@ -197,7 +197,8 @@ final class FtsStatsSidecar {
         && root.path(STATISTICS).isObject();
   }
 
-  private static String safeTableName(String column) {
+  /** A column name that is safe as a single path segment; shared with the vocabulary sidecar. */
+  static String safeTableName(String column) {
     StringBuilder name = new StringBuilder();
     boolean changed = false;
     for (int i = 0; i < column.length() && i < 48; i++) {

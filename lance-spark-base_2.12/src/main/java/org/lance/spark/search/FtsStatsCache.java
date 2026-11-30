@@ -28,6 +28,8 @@ import java.util.function.Supplier;
  *
  * <ol>
  *   <li>the in-process {@link FtsPlanCache}, keyed by dataset URI, version, column and query text;
+ *   <li>the per-version {@link FtsVocabularySidecar}, which answers a new query by tokenizing it
+ *       natively and looking the tokens up in one exported term table;
  *   <li>the dataset's {@link FtsStatsSidecar}, keyed by version, column, query text and a
  *       fingerprint of the index segments;
  *   <li>a native {@code Dataset.ftsCorpusStatistics} computation, whose result is written back to
@@ -44,6 +46,7 @@ final class FtsStatsCache {
   private static final Counters COUNTERS = new Counters();
 
   private static volatile FtsStatsSidecar sidecar;
+  private static volatile FtsVocabularySidecar vocabulary;
   private static volatile boolean writeFailureReported;
 
   private FtsStatsCache() {}
@@ -67,12 +70,41 @@ final class FtsStatsCache {
       String queryText,
       String segmentsJson,
       Supplier<byte[]> nativeLoader) {
+    return statistics(
+        cacheKey, datasetRoot, version, column, queryText, segmentsJson, null, nativeLoader);
+  }
+
+  /**
+   * The statistics for one query, from memory, the vocabulary export, the per-query sidecar or
+   * {@code nativeLoader}, in that order.
+   *
+   * <p>{@code vocabularyLoader} is {@code null} when the vocabulary export is disabled or cannot be
+   * addressed at all; a present loader returns the same statistics payload the native computation
+   * would, so the executor cannot tell which path produced it.
+   */
+  static byte[] statistics(
+      String cacheKey,
+      String datasetRoot,
+      long version,
+      String column,
+      String queryText,
+      String segmentsJson,
+      Supplier<Optional<byte[]>> vocabularyLoader,
+      Supplier<byte[]> nativeLoader) {
     return FtsPlanCache.statistics(
         cacheKey,
         version,
         column,
         queryText,
-        () -> load(datasetRoot, version, column, queryText, segmentsJson, nativeLoader));
+        () ->
+            load(
+                datasetRoot,
+                version,
+                column,
+                queryText,
+                segmentsJson,
+                vocabularyLoader,
+                nativeLoader));
   }
 
   /** Counters for tests and diagnostics. */
@@ -83,11 +115,28 @@ final class FtsStatsCache {
   static void resetForTest() {
     COUNTERS.reset();
     sidecar = null;
+    vocabulary = null;
     writeFailureReported = false;
+    FtsVocabularySidecar.resetForTest();
   }
 
   static void setSidecarForTest(FtsStatsSidecar testSidecar) {
     sidecar = testSidecar;
+  }
+
+  /** The vocabulary sidecar; package-private so the scan can plan with it. */
+  static FtsVocabularySidecar vocabulary() {
+    FtsVocabularySidecar current = vocabulary;
+    if (current == null) {
+      synchronized (FtsStatsCache.class) {
+        current = vocabulary;
+        if (current == null) {
+          current = new FtsVocabularySidecar(new HadoopVocabularyStore());
+          vocabulary = current;
+        }
+      }
+    }
+    return current;
   }
 
   private static byte[] load(
@@ -96,7 +145,19 @@ final class FtsStatsCache {
       String column,
       String queryText,
       String segmentsJson,
+      Supplier<Optional<byte[]>> vocabularyLoader,
       Supplier<byte[]> nativeLoader) {
+    if (vocabularyLoader != null) {
+      Optional<byte[]> fromVocabulary = vocabularyLoader.get();
+      if (fromVocabulary.isPresent()) {
+        LOG.debug(
+            "FTS corpus statistics served from the vocabulary export: column={}, version={}",
+            column,
+            version);
+        return fromVocabulary.get();
+      }
+    }
+
     Optional<URI> root = FtsStatsSidecar.parseRoot(datasetRoot);
     if (!root.isPresent() || !DistributedFtsSettings.sidecarEnabled()) {
       COUNTERS.nativeLoads.incrementAndGet();

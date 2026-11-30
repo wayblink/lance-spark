@@ -75,7 +75,7 @@ final class HadoopSidecarStore implements SidecarStore {
   }
 
   /** The Spark Hadoop configuration, or a plain one outside a Spark session. */
-  private static Configuration configuration() {
+  static Configuration configuration() {
     try {
       return SparkSession.active().sparkContext().hadoopConfiguration();
     } catch (RuntimeException e) {
@@ -83,7 +83,7 @@ final class HadoopSidecarStore implements SidecarStore {
     }
   }
 
-  private static Path toPath(URI entry) {
+  static Path toPath(URI entry) {
     String scheme = entry.getScheme();
     if (scheme == null) {
       return new Path(new File(entry.getPath()).getAbsolutePath());

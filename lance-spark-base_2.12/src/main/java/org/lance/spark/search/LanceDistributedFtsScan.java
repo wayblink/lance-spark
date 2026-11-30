@@ -18,11 +18,13 @@ import org.lance.ipc.FullTextQuery;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.internal.DatasetLeaseSettings;
 import org.lance.spark.read.metric.LanceCustomMetrics;
 import org.lance.spark.utils.Utils;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.metric.CustomMetric;
 import org.apache.spark.sql.connector.read.Batch;
 import org.apache.spark.sql.connector.read.InputPartition;
@@ -30,10 +32,13 @@ import org.apache.spark.sql.connector.read.PartitionReaderFactory;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -54,6 +59,7 @@ import java.util.function.Supplier;
 public class LanceDistributedFtsScan implements Scan, Batch {
   private static final long serialVersionUID = -2982129340073669543L;
   private static final ObjectMapper MAPPER = new ObjectMapper();
+  private static final Logger LOG = LoggerFactory.getLogger(LanceDistributedFtsScan.class);
 
   private final StructType schema;
   private final LanceSparkReadOptions readOptions;
@@ -63,6 +69,12 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   private final String queryText;
   private final int limit;
   private final List<String> outputColumns;
+
+  /**
+   * The hosts segments are pinned to instead of the executors the session reports; {@code null}
+   * means "ask the session". Package-private so a test can plan placement without a cluster.
+   */
+  private List<String> affinityHostsOverride;
 
   public LanceDistributedFtsScan(
       StructType schema,
@@ -142,32 +154,71 @@ public class LanceDistributedFtsScan implements Scan, Batch {
               vocabularyLoader(dataset, version),
               () -> dataset.ftsCorpusStatistics(column, queryText));
       JsonNode segments = root.path("segments");
+      // Both decisions are resolved once on the driver: an executor cannot read the SQL conf, and
+      // the host list is only meaningful while planning.
+      DatasetLeaseSettings leaseSettings = DatasetLeaseSettings.fromActiveSession();
+      List<String> hosts = affinityHosts();
       List<InputPartition> partitions = new ArrayList<>(segments.size());
       for (JsonNode segment : segments) {
         List<Integer> fragments = new ArrayList<>();
         for (JsonNode fragmentId : segment.path("fragments")) {
           fragments.add(fragmentId.asInt());
         }
+        UUID segmentUuid = UUID.fromString(segment.path("uuid").asText());
         partitions.add(
             new LanceDistributedFtsInputPartition(
                 schema,
                 pinnedOptions,
                 initialStorageOptions,
                 fullTextQueryJson,
-                UUID.fromString(segment.path("uuid").asText()),
+                segmentUuid,
                 fragments,
                 statistics,
                 limit,
-                outputColumns));
+                outputColumns,
+                leaseSettings,
+                SegmentAffinity.preferredHost(segmentUuid.toString(), hosts)));
       }
       if (partitions.isEmpty()) {
         throw new IllegalArgumentException(
             "Distributed full-text search found no FTS index segments for column '" + column + "'");
       }
+      if (LOG.isDebugEnabled()) {
+        LOG.debug(
+            "Lance distributed FTS plan: column={}, segments={}, affinityHosts={}",
+            column,
+            partitions.size(),
+            hosts.size());
+      }
       return partitions.toArray(new InputPartition[0]);
     } catch (IOException e) {
       throw new RuntimeException("Failed to parse the FTS index description", e);
     }
+  }
+
+  /**
+   * Hosts to pin segments to: the hosts the session's executors run on while affinity is on, none
+   * when it is off, when no executor is visible yet, or when planning happens outside a session (a
+   * unit test). Empty simply means "let Spark place the task", which is also the answer when a
+   * preference cannot be computed.
+   */
+  private List<String> affinityHosts() {
+    if (!DistributedFtsSettings.affinityEnabled()) {
+      return Collections.emptyList();
+    }
+    if (affinityHostsOverride != null) {
+      return affinityHostsOverride;
+    }
+    try {
+      return SegmentAffinity.executorHosts(SparkSession.active().sparkContext());
+    } catch (RuntimeException e) {
+      return Collections.emptyList();
+    }
+  }
+
+  /** Plans placement against {@code hosts} instead of the executors. Only tests use it. */
+  void pinToHostsForTest(List<String> hosts) {
+    this.affinityHostsOverride = hosts;
   }
 
   /**
@@ -207,7 +258,15 @@ public class LanceDistributedFtsScan implements Scan, Batch {
 
   @Override
   public CustomMetric[] supportedCustomMetrics() {
-    return LanceCustomMetrics.distributedFtsMetrics();
+    CustomMetric[] segmentMetrics = LanceCustomMetrics.distributedFtsMetrics();
+    // The segment tasks report the dataset lease counters as well: they either opened the dataset
+    // or reused the open an earlier task on this executor made. BatchScanExec fails a query whose
+    // task reports a name the scan did not declare, so both are added here; the metric classes are
+    // the ones the search path already declares instead of a second definition.
+    CustomMetric[] metrics = Arrays.copyOf(segmentMetrics, segmentMetrics.length + 2);
+    metrics[segmentMetrics.length] = new LanceCustomMetrics.NumDatasetOpensMetric();
+    metrics[segmentMetrics.length + 1] = new LanceCustomMetrics.NumDatasetLeaseHitsMetric();
+    return metrics;
   }
 
   /**

@@ -23,7 +23,10 @@ import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.FullTextQuery;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.internal.DatasetLease;
+import org.lance.spark.internal.LeaseRegistry;
 import org.lance.spark.search.DistributedFtsSettings;
+import org.lance.spark.search.FtsPlacementTestSupport;
 import org.lance.spark.search.FtsStatsTestSupport;
 import org.lance.spark.search.LanceDistributedFtsInputPartition;
 import org.lance.spark.search.LanceDistributedFtsScan;
@@ -166,6 +169,107 @@ public abstract class BaseDistributedFtsSearchTest {
       assertEquals(baseline.get(i).getInt(0), distributed.get(i).getInt(0), "row " + i);
       assertEquals(
           baseline.get(i).getFloat(1), distributed.get(i).getFloat(1), 1e-6f, "score " + i);
+    }
+  }
+
+  @Test
+  void aSecondQueryReusesTheDatasetAnEarlierTaskOpened() {
+    String table = "dist_fts_lease";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    DatasetLease.resetForTest();
+    try {
+      org.apache.spark.sql.Dataset<Row> firstResult = spark.sql(query);
+      List<Row> first = firstResult.collectAsList();
+      LeaseRegistry.Stats afterFirst = DatasetLease.stats();
+      long acquisitions = afterFirst.opens() + afterFirst.hits();
+      assertTrue(
+          acquisitions > 1,
+          "the fixture must plan more than one segment task, lease stats: " + afterFirst);
+      assertEquals(
+          1L,
+          afterFirst.opens(),
+          "one open must serve every segment task on this executor, lease stats: " + afterFirst);
+      assertEquals(
+          acquisitions - 1,
+          afterFirst.hits(),
+          "every other segment task must reuse that open, lease stats: " + afterFirst);
+
+      // The counters are task metrics, so the scan has to declare them for the UI to show them.
+      String metrics = scanMetrics(firstResult.queryExecution().executedPlan());
+      assertTrue(
+          metrics.contains("numDatasetOpens") && metrics.contains("numDatasetLeaseHits"),
+          "the lease counters must be declared and reported:\n" + metrics);
+
+      List<Row> second = spark.sql(query).collectAsList();
+      LeaseRegistry.Stats afterSecond = DatasetLease.stats();
+      assertEquals(
+          1L,
+          afterSecond.opens(),
+          "a second query on the same version must not open the dataset again, lease stats: "
+              + afterSecond);
+      assertEquals(
+          acquisitions * 2 - 1,
+          afterSecond.hits(),
+          "the open must survive the query and serve the next one, lease stats: " + afterSecond);
+      assertEquals(first, second, "reuse must not change the answer");
+    } finally {
+      DatasetLease.resetForTest();
+    }
+  }
+
+  @Test
+  void everySegmentPrefersAStableHost() {
+    String table = "dist_fts_affinity";
+    createTextTable(table);
+    LanceDistributedFtsScan scan = scanOf(table);
+    List<String> hosts = java.util.Arrays.asList("host-a", "host-b", "host-c");
+    spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "true");
+    try {
+      FtsPlacementTestSupport.pinToHosts(scan, hosts);
+      InputPartition[] first = scan.planInputPartitions();
+      assertTrue(first.length > 1, "the fixture must plan more than one segment");
+      InputPartition[] second = scan.planInputPartitions();
+      assertEquals(first.length, second.length, "the same version must plan the same segments");
+      for (int i = 0; i < first.length; i++) {
+        LanceDistributedFtsInputPartition left = (LanceDistributedFtsInputPartition) first[i];
+        LanceDistributedFtsInputPartition right = (LanceDistributedFtsInputPartition) second[i];
+        assertEquals(left.getSegmentUuid(), right.getSegmentUuid(), "segment " + i);
+        String[] preferred = left.preferredLocations();
+        assertEquals(1, preferred.length, "affinity pins a segment to exactly one host");
+        assertTrue(hosts.contains(preferred[0]), "a segment only prefers an executor host");
+        assertEquals(
+            preferred[0],
+            right.preferredLocations()[0],
+            "the same segment and host list must pick the same host");
+      }
+
+      // A different executor set still places every segment, deterministically.
+      FtsPlacementTestSupport.pinToHosts(scan, Collections.singletonList("host-z"));
+      InputPartition[] resized = scan.planInputPartitions();
+      for (int i = 0; i < resized.length; i++) {
+        assertEquals(
+            "host-z",
+            ((LanceDistributedFtsInputPartition) resized[i]).preferredLocations()[0],
+            "segment " + i + " must follow the executor set");
+      }
+
+      // The switch is what decides whether placement is pinned at all.
+      spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "false");
+      assertFalse(DistributedFtsSettings.affinityEnabled());
+      for (InputPartition partition : scan.planInputPartitions()) {
+        assertEquals(
+            0,
+            ((LanceDistributedFtsInputPartition) partition).preferredLocations().length,
+            "with affinity off the scheduler keeps full freedom");
+      }
+    } finally {
+      spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "true");
     }
   }
 
@@ -599,6 +703,16 @@ public abstract class BaseDistributedFtsSearchTest {
         spark.sql("DESCRIBE EXTENDED " + table).filter("col_name = 'Location'").collectAsList();
     assertFalse(rows.isEmpty(), "DESCRIBE EXTENDED must report the table location");
     return rows.get(0).getString(1);
+  }
+
+  /** The distributed scan for {@code table}, as the planner would build it. */
+  private static LanceDistributedFtsScan scanOf(String table) {
+    LanceSparkReadOptions readOptions = LanceSparkReadOptions.from(locationOf(table));
+    StructType outputSchema =
+        new StructType().add("id", DataTypes.IntegerType).add("_score", DataTypes.FloatType);
+    FullTextQuery.MatchQuery match =
+        (FullTextQuery.MatchQuery) FullTextQuery.match("alpha beta", "body");
+    return new LanceDistributedFtsScan(outputSchema, readOptions, Collections.emptyMap(), match, 3);
   }
 
   /**

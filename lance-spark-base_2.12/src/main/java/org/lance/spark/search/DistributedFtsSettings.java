@@ -45,6 +45,19 @@ public final class DistributedFtsSettings {
 
   public static final boolean DEFAULT_VOCABULARY_ENABLED = true;
 
+  /**
+   * Whether each FTS segment task prefers the executor host that ran the same segment before.
+   *
+   * <p>The preference is advisory - Spark still moves a task when the preferred host is busy, and
+   * the rows a task returns never depend on where it ran - so it is on by default. A segment
+   * searches its own postings, so pinning it to one host lets that host's index cache keep it
+   * across queries instead of reloading it wherever the scheduler happened to place the task.
+   * {@code false} leaves placement entirely to Spark.
+   */
+  public static final String AFFINITY_ENABLED_CONF = "spark.sql.lance.search.fts.affinity.enabled";
+
+  public static final boolean DEFAULT_AFFINITY_ENABLED = true;
+
   private DistributedFtsSettings() {}
 
   /** Whether a full-text query should run as one Spark task per FTS index segment. */
@@ -60,6 +73,11 @@ public final class DistributedFtsSettings {
   /** Whether new queries may be answered from the per-version vocabulary export. */
   public static boolean vocabularyEnabled() {
     return sidecarEnabled() && booleanConf(VOCABULARY_ENABLED_CONF, DEFAULT_VOCABULARY_ENABLED);
+  }
+
+  /** Whether a segment task should prefer the host that searched the same segment before. */
+  public static boolean affinityEnabled() {
+    return booleanConf(AFFINITY_ENABLED_CONF, DEFAULT_AFFINITY_ENABLED);
   }
 
   private static boolean booleanConf(String key, boolean defaultValue) {

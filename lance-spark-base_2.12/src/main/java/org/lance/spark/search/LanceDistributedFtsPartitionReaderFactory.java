@@ -18,9 +18,9 @@ import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.internal.DatasetLease;
 import org.lance.spark.read.metric.LanceCustomMetrics;
 import org.lance.spark.utils.FullTextQueryUtils;
-import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.spark.sql.catalyst.InternalRow;
@@ -34,10 +34,13 @@ import org.apache.spark.sql.vectorized.ColumnarBatch;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.function.LongSupplier;
 
 /**
- * Creates one reader per FTS segment partition; each reader opens the dataset with the catalog
- * session.
+ * Creates one reader per FTS segment partition; each reader borrows the dataset through the
+ * executor-side lease, so a segment task on an executor that already searched the same pinned
+ * version under the same credentials reuses that open instead of paying for its own manifest read
+ * and getting a cold index cache with it.
  */
 public class LanceDistributedFtsPartitionReaderFactory implements PartitionReaderFactory {
   private static final long serialVersionUID = -3163072556286678602L;
@@ -60,13 +63,21 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
   /** Reads one segment's top-k rows for the query. */
   static class LanceDistributedFtsPartitionReader implements PartitionReader<ColumnarBatch> {
     private final LanceDistributedFtsInputPartition partition;
+    private final CustomTaskMetric[] taskMetrics;
+
+    /** The lease this task holds; closing it releases the dataset for the next task. */
+    private DatasetLease.Handle datasetLease;
+
     private Dataset dataset;
     private LanceScanner scanner;
     private ArrowReader reader;
     private ColumnarBatch current;
+    private boolean datasetOpened;
+    private boolean datasetReused;
 
     LanceDistributedFtsPartitionReader(LanceDistributedFtsInputPartition partition) {
       this.partition = partition;
+      this.taskMetrics = buildTaskMetrics();
     }
 
     @Override
@@ -87,11 +98,21 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
       try {
         LanceSparkReadOptions readOptions = partition.getReadOptions();
         // The storage options the driver resolved at planning time travel with the partition, so a
-        // task does not have to resolve them again.
-        dataset =
-            Utils.openDatasetBuilder(readOptions)
-                .initialStorageOptions(partition.getInitialStorageOptions())
-                .build();
+        // task does not have to resolve them again. The lease adds the reuse: an earlier segment
+        // task on this executor opened the same pinned version under the same credentials, so this
+        // one joins that open - manifest read and index cache included - instead of starting cold.
+        datasetLease =
+            DatasetLease.acquire(
+                readOptions,
+                partition.getInitialStorageOptions(),
+                // The plan carries no namespace client: the driver vended the storage options and
+                // pinned the version, which is all this open needs.
+                null,
+                Collections.emptyMap(),
+                partition.getLeaseSettings());
+        dataset = datasetLease.dataset();
+        datasetOpened = datasetLease.opened();
+        datasetReused = datasetLease.reused();
         ScanOptions.Builder options =
             new ScanOptions.Builder()
                 .fragmentIds(partition.getFragmentIds())
@@ -130,32 +151,38 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
       return current;
     }
 
+    /**
+     * The two segment counters plus the lease counters. The array holds live views, so Spark reads
+     * the final values without an allocation per poll.
+     */
+    private CustomTaskMetric[] buildTaskMetrics() {
+      return new CustomTaskMetric[] {
+        metric(LanceCustomMetrics.NUM_FTS_SEGMENTS_SEARCHED, () -> 1L),
+        metric(
+            LanceCustomMetrics.NUM_FTS_FRAGMENTS_SEARCHED,
+            () -> (long) partition.getFragmentIds().size()),
+        metric(LanceCustomMetrics.NUM_DATASET_OPENS, () -> datasetOpened ? 1L : 0L),
+        metric(LanceCustomMetrics.NUM_DATASET_LEASE_HITS, () -> datasetReused ? 1L : 0L),
+      };
+    }
+
+    private static CustomTaskMetric metric(String name, LongSupplier value) {
+      return new CustomTaskMetric() {
+        @Override
+        public String name() {
+          return name;
+        }
+
+        @Override
+        public long value() {
+          return value.getAsLong();
+        }
+      };
+    }
+
     @Override
     public CustomTaskMetric[] currentMetricsValues() {
-      return new CustomTaskMetric[] {
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_FTS_SEGMENTS_SEARCHED;
-          }
-
-          @Override
-          public long value() {
-            return 1L;
-          }
-        },
-        new CustomTaskMetric() {
-          @Override
-          public String name() {
-            return LanceCustomMetrics.NUM_FTS_FRAGMENTS_SEARCHED;
-          }
-
-          @Override
-          public long value() {
-            return partition.getFragmentIds().size();
-          }
-        },
-      };
+      return taskMetrics;
     }
 
     @Override
@@ -180,8 +207,11 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
           } catch (Exception e) {
             throw new IOException("Failed to close the FTS segment scanner", e);
           } finally {
-            if (dataset != null) {
-              dataset.close();
+            // The lease owns the dataset: closing it either returns the open to the executor's
+            // cache for the next segment task or, when the lease is off, closes it here.
+            if (datasetLease != null) {
+              datasetLease.close();
+              datasetLease = null;
               dataset = null;
             }
           }

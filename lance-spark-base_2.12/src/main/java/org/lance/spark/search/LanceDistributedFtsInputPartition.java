@@ -14,6 +14,7 @@
 package org.lance.spark.search;
 
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.internal.DatasetLeaseSettings;
 
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.types.StructType;
@@ -29,7 +30,9 @@ import java.util.UUID;
  *
  * <p>The read options carry the version the driver planned against, and {@code
  * initialStorageOptions} are the storage options that same open fetched, so the task does not have
- * to resolve either again.
+ * to resolve either again. The partition also carries what the task should not decide for itself:
+ * the dataset lease settings the driver resolved, and the host the segment should run on so a later
+ * query finds the segment in that host's index cache.
  */
 public class LanceDistributedFtsInputPartition implements InputPartition {
   private static final long serialVersionUID = 6609257189277528734L;
@@ -43,6 +46,10 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
   private final byte[] corpusStatistics;
   private final int limit;
   private final List<String> outputColumns;
+  private final DatasetLeaseSettings leaseSettings;
+
+  /** Host this segment prefers, or an empty array when placement is left to the scheduler. */
+  private final String[] preferredHosts;
 
   public LanceDistributedFtsInputPartition(
       StructType schema,
@@ -53,7 +60,9 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
       List<Integer> fragmentIds,
       byte[] corpusStatistics,
       int limit,
-      List<String> outputColumns) {
+      List<String> outputColumns,
+      DatasetLeaseSettings leaseSettings,
+      String[] preferredHosts) {
     this.schema = schema;
     this.readOptions = readOptions;
     this.initialStorageOptions = initialStorageOptions;
@@ -63,6 +72,32 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
     this.corpusStatistics = corpusStatistics;
     this.limit = limit;
     this.outputColumns = outputColumns;
+    this.leaseSettings = leaseSettings;
+    this.preferredHosts = preferredHosts == null ? new String[0] : preferredHosts.clone();
+  }
+
+  /**
+   * The same segment, preferring {@code hosts}. An empty array leaves placement to the scheduler.
+   * Correlating segments to hosts happens on the driver, so a task never recomputes it.
+   */
+  public LanceDistributedFtsInputPartition withPreferredHosts(String[] hosts) {
+    return new LanceDistributedFtsInputPartition(
+        schema,
+        readOptions,
+        initialStorageOptions,
+        fullTextQueryJson,
+        segmentUuid,
+        fragmentIds,
+        corpusStatistics,
+        limit,
+        outputColumns,
+        leaseSettings,
+        hosts);
+  }
+
+  @Override
+  public String[] preferredLocations() {
+    return preferredHosts.clone();
   }
 
   public StructType getSchema() {
@@ -99,5 +134,10 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
 
   public List<String> getOutputColumns() {
     return outputColumns;
+  }
+
+  /** The dataset lease settings this segment task must run with, resolved on the driver. */
+  public DatasetLeaseSettings getLeaseSettings() {
+    return leaseSettings;
   }
 }

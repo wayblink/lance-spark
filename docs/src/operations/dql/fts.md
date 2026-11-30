@@ -170,6 +170,18 @@ Scores and ordering are the same as the default path when scores do not tie. Tie
 on `_score` alone, so which of the tied rows survives the global limit is not defined; keep the
 default path if that matters.
 
+The segment-per-task shape turns the dataset open and the segment's index load into per-query fixed
+cost, so both are paid once per executor rather than once per task:
+
+- each segment task borrows the dataset through the executor-side lease, so a task that finds the
+  pinned version already open on its executor reuses that open - and the index cache behind it -
+  instead of reading the manifest again. The `spark.sql.lance.search.dataset.lease.*` options tune
+  it.
+- each segment prefers the host that searched it before (`spark.sql.lance.search.fts.affinity.enabled`,
+  on by default), so a later query on the same version finds the segment warm in that host's cache.
+  The preference is advisory: Spark still moves the task when the host is busy, and the rows are
+  identical either way.
+
 Planning costs are cached per dataset version on the driver: the segment coverage and the corpus
 statistics for a given query text are read or computed once per version.
 

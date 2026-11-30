@@ -50,6 +50,19 @@ class SegmentAffinityTest {
   }
 
   @Test
+  void theDriverHostIsNotAnExecutorHost() {
+    assertEquals(
+        Arrays.asList("host-a", "host-b"),
+        SegmentAffinity.hostsFor(
+            Arrays.asList("host-a", "svc.ns.svc", "host-b", "svc.ns.svc"), "svc.ns.svc"),
+        "a unit pinned to the driver host can never run where it was planned");
+    assertEquals(
+        Collections.emptyList(),
+        SegmentAffinity.hostsFor(Collections.singletonList("svc.ns.svc"), "svc.ns.svc"),
+        "without executors nothing is preferred rather than everything pinned to the driver");
+  }
+
+  @Test
   void aUnitPrefersExactlyOneHost() {
     assertEquals(
         1, SegmentAffinity.preferredHost("segment", Arrays.asList("host-a", "host-b")).length);

@@ -48,11 +48,28 @@ public final class SegmentAffinity {
    * visible, which leaves every unit unpreferred.
    */
   public static List<String> executorHosts(SparkContext sparkContext) {
-    TreeSet<String> hosts = new TreeSet<>();
+    List<String> reported = new ArrayList<>();
     for (SparkExecutorInfo info : sparkContext.statusTracker().getExecutorInfos()) {
-      if (info.host() != null && !info.host().isEmpty()) {
-        hosts.add(info.host());
+      reported.add(info.host());
+    }
+    // The status tracker also lists the driver. Its host (`spark.driver.host`, e.g.
+    // `<service>.<ns>.svc`) has no executor behind it, so a unit pinned there waits out
+    // spark.locality.wait on every query and then reads its segment cold somewhere else.
+    String driverHost = sparkContext.getConf().get("spark.driver.host", "");
+    return hostsFor(reported, driverHost);
+  }
+
+  /** Sorted, de-duplicated executor hosts, with the driver's own host filtered out. */
+  static List<String> hostsFor(List<String> reportedHosts, String driverHost) {
+    TreeSet<String> hosts = new TreeSet<>();
+    for (String host : reportedHosts) {
+      if (host == null || host.isEmpty()) {
+        continue;
       }
+      if (driverHost != null && !driverHost.isEmpty() && driverHost.equals(host)) {
+        continue;
+      }
+      hosts.add(host);
     }
     return Collections.unmodifiableList(new ArrayList<>(hosts));
   }

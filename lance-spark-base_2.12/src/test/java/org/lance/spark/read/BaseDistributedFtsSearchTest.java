@@ -187,6 +187,63 @@ public abstract class BaseDistributedFtsSearchTest {
         "the segment task metric must be declared and reported:\n" + metrics);
   }
 
+  /**
+   * The profile switch must not change what a normal query reports: without it the scan declares
+   * exactly the two segment counters; with it the timings and native cache counters appear and are
+   * actually sampled (a positive open time), not just declared.
+   */
+  @Test
+  void profileMetricsAreDeclaredOnlyWhenEnabled() {
+    String table = "dist_fts_profile";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 2";
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    try {
+      spark.conf().set(DistributedFtsSettings.PROFILE_ENABLED_CONF, "false");
+      org.apache.spark.sql.Dataset<Row> plain = spark.sql(query);
+      plain.collectAsList();
+      String plainMetrics = scanMetrics(plain.queryExecution().executedPlan());
+      assertTrue(
+          plainMetrics.contains("numFtsSegmentsSearched"),
+          "the default metric set must stay intact:\n" + plainMetrics);
+      assertFalse(
+          plainMetrics.contains("numIndexCacheHits"),
+          "profile off must not declare the profile counters:\n" + plainMetrics);
+      assertFalse(
+          plainMetrics.contains("datasetOpenTimeNs"),
+          "profile off must not declare the timing metrics:\n" + plainMetrics);
+
+      spark.conf().set(DistributedFtsSettings.PROFILE_ENABLED_CONF, "true");
+      org.apache.spark.sql.Dataset<Row> profiled = spark.sql(query);
+      profiled.collectAsList();
+      String profileMetrics = scanMetrics(profiled.queryExecution().executedPlan());
+      for (String name :
+          new String[] {
+            "numFtsSegmentsSearched",
+            "numIndexCacheHits",
+            "numIndexCacheMisses",
+            "datasetOpenTimeNs",
+            "scannerCreateTimeNs",
+            "batchLoadTimeNs"
+          }) {
+        assertTrue(profileMetrics.contains(name), name + " missing:\n" + profileMetrics);
+      }
+      java.util.regex.Matcher open =
+          java.util.regex.Pattern.compile("datasetOpenTimeNs -> SQLMetric\\(.*?value: (\\d+)")
+              .matcher(profileMetrics);
+      assertTrue(open.find(), "the open time must be sampled:\n" + profileMetrics);
+      assertTrue(
+          Long.parseLong(open.group(1)) > 0,
+          "a task that opened the dataset reports a positive open time:\n" + profileMetrics);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.PROFILE_ENABLED_CONF, "false");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
   @Test
   void aPhraseQueryKeepsTheNamespacePath() {
     String table = "dist_fts_phrase";

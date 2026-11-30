@@ -45,6 +45,20 @@ public final class DistributedFtsSettings {
 
   public static final boolean DEFAULT_VOCABULARY_ENABLED = true;
 
+  /**
+   * Whether the distributed full-text scan profiles its own overhead.
+   *
+   * <p>When on, every segment task measures the dataset open, the scanner creation and the batch
+   * fetches, reads the native index cache counters from the scanner, and logs one structured {@code
+   * FTS_TASK_METRICS} line per task; the driver additionally logs one {@code FTS_PLAN_METRICS} line
+   * with its planning breakdown, and the scan declares the corresponding task metrics. When off
+   * (the default) the scan keeps its two segment counters, no time is measured and nothing is
+   * logged, so planning and execution are the same as they were before the switch existed.
+   */
+  public static final String PROFILE_ENABLED_CONF = "spark.sql.lance.search.fts.profile.enabled";
+
+  public static final boolean DEFAULT_PROFILE_ENABLED = false;
+
   private DistributedFtsSettings() {}
 
   /** Whether a full-text query should run as one Spark task per FTS index segment. */
@@ -60,6 +74,11 @@ public final class DistributedFtsSettings {
   /** Whether new queries may be answered from the per-version vocabulary export. */
   public static boolean vocabularyEnabled() {
     return sidecarEnabled() && booleanConf(VOCABULARY_ENABLED_CONF, DEFAULT_VOCABULARY_ENABLED);
+  }
+
+  /** Whether the distributed full-text scan measures and logs its own planning/execution cost. */
+  public static boolean profileEnabled() {
+    return booleanConf(PROFILE_ENABLED_CONF, DEFAULT_PROFILE_ENABLED);
   }
 
   private static boolean booleanConf(String key, boolean defaultValue) {

@@ -30,6 +30,8 @@ import org.apache.spark.sql.connector.read.PartitionReaderFactory;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.URI;
@@ -54,6 +56,8 @@ import java.util.function.Supplier;
 public class LanceDistributedFtsScan implements Scan, Batch {
   private static final long serialVersionUID = -2982129340073669543L;
   private static final ObjectMapper MAPPER = new ObjectMapper();
+  private static final Logger LOG = LoggerFactory.getLogger(LanceDistributedFtsScan.class);
+  private static final long NANOS_PER_MILLI = 1_000_000L;
 
   private final StructType schema;
   private final LanceSparkReadOptions readOptions;
@@ -63,6 +67,9 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   private final String queryText;
   private final int limit;
   private final List<String> outputColumns;
+  // Resolved on the driver when the plan is built, so planning and every task agree on the switch
+  // and a task never reads the SQL conf on an executor.
+  private final boolean profileEnabled;
 
   public LanceDistributedFtsScan(
       StructType schema,
@@ -81,6 +88,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
     this.queryText = query.getQueryText();
     this.limit = limit;
     this.outputColumns = outputColumns(schema);
+    this.profileEnabled = DistributedFtsSettings.profileEnabled();
   }
 
   @Override
@@ -100,10 +108,12 @@ public class LanceDistributedFtsScan implements Scan, Batch {
 
   @Override
   public InputPartition[] planInputPartitions() {
+    long planStart = profileEnabled ? System.nanoTime() : 0L;
     try (Dataset dataset =
         Utils.openDatasetBuilder(readOptions)
             .initialStorageOptions(initialStorageOptions)
             .build()) {
+      long openNs = profileEnabled ? System.nanoTime() - planStart : 0L;
       // Planning reads the version, the segment list and the corpus statistics from the snapshot
       // this open resolved. Unless the caller asked for a fixed version that open is a "latest"
       // read, so the version has to be pinned onto the read options the tasks get: a concurrent
@@ -113,9 +123,11 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       LanceSparkReadOptions pinnedOptions = readOptions.withRef(pinnedRef);
       String datasetUri = pinnedOptions.getDatasetUri();
       long version = dataset.getVersion().getId();
+      long segmentsStart = profileEnabled ? System.nanoTime() : 0L;
       String segmentsJson =
           FtsPlanCache.segments(
               datasetUri, version, column, () -> dataset.ftsIndexSegments(column));
+      long segmentsNs = profileEnabled ? System.nanoTime() - segmentsStart : 0L;
       JsonNode root = MAPPER.readTree(segmentsJson);
       int totalFragments = root.path("totalFragments").asInt();
       int coveredFragments = root.path("coveredFragments").asInt();
@@ -131,6 +143,13 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                 + " to use the namespace queryTable path");
       }
 
+      // The stats counters are process wide and only read when profiling, so the breakdown can
+      // say whether the planning time went to the exported vocabulary, the sidecars or a native
+      // computation instead of leaving the caller to guess.
+      FtsStatsCache.Stats sidecarBefore = profileEnabled ? FtsStatsCache.stats() : null;
+      FtsVocabularySidecar.Stats vocabularyBefore =
+          profileEnabled ? FtsVocabularySidecar.stats() : null;
+      long statsStart = profileEnabled ? System.nanoTime() : 0L;
       byte[] statistics =
           FtsStatsCache.statistics(
               datasetUri,
@@ -141,6 +160,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
               segmentsJson,
               vocabularyLoader(dataset, version),
               () -> dataset.ftsCorpusStatistics(column, queryText));
+      long statsNs = profileEnabled ? System.nanoTime() - statsStart : 0L;
       JsonNode segments = root.path("segments");
       List<InputPartition> partitions = new ArrayList<>(segments.size());
       for (JsonNode segment : segments) {
@@ -163,6 +183,22 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       if (partitions.isEmpty()) {
         throw new IllegalArgumentException(
             "Distributed full-text search found no FTS index segments for column '" + column + "'");
+      }
+      if (profileEnabled) {
+        LOG.warn(
+            "FTS_PLAN_METRICS plan_ms={} open_ms={} segments_ms={} stats_ms={} partitions={}"
+                + " version={} stats_source={}",
+            (System.nanoTime() - planStart) / NANOS_PER_MILLI,
+            openNs / NANOS_PER_MILLI,
+            segmentsNs / NANOS_PER_MILLI,
+            statsNs / NANOS_PER_MILLI,
+            partitions.size(),
+            version,
+            statsSource(
+                sidecarBefore,
+                FtsStatsCache.stats(),
+                vocabularyBefore,
+                FtsVocabularySidecar.stats()));
       }
       return partitions.toArray(new InputPartition[0]);
     } catch (IOException e) {
@@ -200,14 +236,47 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                         lookupColumn, lookupQuery, vocabularyPath));
   }
 
+  /**
+   * Names why the statistics step was cheap or expensive: the in-process plan cache, the exported
+   * vocabulary, the per-query sidecar, or a native computation (with a sidecar write). The counters
+   * are process wide, so a concurrent plan in the same driver can be folded in; for a single
+   * benchmark query they describe exactly this step.
+   */
+  private static String statsSource(
+      FtsStatsCache.Stats sidecarBefore,
+      FtsStatsCache.Stats sidecarAfter,
+      FtsVocabularySidecar.Stats vocabularyBefore,
+      FtsVocabularySidecar.Stats vocabularyAfter) {
+    if (vocabularyAfter.hits > vocabularyBefore.hits) {
+      return "vocabulary";
+    }
+    if (vocabularyAfter.exports > vocabularyBefore.exports) {
+      return vocabularyAfter.fallbacks > vocabularyBefore.fallbacks
+          ? "vocabulary-fallback"
+          : "vocabulary-export";
+    }
+    if (sidecarAfter.sidecarHits > sidecarBefore.sidecarHits) {
+      return "sidecar";
+    }
+    if (sidecarAfter.sidecarWrites > sidecarBefore.sidecarWrites) {
+      return "native+sidecar";
+    }
+    if (sidecarAfter.nativeLoads > sidecarBefore.nativeLoads) {
+      return "native";
+    }
+    return "memory";
+  }
+
   @Override
   public PartitionReaderFactory createReaderFactory() {
-    return new LanceDistributedFtsPartitionReaderFactory();
+    return new LanceDistributedFtsPartitionReaderFactory(profileEnabled);
   }
 
   @Override
   public CustomMetric[] supportedCustomMetrics() {
-    return LanceCustomMetrics.distributedFtsMetrics();
+    return profileEnabled
+        ? LanceCustomMetrics.distributedFtsProfileMetrics()
+        : LanceCustomMetrics.distributedFtsMetrics();
   }
 
   /**

@@ -29,7 +29,8 @@ import java.util.function.Supplier;
  * <ol>
  *   <li>the in-process {@link FtsPlanCache}, keyed by dataset URI, version, column and query text;
  *   <li>the per-version {@link FtsVocabularySidecar}, which answers a new query by tokenizing it
- *       natively and looking the tokens up in one exported term table;
+ *       natively and looking the tokens up in one term table: the one the FTS index build persisted
+ *       when it exists, otherwise one the sidecar exports;
  *   <li>the dataset's {@link FtsStatsSidecar}, keyed by version, column, query text and a
  *       fingerprint of the index segments;
  *   <li>a native {@code Dataset.ftsCorpusStatistics} computation, whose result is written back to

@@ -47,6 +47,8 @@ class FtsVocabularySidecarTest {
           + "\"terms\":5,\"blocks\":1,\"bytes\":4096,\"fingerprint\":\"abc123\"}";
   private static final String STATISTICS =
       "{\"total_tokens\":9,\"num_docs\":6,\"token_docs\":{\"alpha\":5,\"beta\":3}}";
+  private static final String BUILT_TABLE =
+      "file:///tmp/table.lance/_indices/segment-1/corpus_stats.tdf";
 
   @TempDir Path tempDir;
 
@@ -98,7 +100,7 @@ class FtsVocabularySidecarTest {
     int[] exports = {0};
 
     Optional<FtsVocabularySidecar.Export> export =
-        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, path -> exports[0]++ + "");
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, null, path -> exports[0]++ + "");
 
     assertTrue(export.isPresent(), "an existing export is usable");
     assertEquals(0, exports[0], "no export is needed when the file is already there");
@@ -116,9 +118,9 @@ class FtsVocabularySidecarTest {
         };
 
     Optional<FtsVocabularySidecar.Export> first =
-        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, exporter);
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, null, exporter);
     Optional<FtsVocabularySidecar.Export> second =
-        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, exporter);
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, null, exporter);
 
     assertTrue(first.isPresent());
     assertTrue(second.isPresent());
@@ -130,10 +132,10 @@ class FtsVocabularySidecarTest {
     assertEquals(4096, first.get().bytes);
     assertEquals(1, FtsVocabularySidecar.stats().exports);
 
-    sidecar.ensureExport(datasetRoot, VERSION + 1, COLUMN, exporter);
+    sidecar.ensureExport(datasetRoot, VERSION + 1, COLUMN, null, exporter);
     assertEquals(2, exports[0], "a new dataset version needs its own export");
 
-    sidecar.ensureExport(datasetRoot, VERSION + 1, "title", exporter);
+    sidecar.ensureExport(datasetRoot, VERSION + 1, "title", null, exporter);
     assertEquals(3, exports[0], "a new column needs its own export");
   }
 
@@ -144,8 +146,8 @@ class FtsVocabularySidecarTest {
           throw new IllegalStateException("read-only table");
         };
 
-    assertFalse(sidecar.ensureExport(datasetRoot, VERSION, COLUMN, failing).isPresent());
-    assertFalse(sidecar.ensureExport(datasetRoot, VERSION, COLUMN, failing).isPresent());
+    assertFalse(sidecar.ensureExport(datasetRoot, VERSION, COLUMN, null, failing).isPresent());
+    assertFalse(sidecar.ensureExport(datasetRoot, VERSION, COLUMN, null, failing).isPresent());
 
     FtsVocabularySidecar.Stats stats = FtsVocabularySidecar.stats();
     assertEquals(1, stats.exportFailures, "the failure is reported once, not retried per query");
@@ -158,7 +160,8 @@ class FtsVocabularySidecarTest {
     String noTotals =
         "{\"column\":\"body\",\"segments\":1,\"bytes\":4096,\"fingerprint\":\"abc123\"}";
 
-    assertFalse(sidecar.ensureExport(datasetRoot, VERSION, COLUMN, path -> noTotals).isPresent());
+    assertFalse(
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, null, path -> noTotals).isPresent());
     assertTrue(
         files.deleted.contains(FtsVocabularySidecar.entryUri(datasetRoot, VERSION, COLUMN)),
         "an export that cannot be trusted is removed so a later version can retry");
@@ -171,11 +174,11 @@ class FtsVocabularySidecarTest {
     String noBytes = SUMMARY.replace("\"bytes\":4096", "\"bytes\":0");
 
     assertFalse(
-        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, path -> otherColumn).isPresent());
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, null, path -> otherColumn).isPresent());
     // A new version is a new decision, so the second bad summary is exported and rejected again
     // instead of being hidden by the cached failure of the first.
     assertFalse(
-        sidecar.ensureExport(datasetRoot, VERSION + 1, COLUMN, path -> noBytes).isPresent());
+        sidecar.ensureExport(datasetRoot, VERSION + 1, COLUMN, null, path -> noBytes).isPresent());
     assertEquals(2, FtsVocabularySidecar.stats().exportFailures);
   }
 
@@ -188,6 +191,7 @@ class FtsVocabularySidecarTest {
             VERSION,
             COLUMN,
             QUERY,
+            null,
             path -> SUMMARY,
             (column, queryText, path) -> {
               assertEquals(COLUMN, column);
@@ -220,6 +224,7 @@ class FtsVocabularySidecarTest {
             VERSION,
             COLUMN,
             QUERY,
+            null,
             exporter,
             (column, queryText, path) -> {
               lookups[0]++;
@@ -239,6 +244,7 @@ class FtsVocabularySidecarTest {
         VERSION,
         COLUMN,
         QUERY,
+        null,
         exporter,
         (column, queryText, path) -> {
           lookups[0]++;
@@ -258,6 +264,7 @@ class FtsVocabularySidecarTest {
             VERSION,
             COLUMN,
             QUERY,
+            null,
             path -> {
               throw new IOException("read denied");
             },
@@ -265,6 +272,149 @@ class FtsVocabularySidecarTest {
 
     assertFalse(statistics.isPresent());
     assertEquals(1, FtsVocabularySidecar.stats().exportFailures);
+  }
+
+  @Test
+  void aBuildTimeTableIsAdoptedWithoutAnExportOrAStat() {
+    String[] lookedUpPath = {null};
+    Optional<byte[]> statistics =
+        sidecar.statistics(
+            datasetRoot,
+            VERSION,
+            COLUMN,
+            QUERY,
+            column -> BUILT_TABLE,
+            path -> {
+              throw new AssertionError("a build-time table needs no export");
+            },
+            (column, queryText, path) -> {
+              lookedUpPath[0] = path;
+              return STATISTICS;
+            });
+
+    assertTrue(statistics.isPresent());
+    assertEquals(BUILT_TABLE, lookedUpPath[0]);
+    assertEquals(0, files.existsCalls, "an adopted build-time table is never stat-ed");
+    FtsVocabularySidecar.Stats stats = FtsVocabularySidecar.stats();
+    assertEquals(1, stats.builtHits);
+    assertEquals(1, stats.hits);
+    assertEquals(0, stats.exports);
+    assertEquals(0, stats.exportAttempts);
+  }
+
+  @Test
+  void aMissingBuildTimeTableIsExportedOnce() {
+    int[] exports = {0};
+    FtsVocabularySidecar.Exporter exporter =
+        path -> {
+          exports[0]++;
+          return SUMMARY;
+        };
+
+    Optional<FtsVocabularySidecar.Export> first =
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, column -> null, exporter);
+    Optional<FtsVocabularySidecar.Export> second =
+        sidecar.ensureExport(datasetRoot, VERSION, COLUMN, column -> null, exporter);
+
+    assertTrue(first.isPresent());
+    assertTrue(second.isPresent());
+    assertEquals(1, exports[0], "with no build-time table the export still runs once");
+    FtsVocabularySidecar.Stats stats = FtsVocabularySidecar.stats();
+    assertEquals(0, stats.builtHits);
+    assertEquals(1, stats.builtMisses, "the missing table is a per-version decision");
+    assertEquals(1, stats.exports);
+  }
+
+  @Test
+  void aFailingBuildTimeTableLookupDegradesToAnExport() {
+    int[] exports = {0};
+    Optional<FtsVocabularySidecar.Export> export =
+        sidecar.ensureExport(
+            datasetRoot,
+            VERSION,
+            COLUMN,
+            column -> {
+              throw new IllegalStateException("no inverted index on the column");
+            },
+            path -> {
+              exports[0]++;
+              return SUMMARY;
+            });
+
+    assertTrue(export.isPresent(), "the connector's own export still answers");
+    assertEquals(1, exports[0]);
+    assertEquals(1, FtsVocabularySidecar.stats().builtMisses);
+    assertEquals(0, FtsVocabularySidecar.stats().builtHits);
+  }
+
+  @Test
+  void aBrokenBuildTimeTableIsNotRemovedAndIsSkippedAfterwards() {
+    int[] exports = {0};
+    FtsVocabularySidecar.Exporter exporter =
+        path -> {
+          exports[0]++;
+          return SUMMARY;
+        };
+
+    Optional<byte[]> first =
+        sidecar.statistics(
+            datasetRoot,
+            VERSION,
+            COLUMN,
+            QUERY,
+            column -> BUILT_TABLE,
+            exporter,
+            (column, queryText, path) -> {
+              throw new IllegalStateException("not a corpus statistics table");
+            });
+    assertFalse(first.isPresent(), "a failed lookup degrades to the native path");
+    assertEquals(1, FtsVocabularySidecar.stats().fallbacks);
+    assertTrue(files.deleted.isEmpty(), "the index's own table must never be removed");
+
+    int[] builtCalls = {0};
+    Optional<byte[]> second =
+        sidecar.statistics(
+            datasetRoot,
+            VERSION,
+            COLUMN,
+            "gamma",
+            column -> {
+              builtCalls[0]++;
+              return BUILT_TABLE;
+            },
+            exporter,
+            (column, queryText, path) -> {
+              assertTrue(path.endsWith("/v" + VERSION + ".tdf"), path);
+              return STATISTICS;
+            });
+
+    assertTrue(second.isPresent(), "the connector's export answers the next query");
+    assertEquals(1, exports[0], "the next plan exports the connector's own table");
+    assertEquals(0, builtCalls[0], "a table that could not answer is not consulted again");
+  }
+
+  @Test
+  void theBuildTimeTableIsResolvedOncePerDatasetVersion() {
+    int[] builtCalls = {0};
+    FtsVocabularySidecar.BuiltTable built =
+        column -> {
+          builtCalls[0]++;
+          return BUILT_TABLE;
+        };
+    FtsVocabularySidecar.Exporter unused =
+        path -> {
+          throw new AssertionError("a build-time table needs no export");
+        };
+
+    sidecar.ensureExport(datasetRoot, VERSION, COLUMN, built, unused);
+    sidecar.ensureExport(datasetRoot, VERSION, COLUMN, built, unused);
+
+    assertEquals(1, builtCalls[0], "a cached dataset version does not ask the index again");
+    assertEquals(1, FtsVocabularySidecar.stats().builtHits);
+    assertEquals(0, files.existsCalls, "no stat for a table that is already in the index");
+
+    sidecar.ensureExport(datasetRoot, VERSION + 1, COLUMN, built, unused);
+    assertEquals(2, builtCalls[0], "a new dataset version needs its own decision");
   }
 
   /** Counts the file-system calls the sidecar makes, so the cache can be observed. */

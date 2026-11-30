@@ -49,7 +49,9 @@ public final class FtsStatsTestSupport {
         vocabulary.exportFailures,
         vocabulary.hits,
         vocabulary.misses,
-        vocabulary.fallbacks);
+        vocabulary.fallbacks,
+        vocabulary.builtHits,
+        vocabulary.builtMisses);
   }
 
   /** An immutable view of the planning counters. */
@@ -67,6 +69,12 @@ public final class FtsStatsTestSupport {
     public final long vocabularyMisses;
     public final long vocabularyFallbacks;
 
+    /** Decisions where the table persisted by the FTS index build was adopted. */
+    public final long vocabularyBuiltHits;
+
+    /** Plans whose FTS index has no usable build-time table, so the connector exports one. */
+    public final long vocabularyBuiltMisses;
+
     Snapshot(
         long memoryHits,
         long memoryMisses,
@@ -79,7 +87,9 @@ public final class FtsStatsTestSupport {
         long vocabularyExportFailures,
         long vocabularyHits,
         long vocabularyMisses,
-        long vocabularyFallbacks) {
+        long vocabularyFallbacks,
+        long vocabularyBuiltHits,
+        long vocabularyBuiltMisses) {
       this.memoryHits = memoryHits;
       this.memoryMisses = memoryMisses;
       this.sidecarHits = sidecarHits;
@@ -92,6 +102,8 @@ public final class FtsStatsTestSupport {
       this.vocabularyHits = vocabularyHits;
       this.vocabularyMisses = vocabularyMisses;
       this.vocabularyFallbacks = vocabularyFallbacks;
+      this.vocabularyBuiltHits = vocabularyBuiltHits;
+      this.vocabularyBuiltMisses = vocabularyBuiltMisses;
     }
   }
 }

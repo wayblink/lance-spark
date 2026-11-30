@@ -32,13 +32,14 @@ public final class DistributedFtsSettings {
   public static final boolean DEFAULT_SIDECAR_ENABLED = true;
 
   /**
-   * Whether the driver may export the FTS vocabulary once per dataset version and answer new
-   * queries from it.
+   * Whether the driver may answer new queries from the version's FTS term table: the one the index
+   * build persisted when there is one, otherwise a vocabulary the driver exports once per dataset
+   * version.
    *
-   * <p>The export replaces the per-query native statistics scan. Disabling it leaves the sidecar
-   * directory untouched and keeps every query on the per-query statistics path, which is the escape
-   * hatch for a table or storage where the export must not be written. It requires {@link
-   * #SIDECAR_ENABLED_CONF}.
+   * <p>The term table replaces the per-query native statistics scan. Disabling it leaves both the
+   * index directory and the sidecar directory untouched and keeps every query on the per-query
+   * statistics path, which is the escape hatch for a table or storage where the export must not be
+   * written. It requires {@link #SIDECAR_ENABLED_CONF}.
    */
   public static final String VOCABULARY_ENABLED_CONF =
       "spark.sql.lance.search.fts.stats.vocabulary.enabled";

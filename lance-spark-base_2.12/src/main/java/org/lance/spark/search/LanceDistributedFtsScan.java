@@ -222,13 +222,16 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   }
 
   /**
-   * The vocabulary export lookup for this plan, or {@code null} when the export is disabled or the
+   * The vocabulary lookup for this plan, or {@code null} when the vocabulary is disabled or the
    * dataset root cannot be addressed.
    *
    * <p>The loader runs only when the in-process cache misses, so a repeated query never pays for
-   * the one-time export. It writes the export through the native library with the dataset's own
-   * storage options, then asks the native library to tokenize the query and look the tokens up.
-   * Both steps degrade to {@link Optional#empty()}: the per-query statistics path stays correct.
+   * resolving or exporting the table. It first asks the native library for the corpus term table
+   * the FTS index build persisted ({@code ftsCorpusStatsFile}), which costs no stat and no write;
+   * only when the index has none does the sidecar export one through {@code writeFtsCorpusStats}
+   * with the dataset's own storage options. It then asks the native library to tokenize the query
+   * and look the tokens up. Every step degrades to {@link Optional#empty()}: the per-query
+   * statistics path stays correct.
    */
   private Supplier<Optional<byte[]>> vocabularyLoader(Dataset dataset, long version) {
     if (!DistributedFtsSettings.vocabularyEnabled()) {
@@ -245,6 +248,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                 version,
                 column,
                 queryText,
+                builtColumn -> dataset.ftsCorpusStatsFile(builtColumn),
                 path -> dataset.writeFtsCorpusStats(column, path),
                 (lookupColumn, lookupQuery, vocabularyPath) ->
                     dataset.ftsCorpusStatisticsFromVocabulary(

@@ -85,6 +85,12 @@ public abstract class BaseDistributedFtsSearchTest {
       "base_tokenizer='simple', language='English', max_token_length=40, lower_case=true, "
           + "stem=false, remove_stop_words=false, ascii_folding=false, with_position=true";
 
+  /** {@link #FTS_INDEX_OPTIONS} in the JSON form the native index API takes. */
+  private static final String NATIVE_FTS_OPTIONS =
+      "{\"base_tokenizer\":\"simple\",\"language\":\"English\",\"max_token_length\":40,"
+          + "\"lower_case\":true,\"stem\":false,\"remove_stop_words\":false,"
+          + "\"ascii_folding\":false,\"with_position\":true}";
+
   private static SparkSession spark;
   private static Path namespaceRoot;
 
@@ -496,11 +502,131 @@ public abstract class BaseDistributedFtsSearchTest {
       assertEquals(1, snapshot.nativeLoads, "the per-query statistics path is still used");
       assertEquals(0, snapshot.vocabularyExports, "a disabled vocabulary writes nothing");
       assertEquals(0, snapshot.vocabularyHits, "a disabled vocabulary answers nothing");
+      assertEquals(
+          0,
+          snapshot.vocabularyBuiltHits,
+          "a disabled vocabulary never asks the index for a build-time table");
       assertScoresMatch(baseline, rows);
     } finally {
       spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
       spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
     }
+  }
+
+  @Test
+  void theBuildTimeVocabularyAnswersQueriesWithoutAnExport() {
+    String table = "dist_fts_built_vocabulary";
+    createTextTableRows(table);
+    buildFtsIndexNatively(table);
+    String firstQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+    String secondQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'gamma delta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baselineFirst = spark.sql(firstQuery).collectAsList();
+    List<Row> baselineSecond = spark.sql(secondQuery).collectAsList();
+
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      FtsStatsTestSupport.reset();
+
+      List<Row> first = spark.sql(firstQuery).collectAsList();
+      FtsStatsTestSupport.Snapshot afterFirst = FtsStatsTestSupport.snapshot();
+      assertEquals(1, afterFirst.vocabularyBuiltHits, "the index build persisted the table");
+      assertEquals(
+          0, afterFirst.vocabularyExports, "a build-time table needs no driver-side export");
+      assertEquals(0, afterFirst.nativeLoads, "the build-time table answers the first query");
+
+      List<Row> second = spark.sql(secondQuery).collectAsList();
+      FtsStatsTestSupport.Snapshot afterSecond = FtsStatsTestSupport.snapshot();
+      assertEquals(0, afterSecond.nativeLoads, "a new query needs no native statistics scan");
+      assertEquals(1, afterSecond.vocabularyBuiltHits, "the table is resolved once per version");
+      assertEquals(0, afterSecond.vocabularyExports, "nothing is exported");
+      assertTrue(afterSecond.vocabularyHits >= 2, "both queries are answered from the table");
+
+      assertScoresMatch(baselineFirst, first);
+      assertScoresMatch(baselineSecond, second);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void aDeletedBuildTimeVocabularyIsExportedLazily() throws IOException {
+    String table = "dist_fts_built_vocabulary_gone";
+    createTextTableRows(table);
+    buildFtsIndexNatively(table);
+
+    List<Path> built = builtVocabularyTables(table);
+    assertEquals(1, built.size(), "the index build persists one corpus term table");
+    Files.delete(built.get(0));
+
+    String firstQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+    String secondQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'gamma delta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baselineFirst = spark.sql(firstQuery).collectAsList();
+    List<Row> baselineSecond = spark.sql(secondQuery).collectAsList();
+
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      FtsStatsTestSupport.reset();
+
+      List<Row> first = spark.sql(firstQuery).collectAsList();
+      FtsStatsTestSupport.Snapshot afterFirst = FtsStatsTestSupport.snapshot();
+      assertEquals(1, afterFirst.vocabularyBuiltMisses, "the removed table is a per-version miss");
+      assertEquals(1, afterFirst.vocabularyExports, "the driver exports its own table instead");
+      assertEquals(0, afterFirst.nativeLoads, "the export answers without a native scan");
+
+      List<Row> second = spark.sql(secondQuery).collectAsList();
+      FtsStatsTestSupport.Snapshot afterSecond = FtsStatsTestSupport.snapshot();
+      assertEquals(0, afterSecond.nativeLoads, "the exported table keeps answering new queries");
+      assertTrue(afterSecond.vocabularyHits >= 2, "both queries are answered from the export");
+
+      assertScoresMatch(baselineFirst, first);
+      assertScoresMatch(baselineSecond, second);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /** The corpus term tables the FTS index build persisted for this table. */
+  private static List<Path> builtVocabularyTables(String table) throws IOException {
+    try (Stream<Path> files = Files.walk(namespaceRoot)) {
+      return files
+          .filter(path -> path.getFileName() != null)
+          .filter(path -> path.getFileName().toString().equals("corpus_stats.tdf"))
+          .filter(path -> path.toString().contains("/_indices/"))
+          .filter(path -> belongsToTable(path, table))
+          .collect(Collectors.toList());
+    }
+  }
+
+  private static boolean belongsToTable(Path path, String table) {
+    for (Path component : path) {
+      String name = component.toString();
+      if (name.equals(table) || name.equals(table + ".lance")) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Whether the vocabulary export of this table exists under the shared namespace root. */
@@ -538,6 +664,17 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   private void createTextTable(String table) {
+    createTextTableRows(table);
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
+  }
+
+  /** The same corpus without an index, so a test can build the FTS index natively. */
+  private void createTextTableRows(String table) {
     spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");
     List<String> docs =
         java.util.Arrays.asList(
@@ -550,12 +687,24 @@ public abstract class BaseDistributedFtsSearchTest {
     for (int id = 0; id < docs.size(); id++) {
       spark.sql("INSERT INTO " + table + " VALUES (" + id + ", '" + docs.get(id) + "')");
     }
-    spark.sql(
-        "ALTER TABLE "
-            + table
-            + " CREATE INDEX fts_body USING fts (body) WITH ("
-            + FTS_INDEX_OPTIONS
-            + ")");
+  }
+
+  /**
+   * Builds the FTS index through the native {@code Dataset.createIndex} path, which persists the
+   * corpus term table inside the index directory. The Spark DDL path commits pre-built segments
+   * instead, so it does not run that build-time hook and keeps using the driver-side export.
+   */
+  private static void buildFtsIndexNatively(String table) {
+    String location = locationOf(table);
+    ScalarIndexParams scalarParams = ScalarIndexParams.create("inverted", NATIVE_FTS_OPTIONS);
+    IndexParams indexParams = IndexParams.builder().setScalarIndexParams(scalarParams).build();
+    try (Dataset dataset = Dataset.open(location)) {
+      dataset.createIndex(
+          IndexOptions.builder(
+                  java.util.Collections.singletonList("body"), IndexType.INVERTED, indexParams)
+              .withIndexName("fts_body")
+              .build());
+    }
   }
 
   /**

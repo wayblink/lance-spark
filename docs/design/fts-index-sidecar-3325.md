@@ -1,6 +1,6 @@
 # FTS 索引侧车与缓存设计（对标 iceberg-index）
 
-状态：P1 按 query 侧车已实现（card/3325），P2 段级并行与位置调度已落地（card/3320），词表导出 v2 已实现（card/3327）。目标：表级 BM25 统计常驻 driver、段 payload 常驻 executor、任务按位置调度，把 100M 新 query 的规划成本从 ~100s 降到毫秒级，同时保持与 `queryTable` 全量扫描逐行等价。
+状态：P1 按 query 侧车已实现（card/3325），P2 段级并行与位置调度已落地（card/3320），词表导出 v2 已实现（card/3327），查询优先使用索引构建期持久化的词表（card/3327，internal.5）。目标：表级 BM25 统计常驻 driver、段 payload 常驻 executor、任务按位置调度，把 100M 新 query 的规划成本从 ~100s 降到毫秒级，同时保持与 `queryTable` 全量扫描逐行等价。
 
 ## 1. 问题
 
@@ -51,19 +51,25 @@ P1 依赖的上游接口已由 lance-fork 补齐（`7c8033b` 导出词表、`ec1
 
 ### 3.2 词表导出 v2（P2 之后，card/3327）
 
-位置：`<dataset-root>/_lance_spark/fts_vocabulary/<column>/v<version>.tdf`，与 v1 同根、不同子目录，同样避开 `_indices/`。一个文件覆盖该版本所有 query：
+词表有两个来源，优先用索引构建期已经持久化的那份，driver 自己的导出只作为回退：
 
-1. 首次需要统计时调 `Dataset.writeFtsCorpusStats(column, path)` 导出排好序的 `(term, df)` 表（LANCETDF v2，footer 带 `num_docs`/`total_tokens`），返回 summary JSON（`column`、`num_docs`、`total_tokens`、`terms`、`bytes`、`fingerprint`）。
-2. 之后每条 query 调 `Dataset.ftsCorpusStatisticsFromVocabulary(column, queryText, path)`：索引 analyzer 分词去重 → 按词二分点查 df → 用文件 footer 的 totals 构造与 `MemBM25Scorer` 一致的 scorer JSON。100M 上这把“一次原生全段统计（~55s）”换成一次毫秒级点查。
+- **构建期表**（首选）：`_indices/<segment-uuid>/corpus_stats.tdf`，建索引时由 native 导出，旁边有 `corpus_stats.tdf.json` 记录它覆盖的段集合与 fingerprint。`Dataset.ftsCorpusStatsFile(column)` 只在该表仍描述当前 manifest 的段集合、且文件确实存在时返回 URI，索引重建、追加、合并或文件被删都返回 `null`，因此不会拿到过期表。命中时 driver 不 stat、不写、不删，直接把这个 URI 交给 `ftsCorpusStatisticsFromVocabulary`。这一路是 lance-fork `1788138`（构件 `14.0.3-internal.5`）新增的：建索引/`optimize_indices` 提交后导出，`Dataset.ftsCorpusStatsFile` 负责校验。
+- **driver 导出**（回退）：索引没有构建期表（旧格式索引、构建钩子失败、Spark DDL 路径提交的段）时才走。位置：`<dataset-root>/_lance_spark/fts_vocabulary/<column>/v<version>.tdf`，与 v1 同根、不同子目录，同样避开 `_indices/`。一个文件覆盖该版本所有 query，流程是：
 
-获取顺序（`FtsStatsCache.statistics`）：内存 `FtsPlanCache`（version+query）→ v2 词表 → v1 按 query 侧车 → 原生 `ftsCorpusStatistics`。v2 命中时后两条都不执行；v2 不可用才轮到 v1 与原生，因此 v1 保留为“词表写不了（只读表等）时”的按 query 回退。
+  1. 首次需要统计时调 `Dataset.writeFtsCorpusStats(column, path)` 导出排好序的 `(term, df)` 表（LANCETDF v2，footer 带 `num_docs`/`total_tokens`），返回 summary JSON（`column`、`num_docs`、`total_tokens`、`terms`、`bytes`、`fingerprint`）。
+  2. 之后每条 query 调 `Dataset.ftsCorpusStatisticsFromVocabulary(column, queryText, path)`：索引 analyzer 分词去重 → 按词二分点查 df → 用文件 footer 的 totals 构造与 `MemBM25Scorer` 一致的 scorer JSON。100M 上这把“一次原生全段统计（~55s）”换成一次毫秒级点查。
 
-- 导出触发：只在内存未命中且 v2 开启时进行；每个 `(dataset root, version, column)` 在进程内只判断/导出一次。文件已存在（别的 driver 或重启前导过）直接复用，不再 stat/写。版本或列变化就是新键，各自导出。
+获取顺序（`FtsStatsCache.statistics`）：内存 `FtsPlanCache`（version+query）→ v2 词表（先构建期表，再 driver 导出）→ v1 按 query 侧车 → 原生 `ftsCorpusStatistics`。v2 命中时后两条都不执行；v2 不可用才轮到 v1 与原生，因此 v1 保留为“词表写不了（只读表等）时”的按 query 回退。
+
+- 来源判定：每个 `(dataset root, version, column)` 只做一次判定并缓存。判定顺序是先问 `ftsCorpusStatsFile`（构建期表），返回非空即采用，记为 built 来源，不 stat 也不写；返回 `null`、抛异常或 URI 非法才进入 driver 导出。因此同一版本的第二条 query、第二次 plan 都不会再触发 native 的段 sidecar 探测。
+- 导出触发：只在内存未命中、v2 开启且没有构建期表时进行；每个 `(dataset root, version, column)` 在进程内只导出一次。文件已存在（别的 driver 或重启前导过）直接复用，不再 stat/写。版本或列变化就是新键，各自导出。
 - summary 校验：`column` 匹配、`num_docs`/`total_tokens`/`bytes` 存在且 `bytes > 0`、`fingerprint` 非空；任一不满足按导出失败处理，并删掉刚写的文件，避免半截文件被后续 query 反复使用。
-- 降级：导出失败（只读表、无权限、scheme 没有对应 Hadoop FileSystem、summary 不可信）记一次 WARN 并在进程内缓存为不可用，之后直接走 v1/原生；词表点查失败（文件损坏/被删/格式过旧）记一次 WARN、计数 fallback、删文件并清缓存：当前 query 立刻回退原生，下一次规划重建导出。任何一条路径都不影响查询成功与打分。
+- 降级：导出失败（只读表、无权限、scheme 没有对应 Hadoop FileSystem、summary 不可信）记一次 WARN 并在进程内缓存为不可用，之后直接走 v1/原生；词表点查失败（文件损坏/被删/格式过旧）记一次 WARN、计数 fallback 并清缓存：当前 query 立刻回退原生，下一次规划重建导出。两条来源的善后不同——driver 自己的导出会被删掉以便重建，**构建期表属于索引目录，连接器绝不删除或改写**，只把该 `(root, version, column)` 标记为 built 不可用，下一次规划跳过它去写 driver 导出。任何一条路径都不影响查询成功与打分。
 - 配置：`spark.sql.lance.search.fts.stats.sidecar.enabled`（默认 true，控制 v1+v2 与 `_lance_spark/` 读写）、`spark.sql.lance.search.fts.stats.vocabulary.enabled`（默认 true，单独关 v2 用于回退对比）。
-- 计数：`FtsVocabularySidecar.stats()` 暴露 `exportAttempts` / `exports` / `exportFailures` / `hits` / `misses` / `fallbacks`，测试经 `FtsStatsTestSupport.snapshot()` 断言“第二条不同 query 的 `nativeLoads == 0`、`vocabularyHits >= 1`”。
+- 计数与日志：`FtsVocabularySidecar.stats()` 暴露 `exportAttempts` / `exports` / `exportFailures` / `hits` / `misses` / `fallbacks` / `builtHits` / `builtMisses`。`builtHits` 只在一个版本首次采用构建期表时 +1（缓存命中不重复计数），`builtMisses` 表示该版本没有可用构建期表、回退到 driver 导出。采用时打 DEBUG `Adopted the build-time ... table`，导出路径沿用原有告警；测试经 `FtsStatsTestSupport.snapshot()` 读 `vocabularyBuiltHits` / `vocabularyBuiltMisses`，断言“构建期表命中时 `nativeLoads == 0` 且 `vocabularyExports == 0`”。
 - 边界与风险：导出文件大小随词表增长（100M 文本远大于小表；导出过程在 driver 本地临时盘 spill，空间约等于输出大小）；旧版本 `.tdf` 目前不主动清理，按文件名版本累积；对象存储路径沿用 dataset URI（`s3://` 由 Rust 侧解析），存在性检查/删除经 Hadoop FS（`s3`→`s3a`），与 v1 一样依赖 Hadoop `s3a` 配置；只读表首次规划记一次 WARN 后固定走回退路径。
+- 构建期表的覆盖面：只有 native `Dataset.createIndex`（以及 `optimize_indices` 的追加/合并）会在提交后写这份表。Spark SQL 的 `ALTER TABLE ... CREATE INDEX ... USING fts` 走 `AddIndexExec` 的分布式段构建 + `commitExistingIndexSegments`，该提交路径没有构建钩子，所以 DDL 建出来的索引仍然只有 driver 导出可用（功能不受影响，只是少省一次导出）。要对 DDL 索引也省掉这次导出，需要让 native 在 `commit_existing_index_segments` 之后补同样的导出，并重出 native 构件。
+- 进程内已采用构建期表后文件被外部删除：缓存决定不会重新探测，当前缓存的路径点查失败 → 计一次 fallback 并回退原生打分，下一次规划标记 built 不可用、改走 driver 导出。实测路径见 `aDeletedBuildTimeVocabularyIsExportedLazily`（删文件发生在首次判定之前）与单测 `aBrokenBuildTimeTableIsNotRemovedAndIsSkippedAfterwards`（判定之后）。
 
 ## 4. 语义
 
@@ -74,5 +80,6 @@ P1 依赖的上游接口已由 lance-fork 补齐（`7c8033b` 导出词表、`ec1
 - P1（已完成，card/3325）：按 query 侧车 + driver 缓存。测试覆盖：同一 query 第二次规划不重算、新缓存实例从侧车读回、侧车路径下 distributed 与 queryTable 逐行等价、写侧车失败仍可查询。
 - P2（已完成，card/3320）：executor 记账 + 位置表（指标：cache hits/bytes/evictions、locality 命中率）。
 - v2（已完成，card/3327）：词表导出 + 按词点查，新 query 不再做原生统计；测试覆盖：第二条不同 query `nativeLoads == 0`、导出被删/损坏回退、开关关闭回退、distributed 与 queryTable 逐行等价。
+- 构建期表优先（已完成，card/3327，internal.5）：单测覆盖采用构建期表（不 stat、不导出）、无表/抛异常时回退导出、点查失败不删索引文件且后续跳过、同版本只解析一次；集成覆盖 native 建索引后 `vocabularyBuiltHits == 1` 且 `vocabularyExports == 0`、删掉构建期表后 `vocabularyBuiltMisses == 1` / `vocabularyExports == 1` / `nativeLoads == 0`、关闭 vocabulary 时不触碰构建期表、以及 distributed 与 `queryTable` 逐行等价。
 - P3：自研 FTS 索引格式（用户已授权，单独评审）
 - P4：100M 度量与取证

@@ -157,6 +157,23 @@ For large scans, increasing this to match your CPU core count enables more concu
 export LANCE_IO_THREADS=128
 ```
 
+### Join Pruning and Dynamic Partition Pruning
+
+Spark's dynamic partition pruning (DPP) derives its pruning keys from a filter node that survives
+early scan push-down on the dimension side of a join. This connector pushes more predicates into the
+Lance scan than Spark expects, so for a join whose dimension side carries only pushable predicates
+that node disappears and Spark injects no runtime filter. Nothing is skipped: the dimension side is
+pruned at planning time from the same zonemap statistics, and the probe side is read as it would be
+with no DPP at all. A runtime filter still arrives whenever the dimension side also carries a
+predicate this connector cannot render - a division, a date or string function it does not support, a
+UDF, a subquery, or an `OR` mixing a pushable form with an unpushable one.
+
+Pushing those predicates completely is deliberate: it is what lets the full-text path bound its
+server-side `k` and lets Spark push a `COUNT` down. To check which side of the line a query falls on,
+look at the `RuntimeFilters` field of the `BatchScan` node in `EXPLAIN` output - `[]` means DPP did
+not fire - and enable DEBUG logging for `LanceScan` to see the scan report that it advertised
+runtime-filterable columns but received none.
+
 ### Custom Read Metrics
 
 Lance Spark reports per-task custom metrics on the Spark UI Scan node, viewable in the SQL tab's

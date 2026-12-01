@@ -457,6 +457,18 @@ public class LanceScan
     prunedSplits = pruneByShardingFilters(prunedSplits, effectivePredicates);
     prunedSplits = pruneByRuntimeZonemapStats(prunedSplits, runtimePredicatesSnapshot);
 
+    if (runtimeFilterAttributes.length > 0 && runtimePredicatesSnapshot.length == 0) {
+      // The scan advertised columns it could prune on at run time but Spark delivered nothing.
+      // That happens when the dimension side of a join was pushed down completely, leaving Spark
+      // no filter node to derive dynamic pruning keys from; this connector prunes the same side at
+      // planning time instead. Debug level: an ordinary single-table query looks the same.
+      LOG.debug(
+          "No runtime filter delivered for {} although {} column(s) were advertised;"
+              + " dynamic partition pruning is replaced by planning-time zonemap pruning",
+          readOptions.getDatasetUri(),
+          runtimeFilterAttributes.length);
+    }
+
     // Limit-based split pruning: when a LIMIT is pushed down without filters or TopN sort,
     // use per-fragment row counts to plan only enough splits to satisfy the limit.
     // This avoids scheduling hundreds of unnecessary tasks. Correctness is guaranteed

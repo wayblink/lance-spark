@@ -356,6 +356,8 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
         fetch.isBatch(),
         fetch.source(),
         fetch.chunkRows(),
+        fetch.fetchTasks(),
+        fetch.rangeGrouping(),
         pin);
   }
 

@@ -41,6 +41,8 @@ case class LanceFetchPayload(
     isBatch: Boolean,
     source: LanceFetchPayloadSource,
     chunkRows: Int,
+    fetchTasks: Int,
+    rangeGrouping: Boolean,
     pin: LanceSearchVersionPin)
   extends UnaryNode {
 
@@ -52,5 +54,6 @@ case class LanceFetchPayload(
   /** Plan text names the columns and the chunk size only: no credentials, no object identity. */
   override def simpleString(maxFields: Int): String =
     s"LanceFetchPayload(${fetched.map(_.name).mkString("[", ", ", "]")}, " +
-      s"narrow=${narrowColumns.mkString("[", ", ", "]")}, batch=$isBatch, chunkRows=$chunkRows)"
+      s"narrow=${narrowColumns.mkString("[", ", ", "]")}, batch=$isBatch, chunkRows=$chunkRows, " +
+      s"fetchTasks=$fetchTasks, rangeGrouping=$rangeGrouping)"
 }

@@ -119,6 +119,8 @@ case class LanceDataSourceV2Strategy(session: SparkSession) extends SparkStrateg
         fetch.isBatch,
         fetch.source,
         fetch.chunkRows,
+        fetch.fetchTasks,
+        fetch.rangeGrouping,
         fetch.pin) :: Nil
 
     case _ => Nil

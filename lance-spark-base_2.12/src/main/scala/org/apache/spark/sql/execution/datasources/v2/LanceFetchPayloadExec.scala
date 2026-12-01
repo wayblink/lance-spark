@@ -20,7 +20,7 @@ import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
-import org.lance.spark.search.{LanceFetchPayloadSource, LancePayloadFetcher, LancePayloadMetrics, LanceSearchProjection, LanceSearchVersionPin}
+import org.lance.spark.search.{FetchRowIdRuns, LanceFetchPayloadSource, LancePayloadFetcher, LancePayloadMetrics, LanceSearchProjection, LanceSearchVersionPin}
 
 import java.util.NoSuchElementException
 
@@ -55,6 +55,8 @@ case class LanceFetchPayloadExec(
     isBatch: Boolean,
     source: LanceFetchPayloadSource,
     chunkRows: Int,
+    fetchTasks: Int,
+    rangeGrouping: Boolean,
     pin: LanceSearchVersionPin)
   extends UnaryExecNode {
 
@@ -75,7 +77,9 @@ case class LanceFetchPayloadExec(
       narrowColumns.mkString("[", ", ", "]"),
       rankingColumn,
       isBatch,
-      chunkRows)
+      chunkRows,
+      fetchTasks,
+      rangeGrouping)
 
   override lazy val metrics: Map[String, SQLMetric] =
     Map(
@@ -178,21 +182,41 @@ case class LanceFetchPayloadExec(
         chunkRows,
         payloadMetrics)
 
-    val chunks = winners.grouped(math.max(chunkRows, 1)).toSeq
-    sc.parallelize(chunks, chunks.length).mapPartitions { chunkIterator =>
-      chunkIterator.flatMap { chunk =>
-        val rowIds = new Array[Long](chunk.length)
-        val distances = new Array[Float](chunk.length)
-        val queryIndexes = new Array[Int](chunk.length)
-        var i = 0
-        while (i < chunk.length) {
-          val winner = chunk(i)
-          rowIds(i) = winner._1
-          distances(i) = winner._2
-          queryIndexes(i) = winner._3
-          i += 1
+    // Two independent bounds: chunkRows caps one takeRows request (the memory and IPC bound),
+    // while fetchTasks caps how many Spark tasks the winners are split over. A task can issue
+    // several requests, so a single query with winners = k is no longer one serial task just
+    // because k <= chunkRows.
+    val rowsPerRequest = math.max(chunkRows, 1)
+    val slices: Seq[Array[(Long, Float, Int)]] =
+      if (rangeGrouping) {
+        // The fetch cost is the number of discontiguous row-id ranges, not the row count: sort by
+        // row id and start a new task only at a run boundary. The output is then row-id ordered;
+        // the full-text plan sorts by _score above this node to restore the ranking order.
+        val sorted = winners.sortBy(_._1)
+        val ranges = FetchRowIdRuns.groups(sorted.map(_._1), math.max(fetchTasks, 1))
+        ranges.map(range => sorted.slice(range(0), range(1))).toSeq
+      } else {
+        // The vector path keeps the historical split: one request-sized chunk per task. Its
+        // winners can be `k x queries` (a 200k-row batch), so its natural partition count is the
+        // row cap, not the small fetch.tasks cap that fits a single full-text query.
+        winners.grouped(rowsPerRequest).toSeq
+      }
+    sc.parallelize(slices, slices.length).mapPartitions { sliceIterator =>
+      sliceIterator.flatMap { slice =>
+        slice.grouped(rowsPerRequest).flatMap { chunk =>
+          val rowIds = new Array[Long](chunk.length)
+          val distances = new Array[Float](chunk.length)
+          val queryIndexes = new Array[Int](chunk.length)
+          var i = 0
+          while (i < chunk.length) {
+            val winner = chunk(i)
+            rowIds(i) = winner._1
+            distances(i) = winner._2
+            queryIndexes(i) = winner._3
+            i += 1
+          }
+          fetcher.fetch(rowIds, distances, queryIndexes).asScala
         }
-        fetcher.fetch(rowIds, distances, queryIndexes).asScala
       }
     }
   }

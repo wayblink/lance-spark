@@ -231,7 +231,8 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
               indexCacheHits,
               indexCacheMisses,
               partitionId,
-              partition.getSegmentUuids()));
+              partition.getSegmentUuids(),
+              partition.getFragmentIds().size()));
     }
 
     /**
@@ -246,11 +247,12 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
         long hits,
         long misses,
         int partition,
-        List<UUID> segments) {
+        List<UUID> segments,
+        int fragments) {
       return String.format(
           Locale.ROOT,
           "FTS_TASK_METRICS open_ms=%d scanner_ms=%d batch_ms=%d scan_ms=%d rows=%d hits=%d"
-              + " misses=%d partition=%d segment=%s",
+              + " misses=%d partition=%d segment=%s fragments=%d",
           openNs / NANOS_PER_MILLI,
           scannerNs / NANOS_PER_MILLI,
           batchNs / NANOS_PER_MILLI,
@@ -259,7 +261,8 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
           hits,
           misses,
           partition,
-          segments.stream().map(UUID::toString).collect(Collectors.joining(",")));
+          segments.stream().map(UUID::toString).collect(Collectors.joining(",")),
+          fragments);
     }
 
     /**

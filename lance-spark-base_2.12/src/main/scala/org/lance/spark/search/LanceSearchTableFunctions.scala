@@ -161,7 +161,7 @@ object LanceSearchTableFunctions {
   }
 
   def search(args: Seq[Expression]): LogicalPlan = {
-    val parsed = parseArgs("SEARCH", args, Seq(TableArg, QueryArg, "k"))
+    val parsed = parseArgs("SEARCH", args, Seq(TableArg, QueryArg, "k", "deferral"))
     val tableName = requiredString(parsed, TableArg)
     val queryText = optionalString(parsed, QueryArg)
       .orElse(optionalString(parsed, SearchQueryArg))
@@ -196,6 +196,12 @@ object LanceSearchTableFunctions {
     version.foreach(v => options.put(LanceSparkReadOptions.CONFIG_VERSION, v.toString))
 
     val filter = optionalString(parsed, "filter")
+    // Per-query override of the session-wide mode. It wins over the session conf both ways:
+    // `force` defers, `off` fuses, and `auto` runs the k-window decision even when the session
+    // says force. An unknown value fails here, before any planning work.
+    val deferralOverride = optionalString(parsed, "deferral")
+      .flatMap(value => Option(value))
+      .map(LancePayloadDeferral.normalizeFtsMode)
     val deferred = deferredFtsPlan(
       k,
       searchColumns,
@@ -203,7 +209,8 @@ object LanceSearchTableFunctions {
       outputColumns,
       withRowId,
       options,
-      resolved)
+      resolved,
+      deferralOverride)
     if (deferred.isDefined) {
       return deferred.get
     }
@@ -251,9 +258,11 @@ object LanceSearchTableFunctions {
       outputColumns: Seq[String],
       withRowId: Option[java.lang.Boolean],
       options: java.util.HashMap[String, String],
-      resolved: ResolvedLanceTable): Option[LogicalPlan] = {
-    val mode = LancePayloadDeferral.mode(SparkSession.active)
-    if (mode == "off" || mode == "false") {
+      resolved: ResolvedLanceTable,
+      deferralOverride: Option[String]): Option[LogicalPlan] = {
+    val mode = deferralOverride.getOrElse(
+      LancePayloadDeferral.normalizeFtsMode(LancePayloadDeferral.mode(SparkSession.active)))
+    if (mode == "off") {
       return None
     }
     // `_rowid` is the identity the fetch needs, so the fetch schema always carries it; it is
@@ -269,34 +278,47 @@ object LanceSearchTableFunctions {
     }
     ftsDeferralUnavailableReason(searchColumns, filter, resolved) match {
       case Some(reason) =>
-        if (mode == "force" || mode == "always") {
+        if (mode == "force") {
           throw new IllegalArgumentException(
-            s"${LancePayloadDeferral.ModeConf}=force cannot defer the SEARCH payload: $reason. " +
-              s"Set ${LancePayloadDeferral.ModeConf}=off to read the payload inside the scan.")
+            s"deferral => 'force' cannot defer the SEARCH payload: $reason. " +
+              s"Set ${LancePayloadDeferral.ModeConf}=off or add deferral => 'off' to read the " +
+              "payload inside the scan.")
         }
         logger.warn("SEARCH keeps the fused payload plan: {}", reason)
         None
       case None =>
         val unsupported = payloadFields.filterNot(isDeferrablePayload).map(_.name)
-        LancePayloadDeferral
-          .plan(
+        val columns = payloadFields.map(_.name).mkString("[", ", ", "]")
+        val decision =
+          LancePayloadDeferral.ftsPlan(
             SparkSession.active,
             "SEARCH",
             fetchSchema,
             payloadFields.map(_.name),
             k.longValue(),
-            unsupported)
-          .map { settings =>
-            val plan = deferredFtsRelation(
-              fetchSchema,
-              payloadFields.map(_.name),
-              settings,
-              k,
-              options,
-              resolved)
-            if (withRowId.contains(java.lang.Boolean.TRUE)) plan
-            else finishSearch(plan, isBatch = false, fetchSchema, wantsRowId = false)
-          }
+            unsupported,
+            Some(mode))
+        decision match {
+          case Some(settings) =>
+            logger.info(
+              s"SEARCH deferred payload: k=${k.intValue()}, columns=$columns, " +
+                s"estimatedRowWidth=${settings.estimatedRowWidth}, " +
+                s"estimatedBytesPerUnit=${settings.estimatedPayloadBytes}, " +
+                s"chunkRows=${settings.chunkRows}")
+          case None =>
+            logger.info(s"SEARCH fused payload: k=${k.intValue()}, columns=$columns")
+        }
+        decision.map { settings =>
+          val plan = deferredFtsRelation(
+            fetchSchema,
+            payloadFields.map(_.name),
+            settings,
+            k,
+            options,
+            resolved)
+          if (withRowId.contains(java.lang.Boolean.TRUE)) plan
+          else finishSearch(plan, isBatch = false, fetchSchema, wantsRowId = false)
+        }
     }
   }
 
@@ -355,16 +377,24 @@ object LanceSearchTableFunctions {
       resolved.table.getNamespaceImpl,
       resolved.table.getNamespaceProperties,
       DatasetLeaseSettings.fromActiveSession)
-    fetchPayload(
-      winners,
-      fetchSchema,
-      payloadNames,
-      Seq(FtsScoreColumn, RowIdColumn),
-      FtsScoreColumn,
-      isBatch = false,
-      source,
-      settings,
-      versionPin)
+    val fetched =
+      fetchPayload(
+        winners,
+        fetchSchema,
+        payloadNames,
+        Seq(FtsScoreColumn, RowIdColumn),
+        FtsScoreColumn,
+        isBatch = false,
+        source,
+        settings,
+        rangeGrouping = true,
+        versionPin)
+    // The fetch groups winners by contiguous row-id ranges, so its output is row-id ordered. A
+    // sort of the k winners restores the ranking order the caller expects; on k rows it is cheap.
+    Sort(
+      Seq(SortOrder(columnOf(fetched, FtsScoreColumn), Descending)),
+      global = true,
+      fetched)
   }
 
   /** Whether a result column is ranking state rather than payload. */
@@ -636,6 +666,7 @@ object LanceSearchTableFunctions {
             scanQuery.getNamespaceProperties,
             DatasetLeaseSettings.fromActiveSession),
           settings,
+          rangeGrouping = false,
           versionPin)
     }
 
@@ -704,6 +735,7 @@ object LanceSearchTableFunctions {
       isBatch: Boolean,
       source: LanceFetchPayloadSource,
       settings: LancePayloadDeferral.Settings,
+      rangeGrouping: Boolean,
       versionPin: LanceSearchVersionPin): LogicalPlan = {
     // The payload columns have to be attributes of the child, not invented ones: Spark rejects a
     // plan whose output names attributes its input does not provide. They are null placeholders
@@ -732,6 +764,8 @@ object LanceSearchTableFunctions {
       isBatch,
       source,
       settings.chunkRows,
+      settings.fetchTasks,
+      rangeGrouping,
       versionPin)
   }
 

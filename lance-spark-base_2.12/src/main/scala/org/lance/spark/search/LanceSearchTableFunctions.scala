@@ -610,7 +610,8 @@ object LanceSearchTableFunctions {
         batchSchema,
         payloadFields.map(_.name),
         candidates,
-        unsupportedPayload)
+        unsupportedPayload,
+        math.max(scanQuery.getQueryCount().toLong, 1L))
 
     // The scan pins the snapshot while it plans; the fetch node reads that pin afterwards so the
     // payload comes from the version the search actually saw.

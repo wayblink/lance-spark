@@ -114,7 +114,8 @@ object LancePayloadDeferral {
       schema: StructType,
       payloadColumns: Seq[String],
       candidates: Long,
-      unsupportedPayloadColumns: Seq[String]): Option[Settings] = {
+      unsupportedPayloadColumns: Seq[String],
+      batchQueries: Long = 1L): Option[Settings] = {
     if (payloadColumns.isEmpty || candidates <= 0) {
       return None
     }
@@ -122,6 +123,15 @@ object LancePayloadDeferral {
     mode match {
       case "off" | "false" => None
       case "auto" | "true" =>
+        if (batchQueries > 1L) {
+          // A batch shares one fused scan across its queries, while the deferred fetch walks the
+          // winners of each query in turn, so its cost grows with the query count instead of
+          // amortising. Measured on 100 queries x k=2000: 759 s deferred against 33 s fused.
+          logger.info(
+            s"$functionName keeps the fused payload plan: a batch of $batchQueries queries " +
+              "pays the deferred fetch per query (set the mode to force to override)")
+          return None
+        }
         if (unsupportedPayloadColumns.nonEmpty) {
           logger.warn(
             s"$functionName keeps the fused payload plan: " +

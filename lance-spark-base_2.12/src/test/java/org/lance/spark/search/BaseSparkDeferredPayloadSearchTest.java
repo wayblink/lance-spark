@@ -52,6 +52,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public abstract class BaseSparkDeferredPayloadSearchTest {
   private static final String CATALOG_NAME = "lance_deferred_payload";
   private static final String MODE_CONF = "spark.sql.lance.search.payload.deferral.mode";
+  private static final String MIN_BYTES_CONF = "spark.sql.lance.search.payload.deferral.min.bytes";
   private static final String CHUNK_ROWS_CONF =
       "spark.sql.lance.search.payload.deferral.chunk.rows";
 
@@ -419,6 +420,33 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
               return names.iterator();
             })
         .collect();
+  }
+
+  /**
+   * A batch keeps the fused payload even in auto mode, however big its payload estimate is: the
+   * fused scan serves every query at once, while the deferred fetch walks the winners of one query
+   * after another, so its cost grows with the query count. Measured on 100 queries at k=2000, the
+   * deferred plan took 759 s against 33 s fused.
+   */
+  @Test
+  void autoModeKeepsABatchFused() {
+    assumeNamedArguments();
+    String table = createTable("batch_auto", 6);
+    String sql =
+        "SELECT query_id, id, name, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', queries => array('0.0,0.0,0.0,0.0', '3.0,3.0,3.0,3.0'), k => 5, "
+            + "columns => array('id', 'name')) ORDER BY query_id, _distance, id";
+
+    // The small threshold would defer a single query; the batch must ignore it.
+    spark.conf().set(MIN_BYTES_CONF, "1");
+    try {
+      String plan = planOf(sql, "auto");
+      assertFalse(plan.contains("LanceFetchPayload"), plan);
+      assertEquals(10, collect(sql, "auto").size(), "each query keeps its own k rows");
+    } finally {
+      spark.conf().unset(MIN_BYTES_CONF);
+    }
   }
 
   @Test

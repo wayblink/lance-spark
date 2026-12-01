@@ -14,7 +14,7 @@
 package org.lance.spark.read;
 
 /**
- * Spark 3.5 binding for the #3282 FTS prerequisite probe (see {@link BaseFtsPrerequisiteProbeTest}).
- * Run with {@code -Dtest=FtsPrerequisiteProbeTest}.
+ * Spark 3.5 binding for the #3282 FTS prerequisite probe (see {@link
+ * BaseFtsPrerequisiteProbeTest}). Run with {@code -Dtest=FtsPrerequisiteProbeTest}.
  */
 public class FtsPrerequisiteProbeTest extends BaseFtsPrerequisiteProbeTest {}

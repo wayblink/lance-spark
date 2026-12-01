@@ -366,6 +366,7 @@ These options control how data is read from Lance datasets. They can be set usin
 | `runtime_filter_max_keys` | Integer | `100000` | Maximum accumulated non-null keys accepted from Spark runtime `IN` filters. Oversized filters are ignored.       |
 | `runtime_filter_max_bytes` | Integer | `4194304` | Maximum estimated size in bytes of accumulated Spark runtime filters. Oversized filters are ignored.           |
 | `topN_push_down`      | Boolean | `true`  | Whether to push down TopN (ORDER BY ... LIMIT) operations to Lance for optimized sorting.                         |
+| `pushDownFunctionPredicates` | Boolean | `true` | Whether predicates with a scalar-function operand (`lower`, `upper`, `length`, `+ - * %`) are pushed into the scan. Turning it off keeps them in Spark so join dynamic partition pruning still has a filter node to prune from. |
 
 ### Filter Expressions Pushed to Lance
 
@@ -414,6 +415,14 @@ Runtime filters prune fragments from the pinned snapshot and also get passed to 
 You can control runtime filtering with a few read options:
 
 * `pushDownFilters=false` disables runtime filtering completely.
+* `pushDownFunctionPredicates=false` keeps scalar-function predicates (`lower`, `upper`, `length`,
+  `+ - * %`) above the scan. Spark derives its dynamic partition pruning keys from a filter node that
+  survives the connector's own push-down, so on a join whose dimension side carries only those
+  predicates, pushing them completely leaves Spark nothing to prune from and no runtime filter is
+  injected. The default is `true`: the same rows are still discarded, at planning time, from the
+  same zonomap statistics, and pushing them is what lets the full-text path bound its server-side `k`
+  and lets Spark push a `COUNT` down. Set it to `false` when probe-side pruning by the dimension's key
+  set is worth more than those two for a particular query.
 * `use_scalar_index=false` skips native scalar index lookups, while keeping `_rowaddr`, sharding, and zonemap fragment pruning enabled.
 * `runtime_filter_max_keys` and `runtime_filter_max_bytes` limit driver memory and task payload size. Since every Spark task carries a copy of the accepted filter, keep the fragment count in mind when raising these limits. You can also set them at the catalog level (for example `spark.sql.catalog.lance.runtime_filter_max_keys=200000`), and per-read `.option()` calls override them. If a filter hits a limit and gets skipped, `rejectedRuntimeFilterCount` increments in the scan metadata and the query still runs normally.
 

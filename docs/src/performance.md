@@ -168,8 +168,10 @@ with no DPP at all. A runtime filter still arrives whenever the dimension side a
 predicate this connector cannot render - a division, a date or string function it does not support, a
 UDF, a subquery, or an `OR` mixing a pushable form with an unpushable one.
 
-Pushing those predicates completely is deliberate: it is what lets the full-text path bound its
-server-side `k` and lets Spark push a `COUNT` down. To check which side of the line a query falls on,
+Pushing those predicates completely is the default and is deliberate: it is what lets the full-text
+path bound its server-side `k` and lets Spark push a `COUNT` down. The read option
+`pushDownFunctionPredicates=false` reverses that choice for a query whose probe-side pruning matters
+more, which restores the filter node Spark needs. To check which side of the line a query falls on,
 look at the `RuntimeFilters` field of the `BatchScan` node in `EXPLAIN` output - `[]` means DPP did
 not fire - and enable DEBUG logging for `LanceScan` to see the scan report that it advertised
 runtime-filterable columns but received none.

@@ -14,4 +14,4 @@
 package org.lance.spark.read;
 
 public class LanceRuntimeFilteringIntegrationTest
-    extends BaseRuntimeFilteringWithoutDynamicPruningTest {}
+    extends BaseLanceRuntimeFilteringIntegrationTest {}

@@ -52,6 +52,7 @@ public class LanceSparkReadOptions implements Serializable {
 
   public static final String CONFIG_DATASET_URI = "path";
   public static final String CONFIG_PUSH_DOWN_FILTERS = "pushDownFilters";
+  public static final String CONFIG_PUSH_DOWN_FUNCTION_PREDICATES = "pushDownFunctionPredicates";
   public static final String CONFIG_BLOCK_SIZE = "block_size";
   public static final String CONFIG_VERSION = "version";
   public static final String CONFIG_BRANCH = "branch";
@@ -106,6 +107,7 @@ public class LanceSparkReadOptions implements Serializable {
   public static final String LANCE_FILE_SUFFIX = ".lance";
 
   private static final boolean DEFAULT_PUSH_DOWN_FILTERS = true;
+  private static final boolean DEFAULT_PUSH_DOWN_FUNCTION_PREDICATES = true;
   // Changed from 512 to 8192 for better OLAP scan performance (33x improvement)
   private static final int DEFAULT_BATCH_SIZE = 8192;
   private static final boolean DEFAULT_USE_SCALAR_INDEX = true;
@@ -118,6 +120,7 @@ public class LanceSparkReadOptions implements Serializable {
   private final String datasetUri;
   private final String datasetName;
   private final boolean pushDownFilters;
+  private final boolean pushDownFunctionPredicates;
   private final Integer blockSize;
   private final LanceRef ref;
   private final Integer indexCacheSize;
@@ -156,6 +159,7 @@ public class LanceSparkReadOptions implements Serializable {
     this.datasetUri = builder.datasetUri;
     this.datasetName = extractDatasetName(datasetUri);
     this.pushDownFilters = builder.pushDownFilters;
+    this.pushDownFunctionPredicates = builder.pushDownFunctionPredicates;
     this.blockSize = builder.blockSize;
     this.ref = builder.ref;
     this.indexCacheSize = builder.indexCacheSize;
@@ -249,6 +253,19 @@ public class LanceSparkReadOptions implements Serializable {
 
   public boolean isPushDownFilters() {
     return pushDownFilters;
+  }
+
+  /**
+   * Whether predicates whose operand is a scalar function ({@code char_length}, {@code lower},
+   * {@code upper}, {@code + - * %}) may be pushed into the scan.
+   *
+   * <p>They are pushed by default because doing so lets the full-text path bound its server-side
+   * {@code k} and lets Spark push a {@code COUNT} down. Turning this off keeps those predicates
+   * above the scan, which restores Spark's dynamic partition pruning on the dimension side of a
+   * join at the cost of reading the rows the predicate would have discarded.
+   */
+  public boolean isPushDownFunctionPredicates() {
+    return pushDownFunctionPredicates;
   }
 
   public Integer getBlockSize() {
@@ -364,6 +381,7 @@ public class LanceSparkReadOptions implements Serializable {
     return builder()
         .datasetUri(this.datasetUri)
         .pushDownFilters(this.pushDownFilters)
+        .pushDownFunctionPredicates(this.pushDownFunctionPredicates)
         .blockSize(this.blockSize)
         .ref(this.ref)
         .indexCacheSize(this.indexCacheSize)
@@ -428,6 +446,7 @@ public class LanceSparkReadOptions implements Serializable {
     }
     LanceSparkReadOptions that = (LanceSparkReadOptions) o;
     return pushDownFilters == that.pushDownFilters
+        && pushDownFunctionPredicates == that.pushDownFunctionPredicates
         && batchSize == that.batchSize
         && useScalarIndex == that.useScalarIndex
         && runtimeFilterMaxKeys == that.runtimeFilterMaxKeys
@@ -453,6 +472,7 @@ public class LanceSparkReadOptions implements Serializable {
     return Objects.hash(
         datasetUri,
         pushDownFilters,
+        pushDownFunctionPredicates,
         blockSize,
         ref,
         indexCacheSize,
@@ -476,6 +496,7 @@ public class LanceSparkReadOptions implements Serializable {
   public static class Builder {
     private String datasetUri;
     private boolean pushDownFilters = DEFAULT_PUSH_DOWN_FILTERS;
+    private boolean pushDownFunctionPredicates = DEFAULT_PUSH_DOWN_FUNCTION_PREDICATES;
     private Integer blockSize;
     private FullTextQuery fullTextQuery;
     private LanceRef ref;
@@ -504,6 +525,11 @@ public class LanceSparkReadOptions implements Serializable {
 
     public Builder pushDownFilters(boolean pushDownFilters) {
       this.pushDownFilters = pushDownFilters;
+      return this;
+    }
+
+    public Builder pushDownFunctionPredicates(boolean pushDownFunctionPredicates) {
+      this.pushDownFunctionPredicates = pushDownFunctionPredicates;
       return this;
     }
 
@@ -651,6 +677,10 @@ public class LanceSparkReadOptions implements Serializable {
           "Specify only one of branch, tag, or version");
       if (opts.containsKey(CONFIG_PUSH_DOWN_FILTERS)) {
         this.pushDownFilters = Boolean.parseBoolean(opts.get(CONFIG_PUSH_DOWN_FILTERS));
+      }
+      if (opts.containsKey(CONFIG_PUSH_DOWN_FUNCTION_PREDICATES)) {
+        this.pushDownFunctionPredicates =
+            Boolean.parseBoolean(opts.get(CONFIG_PUSH_DOWN_FUNCTION_PREDICATES));
       }
       if (opts.containsKey(CONFIG_BLOCK_SIZE)) {
         this.blockSize = Integer.parseInt(opts.get(CONFIG_BLOCK_SIZE));

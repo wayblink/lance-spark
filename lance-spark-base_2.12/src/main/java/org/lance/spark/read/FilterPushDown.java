@@ -125,6 +125,35 @@ public class FilterPushDown {
     return false;
   }
 
+  /**
+   * Whether an operand of the predicate is a scalar function such as {@code char_length(name)}
+   * rather than a bare column.
+   *
+   * <p>These are the predicates {@code pushDownFunctionPredicates} controls. Pushing them
+   * completely is what lets the full-text path bound its server-side {@code k} and lets Spark push
+   * a {@code COUNT} down; leaving them above the scan keeps the dimension side of a join eligible
+   * for Spark's dynamic partition pruning.
+   */
+  public static boolean usesScalarFunction(Predicate predicate) {
+    if (predicate instanceof And) {
+      And and = (And) predicate;
+      return usesScalarFunction(and.left()) || usesScalarFunction(and.right());
+    }
+    if (predicate instanceof Or) {
+      Or or = (Or) predicate;
+      return usesScalarFunction(or.left()) || usesScalarFunction(or.right());
+    }
+    if (predicate instanceof Not) {
+      return usesScalarFunction(((Not) predicate).child());
+    }
+    for (Expression child : predicate.children()) {
+      if (child instanceof GeneralScalarExpression) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public static boolean isPredicateSupported(Predicate predicate) {
     if (predicate instanceof And) {
       And and = (And) predicate;

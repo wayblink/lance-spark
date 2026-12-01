@@ -892,6 +892,12 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
     spark.conf().set("spark.sql.catalog." + catalog + ".impl", "dir");
     spark.conf().set("spark.sql.catalog." + catalog + ".root", tempDir.toString());
     spark.conf().set("spark.sql.catalog." + catalog + ".single_level_ns", "true");
+    // These cases assert the plan shape Spark's dynamic partition pruning produces, which needs the
+    // dimension side to keep a filter node. Pushing scalar-function predicates into the scan
+    // removes
+    // that node, so the connector is asked to leave them above the scan here (it pushes them by
+    // default, which is what bounds the full-text k and enables COUNT push-down).
+    spark.conf().set("spark.sql.catalog." + catalog + ".pushDownFunctionPredicates", "false");
     if (option.length == 2) {
       spark.conf().set("spark.sql.catalog." + catalog + "." + option[0], option[1]);
     }

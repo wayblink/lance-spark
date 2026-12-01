@@ -730,7 +730,9 @@ public class LanceScanBuilder
       List<Predicate> residualList = new ArrayList<>();
       for (Predicate predicate : predicates) {
         if (FilterPushDown.isPredicateSupported(predicate)
-            && !FilterPushDown.referencesAny(predicate, residualFilterColumns)) {
+            && !FilterPushDown.referencesAny(predicate, residualFilterColumns)
+            && (readOptions.isPushDownFunctionPredicates()
+                || !FilterPushDown.usesScalarFunction(predicate))) {
           pushedList.add(predicate);
         } else {
           residualList.add(predicate);

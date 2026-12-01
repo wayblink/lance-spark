@@ -369,7 +369,7 @@ object LanceSearchTableFunctions {
     val score = columnOf(withMetadata, FtsScoreColumn)
     val rowId = columnOf(withMetadata, RowIdColumn)
     val narrow = Project(Seq(score, rowId), withMetadata)
-    val ordered = Sort(Seq(SortOrder(score, Descending)), global = true, narrow)
+    val ordered = CatalystCompat.sort(Seq(SortOrder(score, Descending)), global = true, narrow)
     val winners = Limit(Literal(k.intValue()), ordered)
     val source = new LanceFetchPayloadSource(
       resolved.table.readOptions(),

@@ -265,13 +265,11 @@ segment-parallel scan. The window defaults were calibrated on a 100M corpus with
 per FTS index segment; on a different scale or segment density, prefer an explicit
 `deferral => 'force'` or `deferral => 'off'`, or re-calibrate the two bounds.
 
-The fetch splits its winners by contiguous row-id range: the winners are sorted by row id and a new
-task starts only where a range ends, so a task's fixed cost (opening the dataset, one `takeRows`
-request, scheduling) is spent once per range instead of once per row cap. The task count is
-`min(fetch.tasks, number of ranges)`, `fetch.tasks` defaults to 8, and `0` keeps the single-task
-behaviour. Each task still issues `chunk.rows`-sized requests, so the per-request memory bound is
-unchanged. The fetch's output is row-id ordered; a sort of the `k` winners above it restores the
-ranking order.
+The fetch runs on up to `spark.sql.lance.search.payload.deferral.fetch.tasks` partitions (default
+8, `0` keeps one task). A single full-text query's winners are split into contiguous rank slices, so
+concatenating the partitions in order still yields the ranking order and no extra sort is needed.
+Each task still issues `chunk.rows`-sized requests, so the per-request memory bound is unchanged;
+`chunk.rows` and the task count are independent knobs.
 
 The fetch opens the dataset again, so it reads the version the scan pinned while planning: a commit
 that lands between the ranking and the fetch cannot attach payload to rows the search never saw.

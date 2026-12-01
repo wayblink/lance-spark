@@ -20,7 +20,7 @@ import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
-import org.lance.spark.search.{FetchRowIdRuns, LanceFetchPayloadSource, LancePayloadFetcher, LancePayloadMetrics, LanceSearchProjection, LanceSearchVersionPin}
+import org.lance.spark.search.{LanceFetchPayloadSource, LancePayloadFetcher, LancePayloadMetrics, LanceSearchProjection, LanceSearchVersionPin}
 
 import java.util.NoSuchElementException
 
@@ -189,12 +189,12 @@ case class LanceFetchPayloadExec(
     val rowsPerRequest = math.max(chunkRows, 1)
     val slices: Seq[Array[(Long, Float, Int)]] =
       if (rangeGrouping) {
-        // The fetch cost is the number of discontiguous row-id ranges, not the row count: sort by
-        // row id and start a new task only at a run boundary. The output is then row-id ordered;
-        // the full-text plan sorts by _score above this node to restore the ranking order.
-        val sorted = winners.sortBy(_._1)
-        val ranges = FetchRowIdRuns.groups(sorted.map(_._1), math.max(fetchTasks, 1))
-        ranges.map(range => sorted.slice(range(0), range(1))).toSeq
+        // A single full-text query's winners are k rows, which chunkRows alone would keep on one
+        // or two tasks. Split them into up to fetch.tasks contiguous rank slices: concatenating
+        // the partitions in order still yields the ranking order, so no reorder is needed.
+        val partitions = math.max(1, math.min(math.max(fetchTasks, 1), winners.length))
+        val rowsPerTask = math.max(1, (winners.length + partitions - 1) / partitions)
+        winners.grouped(rowsPerTask).toSeq
       } else {
         // The vector path keeps the historical split: one request-sized chunk per task. Its
         // winners can be `k x queries` (a 200k-row batch), so its natural partition count is the

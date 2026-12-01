@@ -377,24 +377,17 @@ object LanceSearchTableFunctions {
       resolved.table.getNamespaceImpl,
       resolved.table.getNamespaceProperties,
       DatasetLeaseSettings.fromActiveSession)
-    val fetched =
-      fetchPayload(
-        winners,
-        fetchSchema,
-        payloadNames,
-        Seq(FtsScoreColumn, RowIdColumn),
-        FtsScoreColumn,
-        isBatch = false,
-        source,
-        settings,
-        rangeGrouping = true,
-        versionPin)
-    // The fetch groups winners by contiguous row-id ranges, so its output is row-id ordered. A
-    // sort of the k winners restores the ranking order the caller expects; on k rows it is cheap.
-    Sort(
-      Seq(SortOrder(columnOf(fetched, FtsScoreColumn), Descending)),
-      global = true,
-      fetched)
+    fetchPayload(
+      winners,
+      fetchSchema,
+      payloadNames,
+      Seq(FtsScoreColumn, RowIdColumn),
+      FtsScoreColumn,
+      isBatch = false,
+      source,
+      settings,
+      rangeGrouping = true,
+      versionPin)
   }
 
   /** Whether a result column is ranking state rather than payload. */

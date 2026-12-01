@@ -4,7 +4,7 @@
 
     <groupId>org.lance</groupId>
     <artifactId>lance-spark-root</artifactId>
-    <version>0.9.1-beta.1</version>
+    <version>0.9.1-beta.2</version>
     <packaging>pom</packaging>
 
     <name>${project.artifactId}</name>
@@ -52,7 +52,9 @@
     </distributionManagement>
 
     <properties>
-        <lance-spark.version>0.9.1-beta.1</lance-spark.version>
+        <!-- Release version follows the community main this line is based on. -->
+        <lance-spark.version>0.9.1-beta.2</lance-spark.version>
+        <!-- Our own lance-core: 14.0.3 plus the FTS entry points this line needs. -->
         <lance.version>14.0.3-internal.5</lance.version>
         <lance-namespace.version>0.12.0</lance-namespace.version>
         <lance-namespace-impl.version>0.4.2</lance-namespace-impl.version>

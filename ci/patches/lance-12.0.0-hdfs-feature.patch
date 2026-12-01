@@ -1,0 +1,221 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index cb528c0..69d1ab0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -177,6 +177,7 @@ moka = { version = "0.12", features = ["future", "sync"] }
+ ndarray = { version = "0.16.1", features = ["matrixmultiply-threading"] }
+ num-traits = "0.2"
+ object_store = { version = "0.14.1" }
++hdfs-native-object-store = { version = "0.17" }
+ opendal = { version = "0.59.1" }
+ object_store_opendal = { version = "0.60.1" }
+ parquet = { version = "58.0.0", default-features = false, features = [
+diff --git a/java/lance-jni/Cargo.toml b/java/lance-jni/Cargo.toml
+index b97ef60..6ee3dd2 100644
+--- a/java/lance-jni/Cargo.toml
++++ b/java/lance-jni/Cargo.toml
+@@ -21,6 +21,8 @@ crate-type = ["cdylib"]
+ [features]
+ default = []
+ backtrace = ["lance/backtrace", "lance-core/backtrace"]
++# Pure-Rust HDFS provider (opendal services-hdfs-native).
++hdfs = ["lance-io/hdfs", "lance-table/hdfs"]
+ 
+ [dependencies]
+ lance = { path = "../../rust/lance", features = ["substrait", "metrics"] }
+diff --git a/rust/lance-io/Cargo.toml b/rust/lance-io/Cargo.toml
+index 5785125..71f45b4 100644
+--- a/rust/lance-io/Cargo.toml
++++ b/rust/lance-io/Cargo.toml
+@@ -14,6 +14,7 @@ rust-version.workspace = true
+ [dependencies]
+ 
+ object_store = { workspace = true }
++hdfs-native-object-store = { workspace = true, optional = true }
+ opendal = { workspace = true, optional = true }
+ object_store_opendal = { workspace = true, optional = true }
+ lance-core.workspace = true
+@@ -85,6 +86,9 @@ gcp = [
+ aws = ["object_store/aws", "dep:aws-config", "dep:aws-credential-types", "dep:opendal", "opendal/services-s3", "dep:object_store_opendal"]
+ azure = ["object_store/azure", "dep:opendal", "opendal/services-azblob", "opendal/services-azdls", "dep:object_store_opendal"]
+ oss = ["dep:opendal", "opendal/services-oss", "dep:object_store_opendal"]
++# Pure-Rust HDFS client (hdfs-native): no JVM inside the JVM, which is what the
++# Java/Spark embedders need.
++hdfs = ["dep:hdfs-native-object-store"]
+ goosefs = ["dep:opendal", "opendal/services-goosefs", "dep:object_store_opendal"]
+ tencent = ["dep:opendal", "opendal/services-cos", "dep:object_store_opendal"]
+ huggingface = ["dep:opendal", "opendal/services-huggingface", "dep:object_store_opendal"]
+diff --git a/rust/lance-io/src/object_store/providers.rs b/rust/lance-io/src/object_store/providers.rs
+index d8d184e..b2652bc 100644
+--- a/rust/lance-io/src/object_store/providers.rs
++++ b/rust/lance-io/src/object_store/providers.rs
+@@ -26,6 +26,8 @@ pub mod azure;
+ pub mod gcp;
+ #[cfg(feature = "goosefs")]
+ pub mod goosefs;
++#[cfg(feature = "hdfs")]
++pub mod hdfs;
+ #[cfg(feature = "huggingface")]
+ pub mod huggingface;
+ pub mod local;
+@@ -390,6 +392,8 @@ impl Default for ObjectStoreRegistry {
+         providers.insert("cos".into(), Arc::new(tencent::TencentStoreProvider));
+         #[cfg(feature = "huggingface")]
+         providers.insert("hf".into(), Arc::new(huggingface::HuggingfaceStoreProvider));
++        #[cfg(feature = "hdfs")]
++        providers.insert("hdfs".into(), Arc::new(hdfs::HdfsStoreProvider));
+         #[cfg(feature = "tos")]
+         providers.insert("tos".into(), Arc::new(tos::TosStoreProvider));
+         Self {
+diff --git a/rust/lance-io/src/object_store/providers/hdfs.rs b/rust/lance-io/src/object_store/providers/hdfs.rs
+new file mode 100644
+index 0000000..e01c237
+--- /dev/null
++++ b/rust/lance-io/src/object_store/providers/hdfs.rs
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright The Lance Authors
++
++//! HDFS through `hdfs-native`, a pure-Rust client.
++//!
++//! Two reasons this rather than a JNI-backed provider (`hdrs` → Hadoop's Java client):
++//!
++//! * Spark and Java embedders already run in a JVM, and a JNI provider has to create a second one.
++//! * Lance's commit protocol publishes the next version with "create only if absent" semantics.
++//!   `hdfs-native-object-store` implements those (`put_opts(PutMode::Create)` writes a temporary
++//!   file and renames it without replacement, `rename_opts`/`copy_opts` honour `target_mode`), which
++//!   OpenDAL's `hdfs-native` service does not.
++
++use std::collections::HashMap;
++use std::sync::Arc;
++
++use hdfs_native_object_store::HdfsObjectStoreBuilder;
++use lance_core::error::{Error, Result};
++use object_store::ObjectStore as OSObjectStore;
++use url::Url;
++
++use crate::object_store::{
++    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
++    ObjectStoreParams, ObjectStoreProvider, StorageOptions,
++};
++
++#[derive(Default, Debug, Clone)]
++pub struct HdfsStoreProvider;
++
++impl HdfsStoreProvider {
++    /// The NameNode is the URI authority, which may be a `host:port` or an HA nameservice. An
++    /// explicit `name_node` (or `hdfs_name_node`) storage option wins, so a catalog can point at a
++    /// different cluster than its root suggests.
++    fn name_node(base_path: &Url, options: &HashMap<String, String>) -> String {
++        ["name_node", "hdfs_name_node"]
++            .iter()
++            .find_map(|key| options.get(*key).cloned())
++            .unwrap_or_else(|| format!("{}://{}", base_path.scheme(), base_path.authority()))
++    }
++
++    fn build_hdfs_store(base_path: &Url, options: &HashMap<String, String>) -> Result<HdfsObjectStoreBuilder> {
++        let mut builder = HdfsObjectStoreBuilder::new().with_url(Self::name_node(base_path, options));
++
++        // Everything except the keys this provider consumes is handed to the client, so options
++        // such as `kerberos_ticket_cache_path` reach `hdfs-native`.
++        let client_config: Vec<(String, String)> = options
++            .iter()
++            .filter(|(key, _)| {
++                !matches!(
++                    key.as_str(),
++                    "name_node" | "hdfs_name_node" | "timeout" | "download_retry_count"
++                )
++            })
++            .map(|(key, value)| (key.clone(), value.clone()))
++            .collect();
++        if !client_config.is_empty() {
++            builder = builder.with_config(client_config);
++        }
++
++        Ok(builder)
++    }
++}
++
++#[async_trait::async_trait]
++impl ObjectStoreProvider for HdfsStoreProvider {
++    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
++        let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
++        let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
++
++        let store = Self::build_hdfs_store(&base_path, &storage_options.0)?
++            .build()
++            .map_err(|e| Error::invalid_input(format!("Failed to create HDFS client: {:?}", e)))?;
++
++        let inner: Arc<dyn OSObjectStore> = Arc::new(store);
++
++        let mut url = base_path;
++        if !url.path().ends_with('/') {
++            url.set_path(&format!("{}/", url.path()));
++        }
++
++        Ok(ObjectStore {
++            scheme: "hdfs".to_string(),
++            inner,
++            local_dir_operations: None,
++            block_size,
++            max_iop_size: *DEFAULT_MAX_IOP_SIZE,
++            use_constant_size_upload_parts: params.use_constant_size_upload_parts,
++            list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
++            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
++            download_retry_count: storage_options.download_retry_count(),
++            io_tracker: Default::default(),
++            store_prefix: self.calculate_object_store_prefix(&url, params.storage_options())?,
++            // Listed in full: no paginated lister covers HDFS.
++            paginated_lister: None,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::HdfsStoreProvider;
++    use url::Url;
++
++    #[test]
++    fn name_node_defaults_to_the_uri_authority() {
++        let url = Url::parse("hdfs://namenode:8020/path/to/file").unwrap();
++        let node = HdfsStoreProvider::name_node(&url, &Default::default());
++        assert_eq!(node, "hdfs://namenode:8020");
++    }
++
++    #[test]
++    fn name_node_option_wins() {
++        let url = Url::parse("hdfs://namenode:8020/path").unwrap();
++        let mut options = std::collections::HashMap::new();
++        options.insert("hdfs_name_node".to_string(), "hdfs://stepcluster".to_string());
++        let node = HdfsStoreProvider::name_node(&url, &options);
++        assert_eq!(node, "hdfs://stepcluster");
++    }
++}
+diff --git a/rust/lance-table/Cargo.toml b/rust/lance-table/Cargo.toml
+index 2afe8ae..fea3e24 100644
+--- a/rust/lance-table/Cargo.toml
++++ b/rust/lance-table/Cargo.toml
+@@ -60,6 +60,9 @@ prost-build.workspace = true
+ protobuf-src = { workspace = true, optional = true }
+ 
+ [features]
++# HDFS has no conditional PUT, so `hdfs://` commits publish through a staging path and
++# an atomic rename instead.
++hdfs = []
+ dynamodb = ["dep:aws-sdk-dynamodb", "dep:aws-credential-types", "lance-io/aws"]
+ protoc = ["dep:protobuf-src"]
+ 
+diff --git a/rust/lance-table/src/io/commit.rs b/rust/lance-table/src/io/commit.rs
+index 2d64864..31b30d1 100644
+--- a/rust/lance-table/src/io/commit.rs
++++ b/rust/lance-table/src/io/commit.rs
+@@ -1213,6 +1213,8 @@ pub async fn commit_handler_from_url(
+             Ok(Arc::new(ConditionalPutCommitHandler))
+         }
+         "cos" => Ok(Arc::new(TencentCosCommitHandler)),
++        #[cfg(feature = "hdfs")]
++        "hdfs" => Ok(Arc::new(RenameCommitHandler)),
+         #[cfg(not(feature = "dynamodb"))]
+         "s3+ddb" => Err(Error::invalid_input_source(
+             "`s3+ddb://` scheme requires `dynamodb` feature to be enabled".into(),

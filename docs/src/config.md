@@ -591,6 +591,13 @@ spark-shell \
 
 Lance supports both Hive 2.x and Hive 3.x metastores for metadata management.
 
+!!! warning "`hdfs://` roots need an HDFS-enabled build"
+    The published bundles do not carry the HDFS provider, so a catalog whose `root` is
+    `hdfs://…` fails at creation with `the Lance native library on this Spark classpath has no HDFS
+    provider`. That is a property of the artifact, not of the configuration: use a bundle built with
+    the `hdfs` feature, or put the root on an object store. See
+    [Storage Backends](install.md#storage-backends).
+
 #### Hive 3.x Namespace
 
 === "PySpark"

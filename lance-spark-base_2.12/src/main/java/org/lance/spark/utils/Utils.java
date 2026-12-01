@@ -185,6 +185,15 @@ public class Utils {
     }
 
     public Dataset build() {
+      NativeStorageSupport.requireSupported(uri);
+      try {
+        return openRef();
+      } catch (RuntimeException e) {
+        throw NativeStorageSupport.explain(e);
+      }
+    }
+
+    private Dataset openRef() {
       if (ref != null && (ref.getTagName().isPresent() || ref.getBranchName().isPresent())) {
         // Open specific tag or branch/version
         Dataset main = openMain(null);

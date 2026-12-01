@@ -42,6 +42,7 @@ import org.lance.spark.function.LanceMatchFunction;
 import org.lance.spark.function.LanceMultiMatchFunction;
 import org.lance.spark.function.LancePhraseFunction;
 import org.lance.spark.sharding.SparkLanceShardingUtils;
+import org.lance.spark.utils.NativeStorageSupport;
 import org.lance.spark.utils.Optional;
 import org.lance.spark.utils.SchemaConverter;
 import org.lance.spark.utils.Utils;
@@ -224,6 +225,10 @@ public abstract class BaseLanceNamespaceSparkCatalog
   public void initialize(String name, CaseInsensitiveStringMap options) {
     this.name = name;
     this.storageOptions = new HashMap<>(options.asCaseSensitiveMap());
+
+    // Fail at catalog creation, not at the first table operation, when a configured location
+    // needs a storage provider this build does not have.
+    options.asCaseSensitiveMap().values().forEach(NativeStorageSupport::requireSupported);
 
     // Parse catalog configuration
     this.catalogConfig = LanceSparkCatalogConfig.from(this.storageOptions);

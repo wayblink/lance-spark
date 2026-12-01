@@ -262,6 +262,12 @@ own vectors, which is why `num_partitions` is a per-segment count rather than a 
 trade-off is that every segment's statistics are local, which is why recall depends on the
 query-time `refine_factor` and on `nprobes` rather than on any shared model.
 
+Rows whose vector is `NULL` are not indexed and do not contribute to a segment's centroid: a `NULL`
+vector means "no embedding", so it is skipped rather than averaged in as a zero vector, and such rows
+never come back from `VECTOR_SEARCH`. A table may mix indexed and `NULL` rows freely; the build
+reports how many rows it skipped, and a segment whose vectors are all `NULL` falls back to a zero
+centroid instead of failing.
+
 !!! note "Limitations"
     `train = false` is rejected: Lance cannot register an empty vector index. A dimension that is
     not a multiple of 8 is rejected during planning. A vector index on a column that is not a

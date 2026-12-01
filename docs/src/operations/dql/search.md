@@ -63,7 +63,7 @@ The result includes the requested table columns and a nullable `_score` float co
 
 ## Execution
 
-Spark plans `SEARCH` as a batch read carrying the full-text query as a scan option, wrapped in an optional filter, a projection, `ORDER BY _score DESC`, and `LIMIT k`. The scan then runs either as a single-partition server-side read through the Lance namespace `queryTable` API, or otherwise as a distributed per-fragment scan. The server-side route requires a namespace that implements `queryTable`, a read that does not target a branch or tag, and no pushed-down aggregation.
+Spark plans `SEARCH` as a batch read carrying the full-text query as a scan option, wrapped in an optional filter, a projection, `ORDER BY _score DESC`, and `LIMIT k`. The scan then runs either as a single-partition server-side read through the Lance namespace `queryTable` API, or - with `spark.sql.lance.search.fts.distributed.enabled=true` on a simple single-column match with no pushed filter and an index covering every fragment - as the segment-parallel scan that plans one task per FTS index segment. The server-side route requires a namespace that implements `queryTable`, a read that does not target a branch or tag, and no pushed-down aggregation. A segment-parallel `SEARCH` can also defer its payload read: see [distributed execution](fts.md#distributed-execution) and [deferring the payload read](fts.md#deferring-the-payload-read).
 
 ## Validation
 

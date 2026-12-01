@@ -92,6 +92,13 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   /** Slots per host the grouping uses; {@code null} means "ask the session's executor cores". */
   private Integer groupingSlotsOverride;
 
+  /**
+   * Where planning publishes the snapshot it pinned, for the deferred payload fetch that runs after
+   * the ranking; {@code null} when the caller does not defer. Driver-only: planning happens on the
+   * driver, and the fetch reads the pin there before it ships row ids to its tasks.
+   */
+  private LanceSearchVersionPin versionPin;
+
   public LanceDistributedFtsScan(
       StructType schema,
       LanceSparkReadOptions readOptions,
@@ -142,6 +149,12 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       // snapshot than the one the fragment scope and the statistics were computed from.
       LanceRef pinnedRef = Utils.pinOpenedRef(dataset, readOptions.getRef());
       LanceSparkReadOptions pinnedOptions = readOptions.withRef(pinnedRef);
+      // The deferred payload fetch reopens the dataset after the ranking; publishing the pinned
+      // options here is what makes it read the snapshot this plan's segment list and statistics
+      // came from instead of "latest".
+      if (versionPin != null) {
+        versionPin.record(pinnedOptions);
+      }
       String datasetUri = pinnedOptions.getDatasetUri();
       long version = dataset.getVersion().getId();
       long segmentsStart = profileEnabled ? System.nanoTime() : 0L;
@@ -290,6 +303,15 @@ public class LanceDistributedFtsScan implements Scan, Batch {
     } catch (RuntimeException e) {
       return Collections.emptyList();
     }
+  }
+
+  /**
+   * Publishes this scan's pinned snapshot to {@code pin} when it plans. Called while the scan is
+   * built, which happens before its partitions are planned and therefore before the deferred fetch
+   * runs.
+   */
+  public void publishVersionTo(LanceSearchVersionPin pin) {
+    this.versionPin = pin;
   }
 
   /** Plans placement against {@code hosts} instead of the executors. Only tests use it. */

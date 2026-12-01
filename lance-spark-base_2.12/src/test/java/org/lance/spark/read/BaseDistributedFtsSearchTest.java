@@ -51,10 +51,13 @@ import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.connector.read.PartitionReaderFactory;
+import org.apache.spark.sql.execution.SparkPlan;
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -66,6 +69,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -1088,6 +1092,787 @@ public abstract class BaseDistributedFtsSearchTest {
       assertEquals(expected.get(i).getInt(0), actual.get(i).getInt(0), "row " + i);
       assertEquals(expected.get(i).getFloat(1), actual.get(i).getFloat(1), 1e-6f, "score " + i);
     }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Deferred payload for SEARCH(...) (card #3343): the segment tasks return only `_score` and
+  // `_rowid`, Spark ranks them globally, and the requested payload columns are fetched by row id
+  // once for the k winners instead of once per segment task.
+  // ---------------------------------------------------------------------------------------------
+
+  private static final String DEFERRAL_MODE_CONF = "spark.sql.lance.search.payload.deferral.mode";
+  private static final String FETCH_TASKS_CONF =
+      "spark.sql.lance.search.payload.deferral.fetch.tasks";
+  private static final String REORDER_MAX_BYTES_CONF =
+      "spark.sql.lance.search.payload.deferral.fetch.reorder.max.bytes";
+  private static final String FTS_AUTO_MIN_K_CONF =
+      "spark.sql.lance.search.fts.payload.deferral.auto.min.k";
+  private static final String FTS_AUTO_MAX_K_CONF =
+      "spark.sql.lance.search.fts.payload.deferral.auto.max.k";
+
+  /** Spark 3.4 table-valued functions do not support named arguments. */
+  private void assumeSearchFunction() {
+    Assumptions.assumeFalse(
+        spark.version().startsWith("3.4."),
+        "Spark 3.4 table-valued functions do not support named arguments");
+  }
+
+  /** The SEARCH table function as the benchmark harness calls it. */
+  private static String searchTableSql(String table, int k, String... payloadColumns) {
+    StringBuilder columns = new StringBuilder();
+    for (String column : payloadColumns) {
+      if (columns.length() > 0) {
+        columns.append(", ");
+      }
+      columns.append('\'').append(column).append('\'');
+    }
+    return "SEARCH(table => '"
+        + table
+        + "', query => 'alpha beta', search_columns => array('body'), k => "
+        + k
+        + ", columns => array("
+        + columns
+        + "))";
+  }
+
+  /** The same top-k answered by the WHERE-clause form of the same query. */
+  private static String lanceMatchSql(String table, int k) {
+    return "SELECT id, `_score` FROM (SELECT id, `_score` FROM "
+        + table
+        + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT "
+        + k
+        + ") ORDER BY id";
+  }
+
+  /** The SEARCH table function topped with a stable order so a tie cannot decide the test. */
+  private static String orderedSearchTableSql(String table, int k, String... payloadColumns) {
+    return "SELECT id, `_score` FROM ("
+        + searchTableSql(table, k, payloadColumns)
+        + ") ORDER BY id";
+  }
+
+  /** The same SEARCH with the per-query deferral argument appended. */
+  private static String searchTableSqlWithDeferral(
+      String table, int k, String deferral, String... payloadColumns) {
+    StringBuilder sql = new StringBuilder(searchTableSql(table, k, payloadColumns));
+    sql.setLength(sql.length() - 1);
+    return sql.append(", deferral => '").append(deferral).append("')").toString();
+  }
+
+  private static String orderedSearchTableSqlWithDeferral(
+      String table, int k, String deferral, String... payloadColumns) {
+    return "SELECT id, `_score` FROM ("
+        + searchTableSqlWithDeferral(table, k, deferral, payloadColumns)
+        + ") ORDER BY id";
+  }
+
+  private static String explain(String sql) {
+    StringBuilder plan = new StringBuilder();
+    for (Row row : spark.sql("EXPLAIN EXTENDED " + sql).collectAsList()) {
+      plan.append(row.getString(0)).append('\n');
+    }
+    return plan.toString();
+  }
+
+  /** The batch scan node of an executed plan, or null when the plan has none. */
+  private static BatchScanExec batchScanOf(SparkPlan plan) {
+    if (plan instanceof BatchScanExec) {
+      return (BatchScanExec) plan;
+    }
+    scala.collection.Iterator<SparkPlan> children = plan.children().iterator();
+    while (children.hasNext()) {
+      BatchScanExec found = batchScanOf(children.next());
+      if (found != null) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  /** The column names each FTS segment task reads, from the executed scan. */
+  private static List<String> taskReadColumns(SparkPlan plan) {
+    BatchScanExec batchScan = batchScanOf(plan);
+    assertNotNull(batchScan, "the executed plan must contain a batch scan");
+    assertTrue(
+        batchScan.scan() instanceof LanceDistributedFtsScan,
+        "the deferred plan must keep the segment-parallel FTS scan, but got "
+            + batchScan.scan().getClass().getName());
+    List<String> columns =
+        new ArrayList<>(Arrays.asList(batchScan.scan().readSchema().fieldNames()));
+    Collections.sort(columns);
+    return columns;
+  }
+
+  /** {@code (id, _score)} rows compared after ordering by id, so tied scores cannot decide it. */
+  private static void assertScoresMatchById(List<Row> expected, List<Row> actual) {
+    List<Row> left = new ArrayList<>(expected);
+    List<Row> right = new ArrayList<>(actual);
+    left.sort((a, b) -> Integer.compare(a.getInt(0), b.getInt(0)));
+    right.sort((a, b) -> Integer.compare(a.getInt(0), b.getInt(0)));
+    assertEquals(left.size(), right.size(), "same number of rows");
+    for (int i = 0; i < left.size(); i++) {
+      assertEquals(left.get(i).getInt(0), right.get(i).getInt(0), "row " + i);
+      assertEquals(left.get(i).getFloat(1), right.get(i).getFloat(1), 1e-6f, "score " + i);
+    }
+  }
+
+  @Test
+  void theSearchFunctionPlansTheDistributedFtsScan() {
+    assumeSearchFunction();
+    String table = "fts_tvf_plan";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      String plan = explain(orderedSearchTableSql(table, 3, "id"));
+      assertTrue(
+          plan.contains("LanceDistributedFtsScan"),
+          "SEARCH must ride the segment-parallel FTS scan:\n" + plan);
+      assertFalse(
+          plan.contains("LanceFetchPayload"),
+          "with the deferral off the payload is read by the scan itself:\n" + plan);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void theSearchFunctionMatchesTheLanceMatchPath() {
+    assumeSearchFunction();
+    String table = "fts_tvf_equivalent";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      assertScoresMatchById(
+          spark.sql(lanceMatchSql(table, 10)).collectAsList(),
+          spark.sql(orderedSearchTableSql(table, 10, "id")).collectAsList());
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void theDeferredPayloadReturnsTheSameRowsForK10AndK100() {
+    assumeSearchFunction();
+    String table = "fts_tvf_deferred_equivalence";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      for (int k : new int[] {10, 100}) {
+        spark.conf().set(DEFERRAL_MODE_CONF, "off");
+        List<Row> fused = spark.sql(orderedSearchTableSql(table, k, "id")).collectAsList();
+        assertFalse(fused.isEmpty(), "the fixture must return hits for k=" + k);
+
+        spark.conf().set(DEFERRAL_MODE_CONF, "force");
+        List<Row> deferred = spark.sql(orderedSearchTableSql(table, k, "id")).collectAsList();
+        assertScoresMatchById(fused, deferred);
+
+        assertTrue(
+            explain(orderedSearchTableSql(table, k, "id")).contains("LanceFetchPayload"),
+            "mode=force must defer the payload for k=" + k);
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void theDeferredPayloadScanReadsOnlyTheRankingColumns() {
+    assumeSearchFunction();
+    String table = "fts_tvf_deferred_scan";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+
+      org.apache.spark.sql.Dataset<Row> rows = spark.sql(orderedSearchTableSql(table, 10, "id"));
+      assertFalse(rows.collectAsList().isEmpty(), "the fixture must return hits");
+      SparkPlan executed = rows.queryExecution().executedPlan();
+
+      assertEquals(
+          Arrays.asList("_rowid", "_score"),
+          taskReadColumns(executed),
+          "a deferred segment task must read the ranking columns only, not the payload");
+      assertTrue(
+          executed.toString().contains("LanceFetchPayload"),
+          "the payload must be fetched after the global ranking:\n" + executed);
+      assertFalse(
+          executed.toString().contains("LanceSearchScan"),
+          "the deferred plan must not fall back to the single-task namespace scan:\n" + executed);
+
+      // Without the deferral the same query reads the payload inside every segment task.
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      org.apache.spark.sql.Dataset<Row> fused = spark.sql(orderedSearchTableSql(table, 10, "id"));
+      fused.collectAsList();
+      assertEquals(
+          Arrays.asList("_score", "id"),
+          taskReadColumns(fused.queryExecution().executedPlan()),
+          "the fused plan keeps the payload column in the scan");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void theDeferredPlanKeepsEverySegmentTask() {
+    assumeSearchFunction();
+    String table = "fts_tvf_deferred_segments";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      org.apache.spark.sql.Dataset<Row> fused = spark.sql(orderedSearchTableSql(table, 3, "id"));
+      fused.collectAsList();
+      int fusedTasks =
+          ((LanceDistributedFtsScan) batchScanOf(fused.queryExecution().executedPlan()).scan())
+              .planInputPartitions()
+              .length;
+
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      org.apache.spark.sql.Dataset<Row> deferred = spark.sql(orderedSearchTableSql(table, 3, "id"));
+      deferred.collectAsList();
+      int deferredTasks =
+          ((LanceDistributedFtsScan) batchScanOf(deferred.queryExecution().executedPlan()).scan())
+              .planInputPartitions()
+              .length;
+
+      assertTrue(fusedTasks > 1, "the fixture must plan more than one segment task");
+      assertEquals(
+          fusedTasks,
+          deferredTasks,
+          "deferring the payload must not change the segment plan, only what a task returns");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void forceRejectsANonDeferrablePayloadColumn() {
+    assumeSearchFunction();
+    String table = "fts_tvf_deferred_nested";
+    createNestedTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      String sql =
+          "SELECT id, meta, `_score` FROM ("
+              + searchTableSql(table, 10, "id", "meta")
+              + ") ORDER BY id";
+      Exception failure = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+      assertTrue(
+          getDeepMessage(failure).contains("cannot fetch payload column"),
+          "force must say which column cannot be deferred, got: " + getDeepMessage(failure));
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void autoFallsBackToTheFusedPlanForANonDeferrablePayloadColumn() {
+    assumeSearchFunction();
+    String table = "fts_tvf_deferred_nested_auto";
+    createNestedTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "auto");
+      // Widen the k window around this query so the test isolates the unsupported-column fallback
+      // from the window decision.
+      spark.conf().set(FTS_AUTO_MIN_K_CONF, "1");
+      spark.conf().set(FTS_AUTO_MAX_K_CONF, "100");
+      String sql =
+          "SELECT id, meta, `_score` FROM ("
+              + searchTableSql(table, 10, "id", "meta")
+              + ") ORDER BY id";
+      String plan = explain(sql);
+      assertFalse(
+          plan.contains("LanceFetchPayload"),
+          "auto must keep the fused plan for a column that cannot be fetched by row id:\n" + plan);
+      assertTrue(
+          plan.contains("LanceDistributedFtsScan"),
+          "the fused plan is still the segment-parallel scan:\n" + plan);
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void autoDefersThePayloadInsideTheKWindow() {
+    assumeSearchFunction();
+    String table = "fts_tvf_auto_window_inside";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(FTS_AUTO_MIN_K_CONF, "50");
+      spark.conf().set(FTS_AUTO_MAX_K_CONF, "200");
+
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      List<Row> fused = spark.sql(orderedSearchTableSql(table, 100, "id")).collectAsList();
+      assertFalse(fused.isEmpty(), "the fixture must return hits for k=100");
+
+      spark.conf().set(DEFERRAL_MODE_CONF, "auto");
+      String sql = orderedSearchTableSql(table, 100, "id");
+      String plan = explain(sql);
+      assertTrue(
+          plan.contains("LanceFetchPayload"),
+          "k=100 is inside [50, 200], so auto must defer the payload:\n" + plan);
+      assertScoresMatchById(fused, spark.sql(sql).collectAsList());
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void autoKeepsTheFusedPlanOutsideTheKWindow() {
+    assumeSearchFunction();
+    String table = "fts_tvf_auto_window_outside";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "auto");
+      spark.conf().set(FTS_AUTO_MIN_K_CONF, "50");
+      spark.conf().set(FTS_AUTO_MAX_K_CONF, "200");
+      for (int k : new int[] {10, 500}) {
+        String plan = explain(orderedSearchTableSql(table, k, "id"));
+        assertFalse(
+            plan.contains("LanceFetchPayload"),
+            "k=" + k + " is outside [50, 200], so auto must keep the fused plan:\n" + plan);
+        assertTrue(
+            plan.contains("LanceDistributedFtsScan"),
+            "the fused plan is still the segment-parallel scan:\n" + plan);
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void offAndForceIgnoreTheKWindow() {
+    assumeSearchFunction();
+    String table = "fts_tvf_auto_window_modes";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(FTS_AUTO_MIN_K_CONF, "50");
+      spark.conf().set(FTS_AUTO_MAX_K_CONF, "200");
+
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      assertFalse(
+          explain(orderedSearchTableSql(table, 100, "id")).contains("LanceFetchPayload"),
+          "mode=off must always keep the fused plan, even inside the window");
+
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      assertTrue(
+          explain(orderedSearchTableSql(table, 10, "id")).contains("LanceFetchPayload"),
+          "mode=force must always defer, even below the window");
+      assertTrue(
+          explain(orderedSearchTableSql(table, 2000, "id")).contains("LanceFetchPayload"),
+          "mode=force must always defer, even above the window");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void autoRejectsAWindowWhoseBoundsAreInverted() {
+    assumeSearchFunction();
+    String table = "fts_tvf_auto_window_invalid";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "auto");
+      spark.conf().set(FTS_AUTO_MIN_K_CONF, "200");
+      spark.conf().set(FTS_AUTO_MAX_K_CONF, "50");
+      // A real query surfaces the planning error; EXPLAIN EXTENDED would only print the plan.
+      Exception failure =
+          assertThrows(
+              Exception.class,
+              () -> spark.sql(orderedSearchTableSql(table, 100, "id")).collectAsList());
+      assertTrue(
+          getDeepMessage(failure).contains(FTS_AUTO_MIN_K_CONF),
+          "the error must name the inverted window conf, got: " + getDeepMessage(failure));
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void theDefaultWindowDefersK100AndFusesK10AndK2000() {
+    assumeSearchFunction();
+    String table = "fts_tvf_auto_window_default";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "auto");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      for (int k : new int[] {10, 2000}) {
+        assertFalse(
+            explain(orderedSearchTableSql(table, k, "id")).contains("LanceFetchPayload"),
+            "the default window keeps k=" + k + " on the fused plan");
+      }
+      assertTrue(
+          explain(orderedSearchTableSql(table, 100, "id")).contains("LanceFetchPayload"),
+          "the default window defers k=100");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void deferralArgumentOverridesTheSessionMode() {
+    assumeSearchFunction();
+    String table = "fts_tvf_deferral_arg_priority";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(FTS_AUTO_MIN_K_CONF, "50");
+      spark.conf().set(FTS_AUTO_MAX_K_CONF, "200");
+
+      // The session says off; the query says force, even below the window.
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      assertTrue(
+          explain(orderedSearchTableSqlWithDeferral(table, 10, "force", "id"))
+              .contains("LanceFetchPayload"),
+          "deferral => 'force' must win over the session mode=off");
+
+      // The session says force; the query says off.
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      assertFalse(
+          explain(orderedSearchTableSqlWithDeferral(table, 100, "off", "id"))
+              .contains("LanceFetchPayload"),
+          "deferral => 'off' must win over the session mode=force");
+
+      // The argument is case-insensitive.
+      assertTrue(
+          explain(orderedSearchTableSqlWithDeferral(table, 100, "FORCE", "id"))
+              .contains("LanceFetchPayload"),
+          "deferral values are case-insensitive");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void deferralArgumentAutoUsesTheKWindowOverAForceSession() {
+    assumeSearchFunction();
+    String table = "fts_tvf_deferral_arg_auto";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      spark.conf().set(FTS_AUTO_MIN_K_CONF, "50");
+      spark.conf().set(FTS_AUTO_MAX_K_CONF, "200");
+      assertFalse(
+          explain(orderedSearchTableSqlWithDeferral(table, 10, "auto", "id"))
+              .contains("LanceFetchPayload"),
+          "deferral => 'auto' must follow the window, not the force session, for k=10");
+      assertTrue(
+          explain(orderedSearchTableSqlWithDeferral(table, 100, "auto", "id"))
+              .contains("LanceFetchPayload"),
+          "deferral => 'auto' must defer for k=100 inside the window");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void invalidDeferralArgumentIsRejected() {
+    assumeSearchFunction();
+    String table = "fts_tvf_deferral_arg_invalid";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      Exception failure =
+          assertThrows(
+              Exception.class,
+              () ->
+                  spark
+                      .sql(orderedSearchTableSqlWithDeferral(table, 10, "sometimes", "id"))
+                      .collectAsList());
+      String message = getDeepMessage(failure);
+      assertTrue(
+          message.contains("deferral") && message.contains("off, auto or force"),
+          "an unknown deferral value must name the parameter and the allowed values, got: "
+              + message);
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void deferralArgumentForceRejectsAFusedOnlyShape() {
+    assumeSearchFunction();
+    String table = "fts_tvf_deferral_arg_force_fused";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+      Exception failure =
+          assertThrows(
+              Exception.class,
+              () ->
+                  spark
+                      .sql(orderedSearchTableSqlWithDeferral(table, 10, "force", "id"))
+                      .collectAsList());
+      assertTrue(
+          getDeepMessage(failure).contains("cannot defer the SEARCH payload"),
+          "deferral => 'force' must fail on a shape that cannot run the segment-parallel scan, "
+              + "got: "
+              + getDeepMessage(failure));
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void fetchTasksConfSplitsTheFetchWithoutChangingTheRows() {
+    assumeSearchFunction();
+    String table = "fts_tvf_fetch_tasks";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      List<Row> fused = spark.sql(orderedSearchTableSql(table, 100, "id")).collectAsList();
+      assertFalse(fused.isEmpty(), "the fixture must return hits");
+
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      spark.conf().set("spark.sql.lance.search.payload.deferral.fetch.tasks", "8");
+      String sql = orderedSearchTableSql(table, 100, "id");
+      String plan = explain(sql);
+      assertTrue(
+          plan.contains("fetchTasks=8"),
+          "the fetch node must carry the configured partition count:\n" + plan);
+      List<Row> eight = spark.sql(sql).collectAsList();
+      assertScoresMatchById(fused, eight);
+      // The ordered wrapper above sorts by id; the raw SEARCH must still come back in score order.
+      List<Row> ranked =
+          spark
+              .sql("SELECT id, `_score` FROM (" + searchTableSql(table, 100, "id") + ")")
+              .collectAsList();
+      for (int i = 1; i < ranked.size(); i++) {
+        assertTrue(
+            ranked.get(i - 1).getFloat(1) >= ranked.get(i).getFloat(1),
+            "the post-fetch sort must restore descending score order at row " + i);
+      }
+
+      // The same query on one fetch task must return the same rows.
+      spark.conf().set("spark.sql.lance.search.payload.deferral.fetch.tasks", "1");
+      assertScoresMatchById(eight, spark.sql(sql).collectAsList());
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset("spark.sql.lance.search.payload.deferral.fetch.tasks");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * The deferred fetch sorts the winners by row id to fetch whole row-id runs, so its output is
+   * row-id ordered; one task must put every row back in the rank order the fused plan returned. The
+   * plan has to show that shape without a global Sort or an Exchange.
+   */
+  @Test
+  void theDeferredFetchRestoresTheRankingOrderOnOneTask() {
+    assumeSearchFunction();
+    String table = "fts_tvf_reorder_order";
+    createDistinctScoreTextTable(table, 300);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      String sql = "SELECT id, `_score` FROM (" + searchTableSql(table, 100, "id") + ")";
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      List<Row> fused = spark.sql(sql).collectAsList();
+      assertFalse(fused.isEmpty(), "the fixture must return hits");
+
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      String plan = explain(sql);
+      assertTrue(plan.contains("LanceFetchPayload"), "mode=force must defer the payload:\n" + plan);
+      assertTrue(
+          plan.contains("reorder=Coalesce(1)"),
+          "the small-k fetch must reorder on one task:\n" + plan);
+      assertFalse(plan.contains("SortExec"), "the reorder must not add a plan Sort:\n" + plan);
+      assertFalse(plan.contains("Exchange"), "the reorder must not add an Exchange:\n" + plan);
+
+      List<Row> deferred = spark.sql(sql).collectAsList();
+      assertEquals(rowStrings(fused), rowStrings(deferred), "same rows in the same rank order");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void changingTheFetchTaskCapKeepsTheRankOrder() {
+    assumeSearchFunction();
+    String table = "fts_tvf_reorder_tasks";
+    createDistinctScoreTextTable(table, 300);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      String sql = "SELECT id, `_score` FROM (" + searchTableSql(table, 100, "id") + ")";
+      List<Row> expected = null;
+      for (int tasks : new int[] {1, 4, 8}) {
+        spark.conf().set(FETCH_TASKS_CONF, Integer.toString(tasks));
+        List<Row> rows = spark.sql(sql).collectAsList();
+        assertFalse(rows.isEmpty(), "tasks=" + tasks + " must return hits");
+        if (expected == null) {
+          expected = rows;
+        } else {
+          assertEquals(
+              rowStrings(expected), rowStrings(rows), "tasks=" + tasks + " keeps the rank order");
+        }
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FETCH_TASKS_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * The byte cap protects the single reordering task: above it the fetch keeps the contiguous rank
+   * slices, which already concatenate in rank order. Both shapes must answer the same query.
+   */
+  @Test
+  void theByteCapFallsBackToRankSlices() {
+    assumeSearchFunction();
+    String table = "fts_tvf_reorder_cap";
+    createDistinctScoreTextTable(table, 300);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      String sql = "SELECT id, `_score` FROM (" + searchTableSql(table, 100, "id") + ")";
+      spark.conf().unset(REORDER_MAX_BYTES_CONF);
+      List<Row> reordered = spark.sql(sql).collectAsList();
+      assertTrue(
+          explain(sql).contains("reorder=Coalesce(1)"),
+          "the default cap must admit k=100 of this fixture");
+
+      spark.conf().set(REORDER_MAX_BYTES_CONF, "1");
+      assertTrue(
+          explain(sql).contains("reorder=rank-slices"),
+          "a cap below the payload must fall back to the rank slices");
+      List<Row> sliced = spark.sql(sql).collectAsList();
+      assertEquals(rowStrings(reordered), rowStrings(sliced), "both shapes return the same order");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(REORDER_MAX_BYTES_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void anEmptyWinnerSetSkipsTheReorder() {
+    assumeSearchFunction();
+    String table = "fts_tvf_reorder_empty";
+    spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");
+    spark.sql("INSERT INTO " + table + " VALUES (0, 'delta epsilon'), (1, 'zeta eta')");
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "force");
+      assertTrue(
+          spark
+              .sql("SELECT id, `_score` FROM (" + searchTableSql(table, 10, "id") + ")")
+              .collectAsList()
+              .isEmpty(),
+          "a query with no hits must return no rows through the deferred plan");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * A rising beta frequency gives every row its own BM25 score, so a top-k comparison cannot be
+   * decided by a tie at the boundary.
+   */
+  private void createDistinctScoreTextTable(String table, int rows) {
+    spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");
+    insertTextRows(table, rows);
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
+  }
+
+  /** `(id, score)` of every row in the order the query returned it. */
+  private static List<String> rowStrings(List<Row> rows) {
+    List<String> values = new ArrayList<>(rows.size());
+    for (Row row : rows) {
+      values.add(row.getInt(0) + ":" + row.getFloat(1));
+    }
+    return values;
+  }
+
+  private static String getDeepMessage(Throwable error) {
+    Throwable current = error;
+    StringBuilder message = new StringBuilder();
+    while (current != null) {
+      if (current.getMessage() != null) {
+        message.append(current.getMessage()).append('\n');
+      }
+      current = current.getCause();
+    }
+    return message.toString();
+  }
+
+  private void createNestedTextTable(String table) {
+    spark.sql(
+        "CREATE TABLE "
+            + table
+            + " (id INT, body STRING, meta STRUCT<a: INT, b: STRING>) USING lance");
+    for (int id = 0; id < 6; id++) {
+      spark.sql(
+          "INSERT INTO "
+              + table
+              + " VALUES ("
+              + id
+              + ", 'alpha beta', named_struct('a', "
+              + id
+              + ", 'b', 'x'))");
+    }
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
   }
 
   /** Metrics of every plan node, flattened; the scan node carries the FTS counters. */

@@ -206,6 +206,81 @@ falls back to the in-memory computation. A query text that was never computed st
 native statistics pass. Set `spark.sql.lance.search.fts.stats.sidecar.enabled=false` to disable the
 persistence entirely.
 
+### Deferring the payload read
+
+A segment task returns its own local top-k, so the fused plan reads `segments x k` payload rows per
+query even though only the global `k` survive. Set
+`spark.sql.lance.search.payload.deferral.mode=auto` - or `force` to require it - to read only
+`_score` and `_rowid` in the segment tasks and fetch the payload columns of the global winners by
+row id afterwards, reducing the payload read to `k` rows:
+
+```sql
+SET spark.sql.lance.search.fts.distributed.enabled=true;
+SET spark.sql.lance.search.payload.deferral.mode=auto;
+
+SELECT uniq_id, _score
+FROM SEARCH(table => 'lance.db.documents',
+            query => 'vector database',
+            search_columns => array('content'),
+            columns => array('uniq_id'),
+            k => 100);
+```
+
+The deferred plan runs on the segment-parallel scan only. A query that cannot use it - a
+`multi_match` over several columns, a pushed filter, a branch or tag read, or the distributed scan
+switched off - keeps the fused plan under `auto` and fails under `force` instead of silently
+measuring the fused path.
+
+`auto` chooses by the requested `k`, not by the payload volume. The fused plan copies `k` payload
+rows per segment, while the deferred fetch reads the `k` winners by row id: at small `k` the fetch's
+fixed job overhead is larger than the copies it removes, and at large `k` its random winner reads
+grow with `k` and lose to the fused copy. `auto` therefore defers only when `k` is inside the
+window set by `spark.sql.lance.search.fts.payload.deferral.auto.min.k` and
+`spark.sql.lance.search.fts.payload.deferral.auto.max.k`, whose defaults are 25 and 200, and keeps
+the fused plan outside it. Set either bound to move the window, or use `force` to defer for any
+`k`. The defaults were measured on a 100M corpus with 317 segments; a very different segment count,
+rows per segment, or payload width moves the boundary, so re-measure it on the deployment's own
+shape.
+
+The session switch and the window are one layer; a single query can override both with the optional
+`deferral` argument:
+
+```sql
+-- one query: defer even outside the window, or force the fused plan, without touching the session
+SELECT uniq_id, _score
+FROM SEARCH(table => 'lance.db.documents',
+            query => 'vector database',
+            search_columns => array('content'),
+            columns => array('uniq_id'),
+            k => 500,
+            deferral => 'force');
+```
+
+The argument is case-insensitive and accepts `off`, `auto` and `force`, and it wins over
+`spark.sql.lance.search.payload.deferral.mode` in both directions: `deferral => 'force'` defers for
+any `k`, `deferral => 'off'` keeps the fused plan, and `deferral => 'auto'` applies the k window
+even when the session says `force`. Without the argument the session mode decides, and under
+`auto` the window does. `force` still fails at planning time when the query cannot run the
+segment-parallel scan. The window defaults were calibrated on a 100M corpus with about 326k rows
+per FTS index segment; on a different scale or segment density, prefer an explicit
+`deferral => 'force'` or `deferral => 'off'`, or re-calibrate the two bounds.
+
+The fetch runs on up to `spark.sql.lance.search.payload.deferral.fetch.tasks` partitions (default
+8, `0` keeps one task). The winners are sorted by row id and split at run boundaries, so each task
+fetches whole row-id runs in parallel; the fetch output is therefore row-id ordered, and the rank
+each winner had in the segment plan is carried through so one final task rebuilds the ranking order
+in memory. That final task is the `Coalesce(1)` shape: the plan needs neither a global `Sort` nor an
+`Exchange` above the fetch. When the winners' estimated payload exceeds
+`spark.sql.lance.search.payload.deferral.fetch.reorder.max.bytes` (default 16 MiB, `0` always falls
+back), the fetch keeps contiguous rank slices instead, so a large `k` does not gather its payload
+into one task. Each task still issues `chunk.rows`-sized requests, so the per-request memory bound is
+unchanged; `chunk.rows` and the task count are independent knobs.
+
+The fetch opens the dataset again, so it reads the version the scan pinned while planning: a commit
+that lands between the ranking and the fetch cannot attach payload to rows the search never saw.
+The ranking contract does not change - same scores, same order, same `k` rows - only where the
+payload is read.
+
 ## Known Limitations
 
 - **No local pushed ranked retrieval.** Local per-fragment scans score all matching rows before Spark applies `ORDER BY _score DESC LIMIT k`.

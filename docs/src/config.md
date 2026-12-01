@@ -186,13 +186,21 @@ estimate's limits.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `spark.sql.lance.search.payload.deferral.mode` | `off` | `off` reads the payload inside each search task (fused). `auto` defers it to a row-id fetch when one unit's estimated payload volume reaches the threshold, and falls back to fused when a payload column cannot be fetched by row id. `force` always defers and fails on such a column. See [VECTOR_SEARCH execution](operations/dql/vector-search.md#deferring-the-payload-read). |
-| `spark.sql.lance.search.payload.deferral.min.bytes` | `33554432` | `auto` threshold on `num_results x queries x estimated row width`, the payload volume a single search task reads. |
+| `spark.sql.lance.search.payload.deferral.mode` | `off` | `off` reads the payload inside each search task (fused). `auto` defers it to a row-id fetch: for `VECTOR_SEARCH` when one unit's estimated payload volume reaches the threshold below, for `SEARCH` when the requested `k` is inside the k window below. Both fall back to fused when a payload column cannot be fetched by row id, and a `SEARCH` query can override the mode for itself with `deferral => 'off' | 'auto' | 'force'`. `force` always defers and fails on such a column; a `SEARCH` query that cannot run the segment-parallel scan fails under `force` too, because only that plan publishes the snapshot the fetch needs. See [VECTOR_SEARCH execution](operations/dql/vector-search.md#deferring-the-payload-read) and [full-text search](operations/dql/fts.md#deferring-the-payload-read). |
+| `spark.sql.lance.search.payload.deferral.min.bytes` | `33554432` | `auto` threshold for `VECTOR_SEARCH` on `num_results x queries x estimated row width`, the payload volume a single search task reads. It does not apply to `SEARCH`, whose `auto` uses the k window below. |
+| `spark.sql.lance.search.fts.payload.deferral.auto.min.k` | `25` | Lower bound of the `k` window that `SEARCH`'s `auto` defers in. At smaller `k` the row-id fetch's fixed job overhead is larger than the per-segment payload copies it removes. |
+| `spark.sql.lance.search.fts.payload.deferral.auto.max.k` | `200` | Upper bound of that window. At larger `k` the fetch's random winner reads grow with `k` and the fused copy wins. |
 | `spark.sql.lance.search.payload.deferral.chunk.rows` | `1024` | Row cap per deferred payload fetch request. A ~16 MiB payload budget computed from the dataset's real Arrow schema lowers it for wide rows, so a 2560-dimensional vector payload fetches far fewer rows per request. |
+| `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | Number of tasks a single full-text query's deferred payload fetch splits into. The winners are sorted by row id and split at run boundaries, so each task fetches whole row-id runs in parallel; the rank each winner had is carried through and one final task rebuilds the ranking order in memory, so the plan needs neither a global `Sort` nor an `Exchange`. The count is bounded by the number of runs. `0` keeps the single-task behaviour. The batch vector path keeps its request-sized split. Each task still issues `chunk.rows`-sized requests, so this changes parallelism without raising the per-request memory bound. |
+| `spark.sql.lance.search.payload.deferral.fetch.reorder.max.bytes` | `16777216` | Upper bound on the estimated payload volume (`k x estimated row width`) of a `SEARCH` deferred fetch that may be reordered on one task. Above it the fetch keeps contiguous rank slices, so a large `k` does not gather its payload into a single task. `0` always keeps the rank slices. A 32k-row bound also applies because the width estimate is nominal for vector columns. |
 
 The deferred shape keeps the ranking contract identical: the same per-unit top-k candidates, the
 same `(distance, rowid)` tie-break, and the same `_distance` values. It only changes where the
 payload columns are read, and it verifies each fetched row id rather than trusting response order.
+`SEARCH` uses the same switch and the same fetch: its candidates are the query's `k`, `_score`
+plays the role of `_distance`, and the fetch reads the payload columns of the global top-k instead
+of `segments x k` copies. It applies only to the segment-parallel plan; see [deferring the payload
+read](operations/dql/fts.md#deferring-the-payload-read).
 Executors refresh namespace credentials for the fetch the same way the search tasks do, and the
 credentials themselves are kept out of the plan text.
 

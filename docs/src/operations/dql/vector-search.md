@@ -271,11 +271,19 @@ cache. The preference is advisory: when the host's cores are busy, Spark runs th
 executor and that segment is read cold. `spark.sql.lance.search.segment.grouping.enabled=true`
 closes that gap for single-query searches: the driver groups the segments by the host each of them
 prefers and plans `min(spark.executor.cores, segments on that host)` tasks per host, each searching
-its chunk of segments through one native scan that names several segment uuids. The plan runs in
+its chunk of segments through one native scan that names several segment uuids. The chunks are
+balanced by the bytes each segment reports, not by segment count, so a host whose segments differ
+in size does not finish one core early and leave another with the large segment. The plan runs in
 one scheduling wave instead of one per free slot, and no task waits out `spark.locality.wait`. The
 result is unchanged: a task returns at most its local top `num_results + offset` rows, which is all
 the global merge needs. Batch searches keep one task per segment because they already share one
 scan across their queries, and unindexed fragments keep one task each either way.
+
+The driver logs one `Lance distributed vector search grouping` line per grouped plan: how many
+chunks the busiest host got, the largest chunk's bytes, and the coverage against the index cache
+budget lance-core reads from `LANCE_INDEX_CACHE_SIZE` (omitted when the driver does not carry it).
+A coverage above 1 means the host's working set cannot stay resident, so its segments are re-read
+between queries and grouping cannot make them warm; check that number before blaming the plan.
 
 Distributed execution treats `nprobes` as an exact probe count. A namespace server can instead
 forward it as a lower bound and let the search probe further, in which case the two paths reach

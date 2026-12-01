@@ -14,6 +14,7 @@
 package org.lance.spark.search;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -103,6 +104,25 @@ public final class SegmentGrouping {
    * no group would silently drop segments. The caller plans one task per segment instead.
    */
   public static List<Group> byHost(List<Segment> segments, List<String> hosts, int slotsPerHost) {
+    return byHost(segments, hosts, slotsPerHost, Collections.emptyMap());
+  }
+
+  /**
+   * Groups like {@link #byHost(List, List, int)}, but splits each host's segments by the bytes they
+   * hold instead of by count: a host's segments become {@code min(slots, segments)} contiguous
+   * chunks of roughly equal bytes, so a segment that holds far more data than its neighbours does
+   * not land alone in one task while the rest of the host's slots finish early.
+   *
+   * <p>This is the placement rule the cache budget already implies: a host can keep a bounded
+   * working set, so the chunk boundaries should follow the bytes that working set charges, not the
+   * number of segments. A segment with no known size counts as one unit, which keeps the split sane
+   * when the native metadata does not report a size.
+   */
+  public static List<Group> byHost(
+      List<Segment> segments,
+      List<String> hosts,
+      int slotsPerHost,
+      Map<UUID, Long> bytesOfSegment) {
     if (hosts == null || hosts.isEmpty()) {
       throw new IllegalArgumentException(
           "Grouping FTS segments needs at least one executor host to group them by");
@@ -115,28 +135,59 @@ public final class SegmentGrouping {
     int slots = Math.max(1, slotsPerHost);
     List<Group> groups = new ArrayList<>();
     for (Map.Entry<String, List<Segment>> entry : segmentsByHost.entrySet()) {
-      groups.addAll(chunks(entry.getKey(), entry.getValue(), slots));
+      groups.addAll(chunks(entry.getKey(), entry.getValue(), slots, bytesOfSegment));
     }
     return groups;
   }
 
-  /** Splits one host's ordered segments into {@code min(slots, segments)} balanced chunks. */
-  private static List<Group> chunks(String host, List<Segment> hostSegments, int slots) {
-    int count = Math.min(slots, hostSegments.size());
-    int base = hostSegments.size() / count;
-    int extra = hostSegments.size() % count;
+  /**
+   * Splits one host's ordered segments into {@code min(slots, segments)} contiguous chunks whose
+   * byte weights are as even as the segment order allows. Every chunk takes at least one segment,
+   * and the split never reorders segments: the plan order is the index's order.
+   */
+  private static List<Group> chunks(
+      String host, List<Segment> hostSegments, int slots, Map<UUID, Long> bytesOfSegment) {
+    int size = hostSegments.size();
+    int count = Math.min(slots, size);
+    long[] weight = new long[size];
+    long total = 0L;
+    for (int i = 0; i < size; i++) {
+      long bytes = bytesOfSegment.getOrDefault(hostSegments.get(i).uuid(), 0L);
+      // An unknown size still costs one unit, so no chunk can be starved of a segment.
+      weight[i] = Math.max(1L, bytes);
+      total += weight[i];
+    }
+
     List<Group> groups = new ArrayList<>(count);
     int from = 0;
+    long consumed = 0L;
     for (int chunk = 0; chunk < count; chunk++) {
-      int size = base + (chunk < extra ? 1 : 0);
-      List<UUID> uuids = new ArrayList<>(size);
+      int remainingChunks = count - chunk;
+      int maxEnd = size - (remainingChunks - 1);
+      long target = (total - consumed) / remainingChunks;
+      long chunkWeight = 0L;
+      int end = from;
+      while (end < maxEnd) {
+        long next = weight[end];
+        boolean first = end == from;
+        if (!first && chunkWeight + next > target) {
+          break;
+        }
+        chunkWeight += next;
+        end++;
+        if (chunkWeight >= target) {
+          break;
+        }
+      }
+      List<UUID> uuids = new ArrayList<>(end - from);
       Set<Integer> fragments = new LinkedHashSet<>();
-      for (Segment segment : hostSegments.subList(from, from + size)) {
+      for (Segment segment : hostSegments.subList(from, end)) {
         uuids.add(segment.uuid());
         fragments.addAll(segment.fragmentIds());
       }
       groups.add(new Group(host, uuids, new ArrayList<>(fragments)));
-      from += size;
+      consumed += chunkWeight;
+      from = end;
     }
     return groups;
   }

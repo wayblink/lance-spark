@@ -45,6 +45,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -316,7 +317,12 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       }
 
       List<LanceDistributedSearchInputPartition> units =
-          planUnits(indexedQuery, resolvedQuery, snapshot.liveSegments, snapshot.fallbackFragments);
+          planUnits(
+              indexedQuery,
+              resolvedQuery,
+              snapshot.liveSegments,
+              snapshot.segmentBytes(),
+              snapshot.fallbackFragments);
 
       long indexedCount = units.stream().filter(u -> !u.getIndexSegments().isEmpty()).count();
       logBatchChunking(resolvedQuery, units.size(), indexedCount);
@@ -346,6 +352,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   static final class PlanSnapshot {
     private final Set<Integer> fragments;
     private final List<UUID> liveSegments;
+    private final Map<UUID, Long> segmentBytes;
     private final Set<Integer> fallbackFragments;
     private final String column;
     private final String indexName;
@@ -355,6 +362,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     PlanSnapshot(
         Set<Integer> fragments,
         List<UUID> liveSegments,
+        Map<UUID, Long> segmentBytes,
         Set<Integer> fallbackFragments,
         String column,
         String indexName,
@@ -362,11 +370,20 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
         boolean discoveryFailed) {
       this.fragments = Collections.unmodifiableSet(new HashSet<>(fragments));
       this.liveSegments = Collections.unmodifiableList(new ArrayList<>(liveSegments));
+      this.segmentBytes = Collections.unmodifiableMap(new HashMap<>(segmentBytes));
       this.fallbackFragments = Collections.unmodifiableSet(new TreeSet<>(fallbackFragments));
       this.column = column;
       this.indexName = indexName;
       this.metric = metric;
       this.discoveryFailed = discoveryFailed;
+    }
+
+    /**
+     * Bytes each live segment holds, as the index metadata reports them. Grouping uses them to
+     * balance a host's chunks by size; a missing entry means the size was not reported.
+     */
+    Map<UUID, Long> segmentBytes() {
+      return segmentBytes;
     }
   }
 
@@ -385,6 +402,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       return new PlanSnapshot(
           existingFragments,
           Collections.emptyList(),
+          Collections.emptyMap(),
           Collections.emptySet(),
           resolveVectorColumn(),
           null,
@@ -437,11 +455,15 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     // A segment whose fragments are all gone (compaction, deletion) is stale: no unit for it.
     Set<Integer> fallbackFragments = new TreeSet<>(existingFragments);
     List<UUID> liveSegments = new ArrayList<>();
+    Map<UUID, Long> segmentBytes = new HashMap<>();
     if (vectorIndex.isPresent()) {
       for (VectorIndexSegment segment : vectorIndex.get().getSegments()) {
         fallbackFragments.removeAll(segment.getFragmentIds());
         if (!Collections.disjoint(segment.getFragmentIds(), existingFragments)) {
           liveSegments.add(segment.getUuid());
+          if (segment.getSizeBytes() > 0L) {
+            segmentBytes.put(segment.getUuid(), segment.getSizeBytes());
+          }
         }
       }
     }
@@ -452,6 +474,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     return new PlanSnapshot(
         existingFragments,
         liveSegments,
+        segmentBytes,
         fallbackFragments,
         column,
         vectorIndex.map(VectorIndexInfo::getIndexName).orElse(null),
@@ -521,12 +544,14 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       LanceSearchQuery indexedQuery,
       LanceSearchQuery fallbackQuery,
       List<UUID> liveSegments,
+      Map<UUID, Long> segmentBytes,
       Set<Integer> fallbackFragments) {
     List<LanceDistributedSearchInputPartition> units = new ArrayList<>();
     DatasetLeaseSettings leaseSettings = DatasetLeaseSettings.fromActiveSession();
     List<String> hosts = preferredHosts();
     if (shouldGroupSegments(indexedQuery, liveSegments, hosts)) {
-      units.addAll(groupedIndexUnits(indexedQuery, liveSegments, hosts, leaseSettings));
+      units.addAll(
+          groupedIndexUnits(indexedQuery, liveSegments, segmentBytes, hosts, leaseSettings));
     } else {
       for (UUID segmentUuid : liveSegments) {
         units.add(
@@ -566,6 +591,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   private List<LanceDistributedSearchInputPartition> groupedIndexUnits(
       LanceSearchQuery indexedQuery,
       List<UUID> liveSegments,
+      Map<UUID, Long> segmentBytes,
       List<String> hosts,
       DatasetLeaseSettings leaseSettings) {
     List<SegmentGrouping.Segment> segments = new ArrayList<>(liveSegments.size());
@@ -574,22 +600,22 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       segments.add(new SegmentGrouping.Segment(segmentUuid, Collections.emptyList()));
     }
     int slots = groupingSlots();
-    List<SegmentGrouping.Group> groups = SegmentGrouping.byHost(segments, hosts, slots);
+    List<SegmentGrouping.Group> groups =
+        SegmentGrouping.byHost(segments, hosts, slots, segmentBytes);
     List<LanceDistributedSearchInputPartition> units = new ArrayList<>(groups.size());
+    long maxHostBytes = 0L;
     for (SegmentGrouping.Group group : groups) {
+      long groupBytes = 0L;
+      for (UUID segmentUuid : group.segmentUuids()) {
+        groupBytes += segmentBytes.getOrDefault(segmentUuid, 0L);
+      }
+      maxHostBytes = Math.max(maxHostBytes, groupBytes);
       units.add(
           LanceDistributedSearchInputPartition.forIndexSegments(
                   schema, indexedQuery, group.segmentUuids(), batchChunkPlan, scanId, leaseSettings)
               .withPreferredHosts(new String[] {group.host()}));
     }
-    LOG.info(
-        "Lance distributed vector search grouping: scanId={}, segments={}, units={}, "
-            + "slotsPerHost={}, hosts={}",
-        scanId,
-        liveSegments.size(),
-        groups.size(),
-        slots,
-        hosts.size());
+    logGroupingCoverage(liveSegments.size(), groups.size(), slots, hosts.size(), maxHostBytes);
     return units;
   }
 
@@ -599,6 +625,66 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       return SegmentAffinity.groupingEnabled(SparkSession.active());
     } catch (RuntimeException e) {
       return false;
+    }
+  }
+
+  /**
+   * The index cache budget lance-core will run with, when this process carries it. The
+   * executor-side budget is the environment's {@code LANCE_INDEX_CACHE_SIZE}; the driver usually
+   * has it too, and when it does not the coverage line omits the ratio rather than guessing one.
+   */
+  static long indexCacheBudgetBytes() {
+    String configured = System.getenv("LANCE_INDEX_CACHE_SIZE");
+    if (configured == null || configured.trim().isEmpty()) {
+      return 0L;
+    }
+    try {
+      return Math.max(0L, Long.parseLong(configured.trim()));
+    } catch (NumberFormatException e) {
+      LOG.debug("Unparsable LANCE_INDEX_CACHE_SIZE '{}': {}", configured, e.getMessage());
+      return 0L;
+    }
+  }
+
+  /**
+   * One line per grouped plan: the chunks one host got at most, their bytes, and whether that fits
+   * the index cache budget. This is the coverage evidence iceberg-index's placement planner
+   * reports, and the first thing to read when a grouped round is still slow: a host whose working
+   * set exceeds its budget evicts segments between queries, so grouping cannot make it warm.
+   */
+  private void logGroupingCoverage(
+      int segments, int units, int slotsPerHost, int hosts, long maxHostBytes) {
+    long budget = indexCacheBudgetBytes();
+    if (budget <= 0L) {
+      LOG.info(
+          "Lance distributed vector search grouping: scanId={}, segments={}, units={}, "
+              + "slotsPerHost={}, hosts={}, maxHostBytes={}, cacheBudgetBytes=unknown",
+          scanId,
+          segments,
+          units,
+          slotsPerHost,
+          hosts,
+          maxHostBytes);
+      return;
+    }
+    LOG.info(
+        "Lance distributed vector search grouping: scanId={}, segments={}, units={}, "
+            + "slotsPerHost={}, hosts={}, maxHostBytes={}, cacheBudgetBytes={}, coverage={}",
+        scanId,
+        segments,
+        units,
+        slotsPerHost,
+        hosts,
+        maxHostBytes,
+        budget,
+        String.format(Locale.ROOT, "%.2f", (double) maxHostBytes / (double) budget));
+    if (maxHostBytes > budget) {
+      LOG.warn(
+          "Lance distributed vector search grouping: a host's chunk holds {} bytes but the index "
+              + "cache budget is {} bytes, so its segments cannot all stay resident; expect cold "
+              + "reads between queries",
+          maxHostBytes,
+          budget);
     }
   }
 
@@ -896,7 +982,9 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     for (Index segment : idx.getSegments()) {
       segments.add(
           new VectorIndexSegment(
-              segment.uuid(), requireFragmentCoverage(idx.getName(), segment.fragments())));
+              segment.uuid(),
+              requireFragmentCoverage(idx.getName(), segment.fragments()),
+              segment.getSizeBytes().orElse(0L)));
     }
     return Optional.of(new VectorIndexInfo(idx.getName(), segments, indexMetric));
   }
@@ -1096,10 +1184,12 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   private static final class VectorIndexSegment {
     private final UUID uuid;
     private final Set<Integer> fragmentIds;
+    private final long sizeBytes;
 
-    VectorIndexSegment(UUID uuid, Set<Integer> fragmentIds) {
+    VectorIndexSegment(UUID uuid, Set<Integer> fragmentIds, long sizeBytes) {
       this.uuid = uuid;
       this.fragmentIds = Collections.unmodifiableSet(new HashSet<>(fragmentIds));
+      this.sizeBytes = Math.max(0L, sizeBytes);
     }
 
     UUID getUuid() {
@@ -1108,6 +1198,11 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
 
     Set<Integer> getFragmentIds() {
       return fragmentIds;
+    }
+
+    /** The bytes this segment holds, or zero when the index metadata does not report a size. */
+    long getSizeBytes() {
+      return sizeBytes;
     }
   }
 }

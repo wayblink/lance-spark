@@ -111,6 +111,35 @@ class SegmentGroupingTest {
     }
   }
 
+  /**
+   * Segment bytes, not segment count, decide the chunk boundaries: a host with one large segment
+   * and several small ones must not give one core the large segment alone while the others split
+   * the rest. Count balancing would produce four and four here.
+   */
+  @Test
+  void chunksAreBalancedByBytesRatherThanSegmentCount() {
+    List<SegmentGrouping.Segment> segments = segments(8);
+    List<String> oneHost = Collections.singletonList("host-a");
+    Map<UUID, Long> bytes = new LinkedHashMap<>();
+    bytes.put(segments.get(0).uuid(), 8L);
+    for (int i = 1; i < segments.size(); i++) {
+      bytes.put(segments.get(i).uuid(), 1L);
+    }
+
+    List<SegmentGrouping.Group> groups = SegmentGrouping.byHost(segments, oneHost, 2, bytes);
+
+    assertEquals(2, groups.size(), "two cores mean two tasks");
+    assertEquals(1, groups.get(0).segmentUuids().size(), "the large segment gets its own task");
+    assertEquals(7, groups.get(1).segmentUuids().size(), "the small segments share the other task");
+    long first = bytes.get(groups.get(0).segmentUuids().get(0));
+    long second = 0L;
+    for (UUID uuid : groups.get(1).segmentUuids()) {
+      second += bytes.get(uuid);
+    }
+    assertEquals(8L, first);
+    assertEquals(7L, second, "the byte split must be even, not the segment split");
+  }
+
   @Test
   void theChunksOfAHostKeepTheSegmentOrderOfThePlan() {
     List<SegmentGrouping.Segment> segments = segments(100);

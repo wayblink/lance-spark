@@ -266,10 +266,15 @@ per FTS index segment; on a different scale or segment density, prefer an explic
 `deferral => 'force'` or `deferral => 'off'`, or re-calibrate the two bounds.
 
 The fetch runs on up to `spark.sql.lance.search.payload.deferral.fetch.tasks` partitions (default
-8, `0` keeps one task). A single full-text query's winners are split into contiguous rank slices, so
-concatenating the partitions in order still yields the ranking order and no extra sort is needed.
-Each task still issues `chunk.rows`-sized requests, so the per-request memory bound is unchanged;
-`chunk.rows` and the task count are independent knobs.
+8, `0` keeps one task). The winners are sorted by row id and split at run boundaries, so each task
+fetches whole row-id runs in parallel; the fetch output is therefore row-id ordered, and the rank
+each winner had in the segment plan is carried through so one final task rebuilds the ranking order
+in memory. That final task is the `Coalesce(1)` shape: the plan needs neither a global `Sort` nor an
+`Exchange` above the fetch. When the winners' estimated payload exceeds
+`spark.sql.lance.search.payload.deferral.fetch.reorder.max.bytes` (default 16 MiB, `0` always falls
+back), the fetch keeps contiguous rank slices instead, so a large `k` does not gather its payload
+into one task. Each task still issues `chunk.rows`-sized requests, so the per-request memory bound is
+unchanged; `chunk.rows` and the task count are independent knobs.
 
 The fetch opens the dataset again, so it reads the version the scan pinned while planning: a commit
 that lands between the ranking and the fetch cannot attach payload to rows the search never saw.

@@ -121,6 +121,7 @@ case class LanceDataSourceV2Strategy(session: SparkSession) extends SparkStrateg
         fetch.chunkRows,
         fetch.fetchTasks,
         fetch.rangeGrouping,
+        fetch.reorderByRank,
         fetch.pin) :: Nil
 
     case _ => Nil

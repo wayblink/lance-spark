@@ -56,6 +56,22 @@ object LancePayloadDeferral {
   val FetchTasksConf = "spark.sql.lance.search.payload.deferral.fetch.tasks"
 
   /**
+   * Upper bound on the estimated payload volume of one deferred fetch whose winners can be
+   * reordered into ranking order on a single task. Above it the fetch keeps the contiguous rank
+   * slices, because gathering the payload into one partition would make that partition the
+   * bottleneck. A non-positive value disables the reorder and always keeps rank slices. The
+   * decision is made while planning from `k x estimated row width`, so it is stable for a plan.
+   */
+  val ReorderMaxBytesConf = "spark.sql.lance.search.payload.deferral.fetch.reorder.max.bytes"
+
+  /**
+   * Row bound that pairs with [[ReorderMaxBytesConf]]. The byte estimate uses a nominal width for
+   * variable-length columns, while a vector column can be far wider than its nominal width, so a
+   * large `k` can pass the byte bound while its decoded payload does not fit one task's memory.
+   */
+  val MaxReorderRows = 32768L
+
+  /**
    * `auto` for a full-text search chooses by the requested `k` instead of the estimated bytes: the
    * fused scan copies `k` payload rows per segment, so below the window the fetch cannot win its
    * fixed job overhead back, and above it the winner row-id reads grow with `k` and lose to the
@@ -68,6 +84,7 @@ object LancePayloadDeferral {
   val DefaultMinBytes = 32L * 1024 * 1024
   val DefaultChunkRows = 1024
   val DefaultFetchTasks = 8
+  val DefaultReorderMaxBytes = 16L * 1024 * 1024
   val DefaultFtsAutoMinK = 25
   val DefaultFtsAutoMaxK = 200
 
@@ -273,5 +290,22 @@ object LancePayloadDeferral {
   def fetchTaskCap(spark: SparkSession): Int = {
     val configured = spark.conf.get(FetchTasksConf, DefaultFetchTasks.toString).trim.toInt
     math.max(configured, 1)
+  }
+
+  /**
+   * Whether a deferred full-text fetch may reorder its winners on one task: the winner row ids are
+   * fetched by contiguous row-id range in parallel, and the per-winner rank indexes let one final
+   * task rebuild the ranking order without a Spark sort or exchange. Bounded by the estimated
+   * payload volume, which is `k x estimated row width` at planning time, so a shape whose payload
+   * would not fit one task keeps the rank-contiguous slices instead.
+   */
+  def reorderByRank(spark: SparkSession, settings: Settings): Boolean = {
+    val maxBytes = spark.conf.get(ReorderMaxBytesConf, DefaultReorderMaxBytes.toString).trim.toLong
+    if (maxBytes <= 0 || settings.estimatedPayloadBytes <= 0 || settings.estimatedRowWidth <= 0) {
+      return false
+    }
+    // estimatedPayloadBytes is exactly rows x width, so this recovers the winner count.
+    val rows = settings.estimatedPayloadBytes / settings.estimatedRowWidth
+    settings.estimatedPayloadBytes <= maxBytes && rows <= MaxReorderRows
   }
 }

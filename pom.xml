@@ -134,6 +134,30 @@
         <java.release>${java11.release}</java.release>
     </properties>
 
+    <!--
+      The FTS/vector line pins a lance-core built from the internal lance fork, which carries the
+      JNI entry points this connector needs (ftsSegment selection, corpus statistics, the persisted
+      corpus term table). That artifact lives in this project's GitHub Packages registry, keyed by
+      the version in lance.version above.
+
+      Reading it needs credentials: define a server with id `lance-github-packages` in settings.xml
+      whose username is a GitHub account with read:packages and whose password is a token with
+      read:packages. Without it the build fails on a 401 rather than silently falling back, which is
+      the intended behaviour: the version above does not exist on Maven Central.
+    -->
+    <repositories>
+        <repository>
+            <id>lance-github-packages</id>
+            <url>https://maven.pkg.github.com/wayblink/lance</url>
+            <releases>
+                <enabled>true</enabled>
+            </releases>
+            <snapshots>
+                <enabled>false</enabled>
+            </snapshots>
+        </repository>
+    </repositories>
+
     <modules>
         <module>lance-spark-base_2.12</module>
         <module>lance-spark-3.5_2.12</module>

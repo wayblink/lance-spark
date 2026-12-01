@@ -187,15 +187,14 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       // the host list is only meaningful while planning.
       DatasetLeaseSettings leaseSettings = DatasetLeaseSettings.fromActiveSession();
       List<String> hosts = affinityHosts();
-      List<FtsSegmentGrouping.Segment> planned = new ArrayList<>(segments.size());
+      List<SegmentGrouping.Segment> planned = new ArrayList<>(segments.size());
       for (JsonNode segment : segments) {
         List<Integer> fragments = new ArrayList<>();
         for (JsonNode fragmentId : segment.path("fragments")) {
           fragments.add(fragmentId.asInt());
         }
         planned.add(
-            new FtsSegmentGrouping.Segment(
-                UUID.fromString(segment.path("uuid").asText()), fragments));
+            new SegmentGrouping.Segment(UUID.fromString(segment.path("uuid").asText()), fragments));
       }
       if (planned.isEmpty()) {
         throw new IllegalArgumentException(
@@ -207,8 +206,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       int slotsPerHost = grouped ? groupingSlots() : 0;
       List<InputPartition> partitions = new ArrayList<>();
       if (grouped) {
-        for (FtsSegmentGrouping.Group group :
-            FtsSegmentGrouping.byHost(planned, hosts, slotsPerHost)) {
+        for (SegmentGrouping.Group group : SegmentGrouping.byHost(planned, hosts, slotsPerHost)) {
           partitions.add(
               new LanceDistributedFtsInputPartition(
                   schema,
@@ -224,7 +222,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                   new String[] {group.host()}));
         }
       } else {
-        for (FtsSegmentGrouping.Segment segment : planned) {
+        for (SegmentGrouping.Segment segment : planned) {
           partitions.add(
               new LanceDistributedFtsInputPartition(
                   schema,

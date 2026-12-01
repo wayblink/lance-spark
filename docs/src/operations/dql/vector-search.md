@@ -263,6 +263,20 @@ inside each query with a bounded per-query merge before the top-k cut, so every 
 `num_results` rows without sorting the candidates (see
 [How a batch is ranked](#how-a-batch-is-ranked)).
 
+### Segment placement and grouping
+
+With `spark.sql.lance.search.segment.affinity.enabled=true` each index segment prefers the executor
+host that searched it before, so a later query on the same version finds it in that host's index
+cache. The preference is advisory: when the host's cores are busy, Spark runs the task on another
+executor and that segment is read cold. `spark.sql.lance.search.segment.grouping.enabled=true`
+closes that gap for single-query searches: the driver groups the segments by the host each of them
+prefers and plans `min(spark.executor.cores, segments on that host)` tasks per host, each searching
+its chunk of segments through one native scan that names several segment uuids. The plan runs in
+one scheduling wave instead of one per free slot, and no task waits out `spark.locality.wait`. The
+result is unchanged: a task returns at most its local top `num_results + offset` rows, which is all
+the global merge needs. Batch searches keep one task per segment because they already share one
+scan across their queries, and unindexed fragments keep one task each either way.
+
 Distributed execution treats `nprobes` as an exact probe count. A namespace server can instead
 forward it as a lower bound and let the search probe further, in which case the two paths reach
 different recall for the same tuning. Re-check recall after enabling the flag; raise `nprobes`, or

@@ -72,6 +72,11 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   /** Must stay the field namespace execution defaults to; see vector-search.md. */
   private static final String DEFAULT_VECTOR_COLUMN = "vector";
 
+  /** How many grouped tasks one host runs; the session's executor cores, else four. */
+  static final String EXECUTOR_CORES_CONF = "spark.executor.cores";
+
+  static final int DEFAULT_GROUPING_SLOTS = 4;
+
   private final StructType schema;
   private final LanceSearchQuery query;
 
@@ -91,6 +96,12 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   private final String scanId = UUID.randomUUID().toString();
   private transient long driverPlanningTimeNs;
   private transient long driverIndexDiscoveryTimeNs;
+
+  /** Tests only: plan against this host list instead of the session's executors. */
+  private transient List<String> affinityHostsOverride;
+
+  /** Tests only: group into this many tasks per host instead of reading spark.executor.cores. */
+  private transient Integer groupingSlotsOverride;
 
   /**
    * Planned once per scan. Spark builds a fresh {@code BatchScanExec} for every materialization of
@@ -146,6 +157,18 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   @Override
   public Batch toBatch() {
     return this;
+  }
+
+  /** Tests only: plans against {@code hosts} instead of the session's executors. */
+  void pinToHostsForTest(List<String> hosts) {
+    this.affinityHostsOverride = hosts == null ? null : new ArrayList<>(hosts);
+    this.plannedPartitions = null;
+  }
+
+  /** Tests only: groups into {@code slots} tasks per host instead of spark.executor.cores. */
+  void pinGroupingSlotsForTest(int slots) {
+    this.groupingSlotsOverride = Math.max(1, slots);
+    this.plannedPartitions = null;
   }
 
   @Override
@@ -502,11 +525,15 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     List<LanceDistributedSearchInputPartition> units = new ArrayList<>();
     DatasetLeaseSettings leaseSettings = DatasetLeaseSettings.fromActiveSession();
     List<String> hosts = preferredHosts();
-    for (UUID segmentUuid : liveSegments) {
-      units.add(
-          LanceDistributedSearchInputPartition.forIndexSegment(
-                  schema, indexedQuery, segmentUuid, batchChunkPlan, scanId, leaseSettings)
-              .withPreferredHosts(SegmentAffinity.preferredHost(segmentUuid.toString(), hosts)));
+    if (shouldGroupSegments(indexedQuery, liveSegments, hosts)) {
+      units.addAll(groupedIndexUnits(indexedQuery, liveSegments, hosts, leaseSettings));
+    } else {
+      for (UUID segmentUuid : liveSegments) {
+        units.add(
+            LanceDistributedSearchInputPartition.forIndexSegment(
+                    schema, indexedQuery, segmentUuid, batchChunkPlan, scanId, leaseSettings)
+                .withPreferredHosts(SegmentAffinity.preferredHost(segmentUuid.toString(), hosts)));
+      }
     }
     for (Integer fragmentId : fallbackFragments) {
       units.add(
@@ -517,8 +544,90 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     return units;
   }
 
+  /**
+   * Whether a host's segments should be rolled into one task per executor core.
+   *
+   * <p>Grouping is a placement fix, not a batching one: affinity pins each segment to a host, but
+   * Spark only honours that while the host has a free slot, so a table with more segments per host
+   * than cores runs part of the index cold on another executor. Rolling a host's segments into
+   * {@code min(cores, segments)} chunks plans exactly one task per slot, so every task starts on
+   * the host whose cache should hold its segments. A batch search already shares one scan across
+   * its queries and cuts it for memory, so it keeps the segment-per-task shape.
+   */
+  private boolean shouldGroupSegments(
+      LanceSearchQuery indexedQuery, List<UUID> liveSegments, List<String> hosts) {
+    return !hosts.isEmpty()
+        && liveSegments.size() > 1
+        && !indexedQuery.isBatch()
+        && groupingEnabled();
+  }
+
+  /** One indexed unit per (host, core) chunk of that host's segments. */
+  private List<LanceDistributedSearchInputPartition> groupedIndexUnits(
+      LanceSearchQuery indexedQuery,
+      List<UUID> liveSegments,
+      List<String> hosts,
+      DatasetLeaseSettings leaseSettings) {
+    List<SegmentGrouping.Segment> segments = new ArrayList<>(liveSegments.size());
+    for (UUID segmentUuid : liveSegments) {
+      // The vector path scopes a unit by segment UUID alone; fragments are FTS's part of a group.
+      segments.add(new SegmentGrouping.Segment(segmentUuid, Collections.emptyList()));
+    }
+    int slots = groupingSlots();
+    List<SegmentGrouping.Group> groups = SegmentGrouping.byHost(segments, hosts, slots);
+    List<LanceDistributedSearchInputPartition> units = new ArrayList<>(groups.size());
+    for (SegmentGrouping.Group group : groups) {
+      units.add(
+          LanceDistributedSearchInputPartition.forIndexSegments(
+                  schema, indexedQuery, group.segmentUuids(), batchChunkPlan, scanId, leaseSettings)
+              .withPreferredHosts(new String[] {group.host()}));
+    }
+    LOG.info(
+        "Lance distributed vector search grouping: scanId={}, segments={}, units={}, "
+            + "slotsPerHost={}, hosts={}",
+        scanId,
+        liveSegments.size(),
+        groups.size(),
+        slots,
+        hosts.size());
+    return units;
+  }
+
+  /** Whether grouping is switched on, read from the active session like the affinity switch. */
+  private boolean groupingEnabled() {
+    try {
+      return SegmentAffinity.groupingEnabled(SparkSession.active());
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  /**
+   * How many grouped tasks one host should run: its executor cores, or four when the session does
+   * not say. Grouping needs the number to be at least one; a larger budget than the host's segment
+   * count simply yields one task per segment.
+   */
+  int groupingSlots() {
+    if (groupingSlotsOverride != null) {
+      return Math.max(1, groupingSlotsOverride);
+    }
+    try {
+      String cores =
+          SparkSession.active()
+              .conf()
+              .get(EXECUTOR_CORES_CONF, String.valueOf(DEFAULT_GROUPING_SLOTS))
+              .trim();
+      return Math.max(1, Integer.parseInt(cores));
+    } catch (RuntimeException e) {
+      return DEFAULT_GROUPING_SLOTS;
+    }
+  }
+
   /** Hosts to pin units to, or none when affinity is off or no executor is visible yet. */
   private List<String> preferredHosts() {
+    if (affinityHostsOverride != null) {
+      return affinityHostsOverride;
+    }
     try {
       SparkSession spark = SparkSession.active();
       if (!SegmentAffinity.enabled(spark)) {

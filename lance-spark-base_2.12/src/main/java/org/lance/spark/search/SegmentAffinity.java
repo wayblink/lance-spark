@@ -34,12 +34,33 @@ public final class SegmentAffinity {
   public static final String ENABLED_CONF = "spark.sql.lance.search.segment.affinity.enabled";
   public static final boolean DEFAULT_ENABLED = false;
 
+  /**
+   * Whether planning groups the segments of a host into one task per executor core instead of one
+   * task per segment.
+   *
+   * <p>Affinity alone is advisory: when a host's cores are busy the scheduler runs the task
+   * somewhere else and that executor loads the segment cold. Grouping plans exactly one task per
+   * core, so every task finds a free slot on the host whose cache should hold its segments and no
+   * task has to wait for another wave. It needs {@link #ENABLED_CONF} and a visible executor host;
+   * otherwise the segment-per-task plan stays.
+   */
+  public static final String GROUPING_ENABLED_CONF =
+      "spark.sql.lance.search.segment.grouping.enabled";
+
+  public static final boolean DEFAULT_GROUPING_ENABLED = false;
+
   private SegmentAffinity() {}
 
   /** Whether planning should pin units to hosts. */
   public static boolean enabled(SparkSession spark) {
     return Boolean.parseBoolean(
         spark.conf().get(ENABLED_CONF, String.valueOf(DEFAULT_ENABLED)).trim());
+  }
+
+  /** Whether planning should group a host's segments into one task per executor core. */
+  public static boolean groupingEnabled(SparkSession spark) {
+    return Boolean.parseBoolean(
+        spark.conf().get(GROUPING_ENABLED_CONF, String.valueOf(DEFAULT_GROUPING_ENABLED)).trim());
   }
 
   /**

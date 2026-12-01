@@ -31,6 +31,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -238,6 +239,43 @@ class LanceDistributedSearchScanTest {
         new String[0],
         unpinned.preferredLocations(),
         "without affinity the scheduler keeps full freedom");
+  }
+
+  @Test
+  void anIndexedUnitCanCarrySeveralSegments() {
+    LanceSearchQuery query =
+        LanceSearchQuery.builder(SearchType.VECTOR)
+            .tableId(Arrays.asList("ns", "table"))
+            .namespaceImpl("dir")
+            .vector(Collections.singletonList(0.0f))
+            .vectorColumn("vector")
+            .build();
+    List<UUID> segmentUuids =
+        Arrays.asList(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
+    LanceDistributedSearchInputPartition unit =
+        LanceDistributedSearchInputPartition.forIndexSegments(
+                new StructType(),
+                query,
+                segmentUuids,
+                LanceBatchChunkPlan.singleQuery(),
+                "test-scan",
+                DatasetLeaseSettings.defaults())
+            .withPreferredHosts(new String[] {"host-a"});
+
+    assertEquals(segmentUuids, unit.getIndexSegments(), "a grouped unit keeps its chunk in order");
+    assertTrue(unit.getFragmentIds().isEmpty(), "an indexed unit carries no fragment restriction");
+    assertArrayEquals(new String[] {"host-a"}, unit.preferredLocations());
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            LanceDistributedSearchInputPartition.forIndexSegments(
+                new StructType(),
+                query,
+                Collections.emptyList(),
+                LanceBatchChunkPlan.singleQuery(),
+                "test-scan",
+                DatasetLeaseSettings.defaults()),
+        "a grouped unit with no segment would search nothing");
   }
 
   @Test

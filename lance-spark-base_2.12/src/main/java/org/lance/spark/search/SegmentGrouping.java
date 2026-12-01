@@ -22,8 +22,11 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Groups FTS index segments by the executor host that should search them, and splits each host's
+ * Groups index segments by the executor host that should search them, and splits each host's
  * segments into one task per core the host runs.
+ *
+ * <p>Both search paths that plan one unit per index segment and pin it to a host use this: the
+ * distributed full-text scan, and the distributed vector scan.
  *
  * <p>A segment-per-task plan turns every segment into its own Spark task, so a table whose segment
  * count exceeds the slots one executor has runs the index in several scheduling waves: a task can
@@ -40,9 +43,9 @@ import java.util.UUID;
  * same input always produces the same groups, a segment never moves to another host, and no segment
  * is dropped or planned twice.
  */
-public final class FtsSegmentGrouping {
+public final class SegmentGrouping {
 
-  /** One FTS index segment: the UUID a scan names and the fragments it covers. */
+  /** One index segment: the UUID a scan names and the fragments it covers. */
   public static final class Segment {
     private final UUID uuid;
     private final List<Integer> fragmentIds;
@@ -89,7 +92,7 @@ public final class FtsSegmentGrouping {
     }
   }
 
-  private FtsSegmentGrouping() {}
+  private SegmentGrouping() {}
 
   /**
    * Groups {@code segments} by the host {@link SegmentAffinity#preferredHost} picks for each of

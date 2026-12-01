@@ -55,9 +55,14 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -129,6 +134,112 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
     }
 
     assertTopKMatchesReference(table, 10);
+  }
+
+  /**
+   * Grouping is a planning change: every segment is still searched exactly once, in the chunk of
+   * the host it already prefers, and each host gets at most one task per core. Because affinity
+   * alone is advisory, a host whose segments outnumber its cores otherwise runs part of its
+   * segments cold on another executor.
+   */
+  @Test
+  void groupedPlanSearchesEverySegmentOnceOnItsHost() throws Exception {
+    String table = createTable("idx_grouping_plan", 4);
+    List<Index> segments = buildSegmentPerFragment(table, fragmentIds(table));
+    List<UUID> segmentUuids = new ArrayList<>();
+    for (Index segment : segments) {
+      segmentUuids.add(segment.uuid());
+    }
+    List<String> hosts = Arrays.asList("host-a", "host-b");
+    int slots = 2;
+    spark.conf().set(SegmentAffinity.GROUPING_ENABLED_CONF, "true");
+    try {
+      LanceDistributedSearchScan scan = scanForExecution(table, 5);
+      scan.pinToHostsForTest(hosts);
+      scan.pinGroupingSlotsForTest(slots);
+      InputPartition[] grouped = scan.planInputPartitions();
+
+      Map<String, Integer> segmentsOfHost = new LinkedHashMap<>();
+      for (UUID uuid : segmentUuids) {
+        String host = SegmentAffinity.preferredHost(uuid.toString(), hosts)[0];
+        segmentsOfHost.merge(host, 1, Integer::sum);
+      }
+      int expectedTasks = 0;
+      for (int count : segmentsOfHost.values()) {
+        expectedTasks += Math.min(slots, count);
+      }
+      assertEquals(
+          expectedTasks, grouped.length, "one task per core, capped by the host's segments");
+
+      Set<UUID> planned = new LinkedHashSet<>();
+      for (InputPartition partition : grouped) {
+        LanceDistributedSearchInputPartition unit =
+            (LanceDistributedSearchInputPartition) partition;
+        assertTrue(unit.getFragmentIds().isEmpty(), "an indexed unit never carries fragments");
+        assertEquals(
+            1, unit.preferredLocations().length, "a grouped task prefers exactly one host");
+        String host = unit.preferredLocations()[0];
+        assertTrue(segmentsOfHost.containsKey(host), "a task only prefers a host with segments");
+        assertFalse(
+            unit.getIndexSegments().isEmpty(), "a grouped task searches at least one segment");
+        for (UUID uuid : unit.getIndexSegments()) {
+          assertEquals(
+              host,
+              SegmentAffinity.preferredHost(uuid.toString(), hosts)[0],
+              "a task only searches segments of its own host");
+          assertTrue(planned.add(uuid), "segment " + uuid + " must be searched exactly once");
+        }
+      }
+      assertEquals(
+          new LinkedHashSet<>(segmentUuids),
+          planned,
+          "grouping must not drop or duplicate a segment");
+    } finally {
+      spark.conf().set(SegmentAffinity.GROUPING_ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * A grouped task searches several segments in one scan, so the scan must keep the per-unit top-k
+   * contract: the union of the units still has to contain the globally nearest rows, which is what
+   * the global merge sorts out.
+   */
+  @Test
+  void groupedPartitionsKeepTheGloballyNearestRows() throws Exception {
+    String table = createTable("idx_grouping_exec", 4);
+    buildSegmentPerFragment(table, fragmentIds(table));
+    int k = 5;
+    InputPartition[] perSegment = planPartitionsForExecution(table, k);
+    List<Integer> perSegmentIds = idsOf(perSegment);
+
+    spark.conf().set(SegmentAffinity.GROUPING_ENABLED_CONF, "true");
+    try {
+      LanceDistributedSearchScan scan = scanForExecution(table, k);
+      scan.pinToHostsForTest(Arrays.asList("host-a", "host-b"));
+      // One task per host forces each task to search several segments in one scan.
+      scan.pinGroupingSlotsForTest(1);
+      InputPartition[] grouped = scan.planInputPartitions();
+      assertTrue(
+          grouped.length < perSegment.length,
+          "grouping must plan fewer tasks than one per segment; got " + grouped.length);
+      List<Integer> groupedIds = idsOf(grouped);
+
+      // Vectors are (id, ..., id), so the nearest rows are ids 0..k-1 and every plan's candidate
+      // set must contain them.
+      for (int id = 0; id < k; id++) {
+        assertTrue(
+            perSegmentIds.contains(id),
+            "the per-segment plan must keep the nearest id " + id + "; got " + perSegmentIds);
+        assertTrue(
+            groupedIds.contains(id),
+            "a grouped task must keep the nearest id " + id + "; got " + groupedIds);
+      }
+      assertTrue(
+          groupedIds.size() <= grouped.length * k,
+          "each unit still returns at most its local top-k: " + groupedIds);
+    } finally {
+      spark.conf().set(SegmentAffinity.GROUPING_ENABLED_CONF, "false");
+    }
   }
 
   /**
@@ -324,6 +435,11 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
    * projection, so the scan returns every field the partition schema declares.
    */
   private InputPartition[] planPartitionsForExecution(String table, int k) throws Exception {
+    return scanForExecution(table, k).planInputPartitions();
+  }
+
+  /** The distributed scan a direct partition read would execute, with no column projection. */
+  private LanceDistributedSearchScan scanForExecution(String table, int k) throws Exception {
     LanceDataset lanceTable = lanceTable(table);
     List<Float> queryVector = new ArrayList<>();
     for (int i = 0; i < DIM; i++) {
@@ -341,7 +457,25 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
             .vectorColumn(VECTOR_COLUMN)
             .nprobes(NUM_PARTITIONS)
             .build();
-    return new LanceDistributedSearchScan(lanceTable.schema(), query).planInputPartitions();
+    return new LanceDistributedSearchScan(lanceTable.schema(), query);
+  }
+
+  /** Executes planned partitions directly and returns the ids they return, in unit order. */
+  private static List<Integer> idsOf(InputPartition[] parts) throws Exception {
+    LanceDistributedSearchPartitionReaderFactory factory =
+        new LanceDistributedSearchPartitionReaderFactory();
+    List<Integer> ids = new ArrayList<>();
+    for (InputPartition part : parts) {
+      try (PartitionReader<ColumnarBatch> reader = factory.createColumnarReader(roundTrip(part))) {
+        while (reader.next()) {
+          ColumnarBatch batch = reader.get();
+          for (int row = 0; row < batch.numRows(); row++) {
+            ids.add(batch.column(0).getInt(row));
+          }
+        }
+      }
+    }
+    return ids;
   }
 
   private static long pinnedVersionOf(InputPartition part) {

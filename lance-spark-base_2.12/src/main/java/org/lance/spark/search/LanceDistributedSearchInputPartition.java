@@ -18,6 +18,7 @@ import org.lance.spark.internal.DatasetLeaseSettings;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.types.StructType;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -85,6 +86,32 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
         query,
         Collections.emptyList(),
         Collections.singletonList(Objects.requireNonNull(segmentUuid, "segmentUuid")),
+        Objects.requireNonNull(batchChunkPlan, "batchChunkPlan"),
+        scanId,
+        leaseSettings,
+        null);
+  }
+
+  /**
+   * An indexed unit that searches several segments of the same index in one scan: the plan groups
+   * the segments a host prefers and lets one task search its chunk through {@code
+   * indexSegments(...)}, so a segment is never loaded by a host that does not have it cached.
+   */
+  public static LanceDistributedSearchInputPartition forIndexSegments(
+      StructType schema,
+      LanceSearchQuery query,
+      List<UUID> segmentUuids,
+      LanceBatchChunkPlan batchChunkPlan,
+      String scanId,
+      DatasetLeaseSettings leaseSettings) {
+    if (segmentUuids == null || segmentUuids.isEmpty()) {
+      throw new IllegalArgumentException("an indexed unit needs at least one index segment");
+    }
+    return new LanceDistributedSearchInputPartition(
+        schema,
+        query,
+        Collections.emptyList(),
+        Collections.unmodifiableList(new ArrayList<>(segmentUuids)),
         Objects.requireNonNull(batchChunkPlan, "batchChunkPlan"),
         scanId,
         leaseSettings,

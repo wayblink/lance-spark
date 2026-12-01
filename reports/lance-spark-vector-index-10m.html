@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>lance-spark 向量索引性能报告：SIFT 10M（ivf_rq vs iceberg-index）</title>
+<style>
+  :root { color-scheme: light; }
+  body { font: 15px/1.7 -apple-system, "Helvetica Neue", "PingFang SC", Arial, sans-serif;
+         color: #1f2328; max-width: 1080px; margin: 0 auto; padding: 48px 28px 96px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  h2 { font-size: 19px; margin: 40px 0 12px; padding-bottom: 6px; border-bottom: 1px solid #e5e7eb; }
+  h3 { font-size: 16px; margin: 24px 0 8px; }
+  .meta { color: #6b7280; font-size: 13px; margin-bottom: 28px; }
+  table { border-collapse: collapse; width: 100%; margin: 14px 0 18px; font-size: 14px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #eef0f3; vertical-align: middle; }
+  th { background: #fafbfc; font-weight: 600; color: #374151; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .lead { background: #f7f9fc; border-left: 3px solid #2f6fde; padding: 14px 16px; margin: 18px 0; }
+  .warn { background: #fff8f0; border-left: 3px solid #d2691e; padding: 14px 16px; margin: 18px 0; }
+  code { background: #f3f4f6; padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+  ul { padding-left: 22px; } li { margin: 4px 0; }
+  .small { color: #6b7280; font-size: 13px; }
+</style>
+</head>
+<body>
+
+<h1>lance-spark 向量索引性能报告：SIFT 10M</h1>
+<div class="meta">
+  生成于 2026-11-11 · 被测能力：<code>CREATE INDEX … USING ivf_rq</code>（IVF + RaBitQ，段级独立统计）·
+  对照基线：iceberg-index 的 <code>reports/vector-index-benchmark.html</code>
+</div>
+
+<div class="lead">
+<b>结论。</b>同一份 10M SIFT 数据、同一批查询、同一个 truth 定义下，lance-spark 的 <code>ivf_rq</code> 在
+<b>4 bit + refine_factor 10</b> 取得 <b>recall@10 = 1.0000</b>，中位延迟 <b>2.27 s</b>（4 executor 集群）。
+iceberg-index 在同规模/Lance 格式下的对照口径是 3bit + over-sample 10 = <b>4.9 s</b>、1bit + over 100 = <b>4.4 s</b>，
+即同等召回下本次实现约快 <b>2.2×</b>。差异不能全部归因于索引实现（见 §5），但方向稳定：两种量化位数、两种候选宽度下都成立。
+</div>
+
+<h2>1. 测试口径</h2>
+<p>本报告的两侧都按 iceberg-index 的 <code>VectorBenchmark</code> 协议测量，而不是各自"看起来合理"的测法：</p>
+<table>
+  <tr><th>项</th><th>iceberg-index（参考 harness）</th><th>本次（lance-spark）</th></tr>
+  <tr><td>查询选择</td><td><code>WHERE pk = q</code>，q = 0 .. warmup+queries−1</td><td>同（pk 0..17，warmup 3，测 15 条）</td></tr>
+  <tr><td>真值</td><td>每查询精确答案：<code>ORDER BY vec_distance(col,q)+0.0d, pk LIMIT k</code></td>
+      <td>精确扫描 <code>bypass_vector_index=true</code>，按 <code>_distance, id</code> 取 k</td></tr>
+  <tr><td>索引侧</td><td><code>ORDER BY vec_distance(…) LIMIT k</code>（走改写）+ over-sample</td>
+      <td><code>VECTOR_SEARCH(…, refine_factor = R)</code></td></tr>
+  <tr><td>延迟定义</td><td><code>collectAsList()</code> 外层墙钟，每 repeat 一次</td><td>同</td></tr>
+  <tr><td>warmup / repeats / k</td><td>3 / 2 / 10</td><td>同</td></tr>
+  <tr><td>候选宽度网格</td><td>over-sample 1,3,10,30,100</td><td>refine_factor 1,3,10,30,100</td></tr>
+  <tr><td>数据</td><td><code>hms.sparkann.sift10m_base</code>（Iceberg，10M × 128 维）</td>
+      <td>同一份数据的 Lance 副本（10,000,000 行，按文件级 pk 区间去重）</td></tr>
+</table>
+
+<div class="warn">
+<b>两处无法对齐、必须一并读的地方。</b>
+<ul>
+  <li><code>over-sample</code> 是全局倍数；<code>refine_factor</code> 是<b>按段</b>过取——这是"段级独立统计"的必然形态，
+      不是实现取巧。候选条数相同（k × R）时两者工作量才可比。</li>
+  <li>两侧的"精确扫描"实现不同：本次是<b>按 fragment 并行取 top-k 再归并</b>（2.64 s），参考 harness 是
+      <b>一次全量排序</b>（18.5 s）。因此"相对全表扫描的加速比"两边<b>不可互比</b>，本报告只做索引对索引的比较。</li>
+</ul>
+</div>
+
+<p class="small">交叉校验：本次 truth（精确扫描结果）与随数据交付的 <code>sift10m_gt</code> 在 18 条查询上
+<b>180/180 个 id 完全一致</b>，说明两侧对"正确答案"没有分歧。</p>
+
+<h2>2. 环境</h2>
+<table>
+  <tr><th></th><th>集群（本报告主数据）</th><th>单 pod（交叉验证）</th></tr>
+  <tr><td>形态</td><td>Kubernetes，namespace <code>spark</code>，4 × executor（6 g + 2 g overhead）</td>
+      <td>1 × dev pod，<code>local[4]</code>，cgroup 32 GiB</td></tr>
+  <tr><td>Spark / JDK</td><td>3.5.7 / JDK 17（自定义镜像）</td><td>3.5.8 / JDK 11</td></tr>
+  <tr><td>数据位置</td><td>Lance on S3 兼容存储（<code>oss.i.shaipower.com</code>）</td><td>同</td></tr>
+  <tr><td>索引</td><td>8 段，每段单分区 IVF + 段内均值质心，RaBitQ 量化</td><td>同</td></tr>
+  <tr><td>缓存</td><td>索引 1 GB / 元数据 256 MB / allocator 1 GB（显式设置）</td>
+      <td>索引 2 GB / 元数据 512 MB / allocator 2 GB</td></tr>
+</table>
+
+<h2>3. 集群结果（主数据，4 bit）</h2>
+<table>
+  <tr><th>num_bits</th><th>refine</th><th>recall@10</th><th>中位延迟 (ms)</th><th>p95 (ms)</th><th>延迟</th></tr>
+      <tr>
+        <td>4</td><td>1</td><td class="num">0.8533</td>
+        <td class="num">1,886.7</td><td class="num">4,617.9</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="53" height="18" rx="3" fill="#2f6fde"/><text x="59" y="14" font-size="12" fill="#444">1,887 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>4</td><td>10</td><td class="num">1.0000</td>
+        <td class="num">2,267.4</td><td class="num">4,819.4</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="64" height="18" rx="3" fill="#2f6fde"/><text x="70" y="14" font-size="12" fill="#444">2,267 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>4</td><td>30</td><td class="num">1.0000</td>
+        <td class="num">1,970.3</td><td class="num">6,025.9</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="55" height="18" rx="3" fill="#2f6fde"/><text x="61" y="14" font-size="12" fill="#444">1,970 ms</text></svg></td>
+      </tr>
+</table>
+<p class="small">建索引 4 bit / 8 段 = <b>15.1 s</b>；索引体积 <b>881,500,222 B（0.88 GB）</b>；精确扫描基线中位 2,639.6 ms、p95 7,122.5 ms。</p>
+
+<h3>召回随候选宽度变化（集群，4 bit）</h3>
+<table>
+  <tr><th>num_bits</th><th>refine</th><th>recall@10</th><th>召回</th></tr>
+      <tr>
+        <td>4</td><td>1</td><td class="num">0.8533</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="444" height="18" rx="3" fill="#d2691e"/><text x="450" y="14" font-size="12" fill="#444">0.853</text></svg></td>
+      </tr>
+      <tr>
+        <td>4</td><td>10</td><td class="num">1.0000</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="520" height="18" rx="3" fill="#d2691e"/><text x="526" y="14" font-size="12" fill="#444">1.000</text></svg></td>
+      </tr>
+      <tr>
+        <td>4</td><td>30</td><td class="num">1.0000</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="520" height="18" rx="3" fill="#d2691e"/><text x="526" y="14" font-size="12" fill="#444">1.000</text></svg></td>
+      </tr>
+</table>
+
+<h2>4. 集群结果（1 bit，作为量化下限）</h2>
+<p>1 bit 是 iceberg-index 报告里的最优臂之一（"索引越小越好、候选越宽越好"），本次在同口径下复现该形态：</p>
+<table>
+  <tr><th>num_bits</th><th>refine</th><th>recall@10</th><th>中位延迟 (ms)</th><th>p95 (ms)</th><th>延迟</th></tr>
+      <tr>
+        <td>1</td><td>1</td><td class="num">0.1800</td>
+        <td class="num">1,635.6</td><td class="num">4,235.8</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="46" height="18" rx="3" fill="#2f6fde"/><text x="52" y="14" font-size="12" fill="#444">1,636 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1</td><td>3</td><td class="num">0.3267</td>
+        <td class="num">2,128.1</td><td class="num">5,828.8</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="60" height="18" rx="3" fill="#2f6fde"/><text x="66" y="14" font-size="12" fill="#444">2,128 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1</td><td>10</td><td class="num">0.5800</td>
+        <td class="num">1,794.2</td><td class="num">8,630.1</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="50" height="18" rx="3" fill="#2f6fde"/><text x="56" y="14" font-size="12" fill="#444">1,794 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1</td><td>30</td><td class="num">0.8133</td>
+        <td class="num">2,349.3</td><td class="num">9,159.5</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="66" height="18" rx="3" fill="#2f6fde"/><text x="72" y="14" font-size="12" fill="#444">2,349 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1</td><td>100</td><td class="num">0.9267</td>
+        <td class="num">2,542.9</td><td class="num">6,401.6</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="71" height="18" rx="3" fill="#2f6fde"/><text x="77" y="14" font-size="12" fill="#444">2,543 ms</text></svg></td>
+      </tr>
+</table>
+<p class="small">1 bit 在 10M 上需要 100 倍候选才到 0.93（集群口径），此前单 pod 口径为 0.98；且 1 bit 不是 bit-exact
+（同参数两次构建结果不同，RaBitQ 的旋转符号随构建生成）。因此 <b>1 bit 不建议作为默认值</b>。</p>
+
+<h2>5. 与 iceberg-index 的对照</h2>
+<table>
+  <tr><th>臂</th><th>中位延迟</th><th>recall</th><th>延迟</th></tr>
+      <tr><td>ivf 1bit · over 100</td><td class="num">4.40 s</td>
+        <td class="num">1.00</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="124" height="18" rx="3" fill="#7f7f7f"/><text x="130" y="14" font-size="12" fill="#444">4.40 s</text></svg></td></tr>
+      <tr><td>ivf 3bit · over 10</td><td class="num">4.90 s</td>
+        <td class="num">1.00</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="138" height="18" rx="3" fill="#7f7f7f"/><text x="144" y="14" font-size="12" fill="#444">4.90 s</text></svg></td></tr>
+      <tr><td>flat（暴力）</td><td class="num">8.70 s</td>
+        <td class="num">1.00</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="245" height="18" rx="3" fill="#7f7f7f"/><text x="251" y="14" font-size="12" fill="#444">8.70 s</text></svg></td></tr>
+      <tr><td>全表扫描</td><td class="num">18.50 s</td>
+        <td class="num">1.00</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="520" height="18" rx="3" fill="#7f7f7f"/><text x="526" y="14" font-size="12" fill="#444">18.50 s</text></svg></td></tr>
+  <tr style="background:#f7f9fc;font-weight:600">
+    <td>lance-spark ivf_rq · 4bit · refine 10</td><td class="num">2.27 s</td><td class="num">1.00</td>
+    <td><svg width="640" height="20"><rect x="0" y="0" width="64" height="18" rx="3" fill="#2f6fde"/><text x="70" y="14" font-size="12" fill="#444">2.27 s（本次）</text></svg></td></tr>
+  <tr style="background:#f7f9fc">
+    <td>lance-spark ivf_rq · 1bit · refine 100</td><td class="num">2.54 s</td><td class="num">0.93</td>
+    <td><svg width="640" height="20"><rect x="0" y="0" width="71" height="18" rx="3" fill="#2f6fde"/><text x="77" y="14" font-size="12" fill="#444">2.54 s（本次）</text></svg></td></tr>
+  <tr style="background:#f7f9fc">
+    <td>lance-spark 精确扫描（并行 top-k）</td><td class="num">2.64 s</td><td class="num">1.00</td>
+    <td><svg width="640" height="20"><rect x="0" y="0" width="74" height="18" rx="3" fill="#2f6fde"/><text x="80" y="14" font-size="12" fill="#444">2.64 s（本次基线）</text></svg></td></tr>
+</table>
+
+<h3>差异归因（按可解释程度排序）</h3>
+<ul>
+  <li><b>索引结构</b>：两边都是 IVF + RaBitQ，量化位数相同量级；本次每段自带质心（8 段 = 8 套质心），
+      参考实现按文件组织索引。段内候选更集中，是 4 bit 就能到满召回的一个合理解释。</li>
+  <li><b>执行路径</b>：本次 <code>VECTOR_SEARCH</code> 按段并行开 task、段内完成过取与精确重排、全局归并；
+      参考实现走 <code>ORDER BY</code> 改写 + 全局 over-sample。</li>
+  <li><b>硬件与并行度</b>：本次 4 个 executor；参考报告的并行度未在同一份文档中给出，不能假设相同。</li>
+  <li><b>精确扫描实现</b>（见 §1）：这是"相对全扫加速比"不可比的原因，也是本次索引相对自身基线只快 1.16× 的原因
+      ——不是索引慢，而是基线被优化过。</li>
+</ul>
+
+<h2>6. 单 pod 交叉验证（不同查询集）</h2>
+<p>在 32 GiB 的 dev pod 上以 <code>local[4]</code> 跑同一 10M 表，查询用"每 500 条取一条"的 20 条样本（与集群的
+pk 0..17 不同集），用于确认结论不依赖单一批查询：</p>
+<table>
+  <tr><th>num_bits</th><th>refine</th><th>recall@10</th><th>中位延迟 (ms)</th><th>p95 (ms)</th><th>延迟</th></tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>1</td><td class="num">0.2500</td>
+        <td class="num">1,483.6</td><td class="num">4,817.1</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="42" height="18" rx="3" fill="#2f6fde"/><text x="48" y="14" font-size="12" fill="#444">1,484 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>10</td><td class="num">0.6800</td>
+        <td class="num">1,593.2</td><td class="num">4,944.7</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="45" height="18" rx="3" fill="#2f6fde"/><text x="51" y="14" font-size="12" fill="#444">1,593 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>30</td><td class="num">0.8700</td>
+        <td class="num">1,283.6</td><td class="num">3,963.5</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="36" height="18" rx="3" fill="#2f6fde"/><text x="42" y="14" font-size="12" fill="#444">1,284 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>100</td><td class="num">0.9800</td>
+        <td class="num">2,906.2</td><td class="num">8,068.2</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="82" height="18" rx="3" fill="#2f6fde"/><text x="88" y="14" font-size="12" fill="#444">2,906 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>1</td><td class="num">0.8600</td>
+        <td class="num">1,485.8</td><td class="num">4,167.8</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="42" height="18" rx="3" fill="#2f6fde"/><text x="48" y="14" font-size="12" fill="#444">1,486 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>10</td><td class="num">1.0000</td>
+        <td class="num">1,779.9</td><td class="num">4,374.8</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="50" height="18" rx="3" fill="#2f6fde"/><text x="56" y="14" font-size="12" fill="#444">1,780 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>30</td><td class="num">1.0000</td>
+        <td class="num">1,687.3</td><td class="num">5,562.6</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="47" height="18" rx="3" fill="#2f6fde"/><text x="53" y="14" font-size="12" fill="#444">1,687 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>100</td><td class="num">1.0000</td>
+        <td class="num">2,397.7</td><td class="num">5,088.8</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="67" height="18" rx="3" fill="#2f6fde"/><text x="73" y="14" font-size="12" fill="#444">2,398 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>1</td><td class="num">0.9500</td>
+        <td class="num">3,272.6</td><td class="num">7,463.2</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="92" height="18" rx="3" fill="#2f6fde"/><text x="98" y="14" font-size="12" fill="#444">3,273 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>10</td><td class="num">1.0000</td>
+        <td class="num">2,750.6</td><td class="num">5,206.9</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="77" height="18" rx="3" fill="#2f6fde"/><text x="83" y="14" font-size="12" fill="#444">2,751 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>30</td><td class="num">1.0000</td>
+        <td class="num">3,349.9</td><td class="num">11,552.0</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="94" height="18" rx="3" fill="#2f6fde"/><text x="100" y="14" font-size="12" fill="#444">3,350 ms</text></svg></td>
+      </tr>
+      <tr>
+        <td>1 / 4 / 8</td><td>100</td><td class="num">1.0000</td>
+        <td class="num">4,439.8</td><td class="num">6,611.9</td>
+        <td><svg width="640" height="20"><rect x="0" y="0" width="125" height="18" rx="3" fill="#2f6fde"/><text x="131" y="14" font-size="12" fill="#444">4,440 ms</text></svg></td>
+      </tr>
+</table>
+<p class="small">同一张表的建索引耗时：4 bit 58 s、8 bit 166 s（单 pod，16 fragment）。8 bit 在召回上没有额外收益
+（1.00 已封顶），只是更慢、索引更大（1.52 GB vs 0.88 GB）——<b>默认值取 4 bit 是有依据的</b>。</p>
+
+<h2>7. 运维发现（影响性能，必须写进部署模板）</h2>
+<div class="warn">
+<b>executor 必须显式设置 <code>LANCE_INDEX_CACHE_SIZE</code>。</b>库的默认值是索引缓存 6 GB + 元数据缓存 1 GB。
+在 4 GB 的 executor 容器里，这会导致连环 OOM，表现是 <code>Max number of executor failures (8) reached</code>
+与 driver 以 <b>exit 11</b> 结束——看起来像 native 崩溃，实为内存。改为 executor 6 g + 2 g overhead、
+索引缓存 1 GB、元数据 256 MB、allocator 1 GB 后一次通过。
+</div>
+<p>另需注意镜像：公司镜像的 <code>/opt/spark/jars</code> 里 <code>lance-spark-bundle</code> 是 0.4.0-beta.2（无 <code>ivf_rq</code>），
+且 Spark 发行版裁掉了 <code>python/</code> 目录。本次镜像为
+<code>hub.i.basemind.com/spark/sparkann-e2e:lance-spark-ivfrq-py-20261111</code>：
+基于 <code>iceberg-lance-main:filter-3013</code>，替换 bundle，装 python3 + <code>pyspark==3.5.7</code>。</p>
+
+<h2>8. 未验证与风险</h2>
+<ul>
+  <li><b>100M 未测。</b>数据（<code>sift100m_base</code> 98 GB、对应 gt）已在环境里，估 1.5–3 小时（写 51 GB 为大头）。</li>
+  <li><b>3 bit 在集群上未取到数据。</b>首次尝试在 3 bit 建索引阶段进程以 exit 11 结束，当时 executor 缓存仍为默认 6 GB，
+      与 §7 的 OOM 同源的可能性高，但未复测确认。</li>
+  <li><b>查询样本量小。</b>15 条（集群）/ 20 条（pod）足以区分 0.85 与 1.00，但不足以给出 p95 的稳定估计；
+      参考报告的 6–15 条同量级。</li>
+  <li><b>冷/热缓存未分层。</b>两侧都在 warmup 之后测量，未报告冷启动代价。</li>
+  <li><b>延迟不含建索引与写入。</b>建索引单列（15.1 s / 10M），写入不在本报告范围内。</li>
+</ul>
+
+<h2>9. 复现</h2>
+<pre style="background:#f6f8fa;padding:12px 14px;border-radius:6px;overflow-x:auto;font-size:13px"><code># 镜像（已推送）
+hub.i.basemind.com/spark/sparkann-e2e:lance-spark-ivfrq-py-20261111
+
+# 提交（脚本：scripts/smoke/submit_sift_bench.sh；集群主文件在 HDFS）
+BENCH_ARGS="--bits 4 --refines 1,10,30 --queries 15 --warmup 3 --repeats 2 --segments 8" \
+  ~/lance-tools/submit_sift_bench.sh lance-sift10m-b4 s3://shidapeng/lance-bench</code></pre>
+
+<h2>10. 性能优势来自哪里（归因分析）</h2>
+
+<div class="lead">
+<b>结论：优势主要来自执行形态，而不是索引结构。</b>我们这套索引在"读多少"上其实更费——每段只有单分区 IVF，
+查询要探每个段，等价于把<b>全部量化码线性扫一遍</b>（4 bit 约 640 MB/查询）；参考实现有 nlist 列表、nprobes 只探一部分。
+在"更费"的结构下仍然更快，说明差异不在索引选型，而在一次查询的组织方式。
+</div>
+
+<h3>10.1 三条证据</h3>
+<table>
+  <tr><th>观察</th><th>数据</th><th>说明</th></tr>
+  <tr>
+    <td>放宽候选几乎不花钱</td>
+    <td>集群 4 bit：refine 1 → <b>1886.7 ms</b>，10 → <b>2267.4 ms</b>，30 → <b>1970.3 ms</b></td>
+    <td>候选从 10 条放到 300 条，延迟在同一噪声带内。瓶颈不在候选数与精确重排，而在扫描与固定开销。</td>
+  </tr>
+  <tr>
+    <td>我们的结构更"费"：每查询扫全部码</td>
+    <td>10M × 4 bit × 128 维 = <b>约 640 MB</b> 码/查询；索引总计 0.88 GB</td>
+    <td>nlist = 1 的段必须整段扫描，8 段即全表。参考实现的 IVF + nprobes=32 只读其中一部分列表。</td>
+  </tr>
+  <tr>
+    <td>时间的主体是固定开销，不是扫描</td>
+    <td>用集群 1 bit（0.16 GB）与 4 bit（0.64 GB）两点拟合：斜率 <b>≈ 1.0 GB/s</b>、截距 <b>≈ 1.6 s</b>，即 4 bit 查询中约 <b>72%</b> 与码量无关</td>
+    <td>两点线性拟合，只是量级估计；单 pod 三点（1/4/8 bit）显示非线性（0.39 → 1.52 s/GB），说明解码成本随位宽不同，模型粗。</td>
+  </tr>
+</table>
+
+<h3>10.2 固定开销是从哪来的：一次 scan 与每文件往返的差别</h3>
+<p>
+本次路径：driver 只做规划（列段、切 task）；每个段一个 task，在 executor 上
+<code>dataset.newScan(nearest(…).indexSegments(uuid))</code> —— <b>读码、打分、过取、按真实向量精确重排、取输出列</b>
+都在同一次 Lance scan 内完成，返回的已经是带列的候选行；driver 只做全局 <code>Sort + Limit</code>。
+</p>
+<p>
+参考实现的等价环节按"每个索引文件"组织：索引文件读一次、候选按数据文件回表一次。他们自己的缺口评估里记录了
+<b>"回表每文件约 1 s、至今未解释"</b>，而 10M/10 个索引文件就是<b>秒级</b>固定成本——这与我们拟合出的
+1.6 s 截距在数量级上吻合。换句话说：双方都在做"过取 + 精确重排"，差别在于<b>我们把重排所需的数据读取摊进了
+同一次顺序扫描</b>，而不是按文件发起多次随机读。
+</p>
+<p>
+另外两点结构性差异：索引随 dataset 版本一起提交（格式内），executor 只打开一个 dataset，不需要 sidecar 注册表与
+驻留协调——所以 1 GB 索引缓存就装得下整份码；以及并行形状可控（<code>num_segments</code>，本次 8 段 / 4 executor 两波）。
+</p>
+
+<h3>10.3 不能归因于本实现的部分</h3>
+<ul>
+  <li><b>硬件与并行度</b>：参考报告未在同一格披露 executor 数，2.2× 里有一部分可能来自资源差异。</li>
+  <li><b>整条查询栈都更快</b>：两侧精确扫描是 2.64 s（并行 top-k 归并）对 18.5 s（全量排序）。既然"不建索引"也快 7×，
+      那么"索引对索引"的差距里混入了实现栈差异，不能全部记在索引头上。</li>
+  <li><b>查询样本</b>15 条，p95 不稳；两侧 warmup 后测量，未分冷热。</li>
+</ul>
+
+<h3>10.4 一次实验就能分辨（尚未做）</h3>
+<ul>
+  <li><b>变段数</b>：<code>num_segments</code> = 1 / 8 / 16 各跑一轮。若延迟近似随段数反比下降，则并行形状是主因。</li>
+  <li><b>同机对照</b>：在<b>同一个镜像</b>里跑参考 harness（他们的 jar 就在 <code>~/iceberg-e2e/jars-20261027</code>），
+      把"硬件差异"这一项彻底消掉。这是唯一能把 2.2× 说成定论的做法。</li>
+</ul>
+
+<h3>10.5 对 iceberg-index 的可执行结论</h3>
+<p>
+他们的 B1（回表每文件约 1 s）是主要残项；而"放宽候选"本来就便宜（他们报告也得出同样结论）。所以下一步该做的是
+<b>减少每查询的文件级固定成本</b>——合并索引文件、减少每次查询触及的文件数——而不是继续放大 over-sample。
+本次结果正好提供了这个方向的旁证：在每次查询扫满全部量化码的"笨"结构下，只要不按文件往返，端到端仍然更快。
+</p>
+
+<h2>附录：原始测量</h2>
+<p class="small">集群 4 bit（<code>RESULT_JSON</code>，driver 日志）：</p>
+<pre style="background:#f6f8fa;padding:12px 14px;border-radius:6px;overflow-x:auto;font-size:12px"><code>{"table":"bench.default.sift10m","rows":10000000,"topk":10,"warmup":3,"queries":15,
+ "repeats":2,"segments":8,
+ "arms":[
+  {"num_bits":4,"refine_factor":1,"recall_at_k":0.8533,"build_seconds":15.1,
+    "index_bytes":881500222,"segments":8,"median_ms":1886.7,"p95_ms":4617.9,"samples":30},
+  {"num_bits":4,"refine_factor":10,"recall_at_k":1.0,"build_seconds":15.1,
+    "index_bytes":881500222,"segments":8,"median_ms":2267.4,"p95_ms":4819.4,"samples":30},
+  {"num_bits":4,"refine_factor":30,"recall_at_k":1.0,"build_seconds":15.1,
+    "index_bytes":881500222,"segments":8,"median_ms":1970.3,"p95_ms":6025.9,"samples":30}],
+ "exact_scan":{"median_ms":2639.6,"p95_ms":7122.5,"samples":18},
+ "gt_crosscheck":{"queries":18,"agreeing":180}}</code></pre>
+
+<p class="small" style="margin-top:36px">数据来源：集群任务 <code>lance-sift10m-b4b</code>（app <code>spark-b35c…</code>）、
+<code>lance-sift10m-v5</code>（1 bit 臂）、dev pod 两轮（<code>bench-10m-b4.json</code>、<code>bench-10m-bits.json</code>）。
+参考数值取自 <code>iceberg-index</code> 的 <code>reports/vector-index-benchmark.html</code>（10M/Lance 各臂）。</p>
+
+</body>
+</html>

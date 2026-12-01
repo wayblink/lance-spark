@@ -12,6 +12,8 @@
 
 ## 2. 已核实的事实
 
+> **2026-11-11 更正**：初稿依据 `docs/src/config.md` 的 `hdfs://` 示例判断 HDFS 可用，实测被否——上游文档与实现不一致。厂内可用存储是内网 S3 兼容端点 `http://oss.i.shaipower.com`（桶 `shidapeng`），已跑通 10/10 烟测。
+
 | 项 | 事实 | 依据 |
 |---|---|---|
 | 依赖 | 建立在 `lance-core`（Rust，JNI）之上；bundle 里 179 MB 是 linux-x86-64 的 `liblance_jni.so` | `pom.xml` 的 `lance.version=12.0.0`；解包 `nativelib/` |
@@ -20,7 +22,7 @@
 | 支持的操作系统 | Linux x86_64 / ARM64、macOS x86_64 / ARM64；Windows 未完成 | 同上 |
 | native 系统依赖 | 只要 libc/libm/libgcc_s/librt/libpthread/libdl；不依赖 libstdc++、不依赖 openssl。**强符号需要 GLIBC_2.27**（`logf`/`log2f`/`expf`），`statx@GLIBC_2.28` 是弱符号 | `objdump -T nativelib/linux-x86-64/liblance_jni.so` |
 | 命名空间实现 | `dir` 在 core 内；`hive3`、`glue` 是独立 artifact（`lance-namespace-hive3:0.4.2`），bundle 未打包 | bundle pom 的 `includeArtifactIds`；Maven Central 目录 |
-| 存储后端 | local、`hdfs://`、`s3://`、`az://`、`gs://`；**无 OSS 支持** | `docs/src/config.md` 示例 + 无 oss 相关 artifact |
+| 存储后端 | `lance-core 12.0.0` 支持的 scheme：`file`、`s3`、`oss`、`cos`、`tos`、`gs`、`az`、`abfss`、`goosefs`、`hf`、`memory`。**`hdfs` 取决于构建**：Central 发布的 bundle 不含 hdfs provider（实测报 `No object store provider found for scheme: 'hdfs'`），而公司镜像 `sparkann-e2e:20261022b` 的 bundle 含（见 `iceberg-tools/vector-benchmark/README.md`） | `shai` 实测 + 该 README |
 | 缓存默认值 | `LANCE_INDEX_CACHE_SIZE=6GB`、`LANCE_METADATA_CACHE_SIZE=1GB`、`LANCE_ALLOCATOR_SIZE=Long.MAX_VALUE` | `docs/src/config.md` |
 | 分布式搜索前提 | executor 需直连存储；`executor_credential_refresh` 控制 executor 是否重建 namespace 客户端刷新凭证 | `docs/src/config.md` |
 

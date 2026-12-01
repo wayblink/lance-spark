@@ -1,3 +1,7 @@
+> **口径已更新（2026-11-26）**：本文的测量口径与 iceberg-tools 不一致（不传 refine_factor 等），
+> recall 会掉到 0.80x，**对外数字不再采用**。统一口径见
+> [10m-unified-harness.md](10m-unified-harness.md)。
+
 ## 交错对照：每格每臂中位数（轮次离散度）
 
 | 场景 | k | 臂 | 各轮 p50 | 中位数 | 离散度 | 污染轮次 |

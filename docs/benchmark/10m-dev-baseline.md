@@ -1,3 +1,7 @@
+> **口径已更新（2026-11-26）**：本文的测量口径与 iceberg-tools 不一致（不传 refine_factor 等），
+> recall 会掉到 0.80x，**对外数字不再采用**。统一口径见
+> [10m-unified-harness.md](10m-unified-harness.md)。
+
 # 10M dev 暖查询基线合同与 A 阶段探针
 
 卡片 #3255；业务基线 `b102cc7`，dev 文档提交 `ab7bce6`。这里只是基准工具和固定参数，不包含产品实现改动。**正式 100×top2000 truth 与五组测量尚未执行。**

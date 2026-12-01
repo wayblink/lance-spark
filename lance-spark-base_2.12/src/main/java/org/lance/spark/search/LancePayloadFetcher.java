@@ -44,7 +44,8 @@ import java.util.NoSuchElementException;
 
 /**
  * Reads the payload columns of already-ranked rows by stable row id, for the second phase of a
- * deferred vector search.
+ * deferred search: a vector search ranks on {@code _distance}, a full-text search on {@code
+ * _score}, and both hand the fetch the same narrow winners.
  *
  * <p>The first phase runs one narrow search task per index segment (or per unindexed fragment) and
  * returns only {@code _distance} and {@code _rowid}. Spark ranks those candidates globally, and
@@ -91,6 +92,10 @@ public final class LancePayloadFetcher implements Serializable {
   private final StructType schema;
   private final List<String> payloadColumns;
   private final List<String> narrowColumns;
+
+  /** The column that carries the ranking value: {@code _distance} or the FTS {@code _score}. */
+  private final String rankingColumn;
+
   private final int maxRowsPerRequest;
   private final LancePayloadMetrics metrics;
 
@@ -106,6 +111,8 @@ public final class LancePayloadFetcher implements Serializable {
    * @param narrowColumns the internal columns the search produced, in schema order; matching is by
    *     name against an explicit list, so a real table column called {@code query_index} is treated
    *     as payload
+   * @param rankingColumn the narrow column that carries the rank value the fetch has to reproduce:
+   *     {@code _distance} for a vector search, {@code _score} for a full-text search
    * @param maxRowsPerRequest cap on rows per {@code takeRows} request; the byte budget can lower it
    */
   public LancePayloadFetcher(
@@ -113,12 +120,14 @@ public final class LancePayloadFetcher implements Serializable {
       StructType schema,
       List<String> payloadColumns,
       List<String> narrowColumns,
+      String rankingColumn,
       int maxRowsPerRequest,
       LancePayloadMetrics metrics) {
     this.source = source;
     this.schema = schema;
     this.payloadColumns = Collections.unmodifiableList(new ArrayList<>(payloadColumns));
     this.narrowColumns = Collections.unmodifiableList(new ArrayList<>(narrowColumns));
+    this.rankingColumn = rankingColumn;
     this.maxRowsPerRequest = Math.max(maxRowsPerRequest, 1);
     this.metrics = metrics;
 
@@ -424,26 +433,21 @@ public final class LancePayloadFetcher implements Serializable {
         OnHeapColumnVector[] narrow = OnHeapColumnVector.allocateColumns(rows, narrowFields);
         for (int i = 0; i < narrow.length; i++) {
           String name = narrowFields[i].name();
-          switch (name) {
-            case LanceSearchProjection.DISTANCE_COLUMN:
-              for (int row = 0; row < rows; row++) {
-                narrow[i].putFloat(row, distances[start + position + row]);
-              }
-              break;
-            case ROW_ID_COLUMN:
-              for (int row = 0; row < rows; row++) {
-                narrow[i].putLong(row, rowIds[start + position + row]);
-              }
-              break;
-            case LanceSearchProjection.QUERY_INDEX:
-              for (int row = 0; row < rows; row++) {
-                narrow[i].putInt(row, queryIndexes[start + position + row]);
-              }
-              break;
-            default:
-              close();
-              throw new IllegalStateException(
-                  "Column '" + name + "' is not a narrow search column");
+          if (name.equals(rankingColumn)) {
+            for (int row = 0; row < rows; row++) {
+              narrow[i].putFloat(row, distances[start + position + row]);
+            }
+          } else if (ROW_ID_COLUMN.equals(name)) {
+            for (int row = 0; row < rows; row++) {
+              narrow[i].putLong(row, rowIds[start + position + row]);
+            }
+          } else if (LanceSearchProjection.QUERY_INDEX.equals(name)) {
+            for (int row = 0; row < rows; row++) {
+              narrow[i].putInt(row, queryIndexes[start + position + row]);
+            }
+          } else {
+            close();
+            throw new IllegalStateException("Column '" + name + "' is not a narrow search column");
           }
         }
 
@@ -530,24 +534,20 @@ public final class LancePayloadFetcher implements Serializable {
     OnHeapColumnVector[] narrow = OnHeapColumnVector.allocateColumns(rows, narrowFields);
     for (int i = 0; i < narrow.length; i++) {
       String name = narrowFields[i].name();
-      switch (name) {
-        case LanceSearchProjection.DISTANCE_COLUMN:
-          for (int row = 0; row < rows; row++) {
-            narrow[i].putFloat(row, distances[row]);
-          }
-          break;
-        case ROW_ID_COLUMN:
-          for (int row = 0; row < rows; row++) {
-            narrow[i].putLong(row, rowIds[row]);
-          }
-          break;
-        case LanceSearchProjection.QUERY_INDEX:
-          for (int row = 0; row < rows; row++) {
-            narrow[i].putInt(row, queryIndexes[row]);
-          }
-          break;
-        default:
-          throw new IllegalStateException("Column '" + name + "' is not a narrow search column");
+      if (name.equals(rankingColumn)) {
+        for (int row = 0; row < rows; row++) {
+          narrow[i].putFloat(row, distances[row]);
+        }
+      } else if (ROW_ID_COLUMN.equals(name)) {
+        for (int row = 0; row < rows; row++) {
+          narrow[i].putLong(row, rowIds[row]);
+        }
+      } else if (LanceSearchProjection.QUERY_INDEX.equals(name)) {
+        for (int row = 0; row < rows; row++) {
+          narrow[i].putInt(row, queryIndexes[row]);
+        }
+      } else {
+        throw new IllegalStateException("Column '" + name + "' is not a narrow search column");
       }
       vectors[narrowPositions[i]] = narrow[i];
     }

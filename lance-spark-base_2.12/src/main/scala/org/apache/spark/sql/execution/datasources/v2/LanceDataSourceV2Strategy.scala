@@ -115,6 +115,7 @@ case class LanceDataSourceV2Strategy(session: SparkSession) extends SparkStrateg
         fetch.columns,
         fetch.fetched,
         fetch.narrowColumns,
+        fetch.rankingColumn,
         fetch.isBatch,
         fetch.source,
         fetch.chunkRows,

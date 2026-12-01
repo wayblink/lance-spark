@@ -20,9 +20,10 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
  * Materializes the payload columns of an already ranked search result by row id.
  *
  * <p>`child` is the narrow search plan: it selects the global winners in rank order but carries
- * only the columns ranking needs (`_distance`, `_rowid`, and `query_index` for a batch). This node
- * adds the remaining columns of `columns` by fetching them from the same pinned snapshot, so the
- * per-unit copies of the payload never reach Spark's sort or exchange.
+ * only the columns ranking needs (the rank column - `_distance` or `_score` - `_rowid`, and
+ * `query_index` for a batch). This node adds the remaining columns of `columns` by fetching them
+ * from the same pinned snapshot, so the per-unit copies of the payload never reach Spark's sort or
+ * exchange.
  *
  * <p>Column identity is positional, not name-based: `narrowColumns` names the internal columns the
  * child carries in order, so a real table column that happens to be called `query_index` cannot be
@@ -36,6 +37,7 @@ case class LanceFetchPayload(
     columns: Seq[Attribute],
     fetched: Seq[Attribute],
     narrowColumns: Seq[String],
+    rankingColumn: String,
     isBatch: Boolean,
     source: LanceFetchPayloadSource,
     chunkRows: Int,

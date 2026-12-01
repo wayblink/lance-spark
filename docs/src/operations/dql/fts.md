@@ -206,6 +206,39 @@ falls back to the in-memory computation. A query text that was never computed st
 native statistics pass. Set `spark.sql.lance.search.fts.stats.sidecar.enabled=false` to disable the
 persistence entirely.
 
+### Deferring the payload read
+
+A segment task returns its own local top-k, so the fused plan reads `segments x k` payload rows per
+query even though only the global `k` survive. Set
+`spark.sql.lance.search.payload.deferral.mode=auto` - or `force` to require it - to read only
+`_score` and `_rowid` in the segment tasks and fetch the payload columns of the global winners by
+row id afterwards, reducing the payload read to `k` rows:
+
+```sql
+SET spark.sql.lance.search.fts.distributed.enabled=true;
+SET spark.sql.lance.search.payload.deferral.mode=auto;
+
+SELECT uniq_id, _score
+FROM SEARCH(table => 'lance.db.documents',
+            query => 'vector database',
+            search_columns => array('content'),
+            columns => array('uniq_id'),
+            k => 100);
+```
+
+The deferred plan runs on the segment-parallel scan only. A query that cannot use it - a
+`multi_match` over several columns, a pushed filter, a branch or tag read, or the distributed scan
+switched off - keeps the fused plan under `auto` and fails under `force` instead of silently
+measuring the fused path. `auto` also requires one task's estimated payload volume, `k` rows of the
+requested columns, to reach `spark.sql.lance.search.payload.deferral.min.bytes` (32 MiB by
+default), which a handful of narrow columns at a few hundred results does not; use `force` to defer
+regardless of the estimate.
+
+The fetch opens the dataset again, so it reads the version the scan pinned while planning: a commit
+that lands between the ranking and the fetch cannot attach payload to rows the search never saw.
+The ranking contract does not change - same scores, same order, same `k` rows - only where the
+payload is read.
+
 ## Known Limitations
 
 - **No local pushed ranked retrieval.** Local per-fragment scans score all matching rows before Spark applies `ORDER BY _score DESC LIMIT k`.

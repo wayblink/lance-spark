@@ -19,11 +19,11 @@ import org.apache.spark.sql.types._
 import java.util.Locale
 
 /**
- * Decides whether a distributed vector search reads its payload inside the native per-unit scan
- * (the fused plan) or defers it to a row-id fetch after the global ranking.
+ * Decides whether a distributed search - vector or full text - reads its payload inside the native
+ * per-unit scan (the fused plan) or defers it to a row-id fetch after the global ranking.
  *
  * <p>The unit of the cost model is a single search task's payload volume: `k x queries x row
- * width`. A distributed plan runs one such task per index segment (or per unindexed fragment), and
+ * width` for a vector search, `k x row width` for a single full-text query. A distributed plan runs one such task per index segment (or per unindexed fragment), and
  * every task reads its own local top-k with payload even though only `k x queries` rows survive the
  * global ranking, so the fused plan reads that volume `units` times. Deferring removes those extra
  * copies but adds one random-access pass over the winners, chunked so a single Arrow IPC buffer
@@ -69,6 +69,7 @@ object LancePayloadDeferral {
    */
   def plan(
       spark: SparkSession,
+      functionName: String,
       schema: StructType,
       payloadColumns: Seq[String],
       candidates: Long,
@@ -76,14 +77,14 @@ object LancePayloadDeferral {
     if (payloadColumns.isEmpty || candidates <= 0) {
       return None
     }
-    val mode = spark.conf.get(ModeConf, DefaultMode).trim.toLowerCase(Locale.ROOT)
+    val mode = this.mode(spark)
     mode match {
       case "off" | "false" => None
       case "auto" | "true" =>
         if (unsupportedPayloadColumns.nonEmpty) {
           logger.warn(
-            "VECTOR_SEARCH keeps the fused payload plan: {} cannot be fetched by row id",
-            unsupportedPayloadColumns.mkString("[", ", ", "]"))
+            s"$functionName keeps the fused payload plan: " +
+              s"${unsupportedPayloadColumns.mkString("[", ", ", "]")} cannot be fetched by row id")
           return None
         }
         val threshold = spark.conf.get(MinBytesConf, DefaultMinBytes.toString).trim.toLong
@@ -106,6 +107,10 @@ object LancePayloadDeferral {
           s"$ModeConf must be one of off, auto or force, but was '$other'")
     }
   }
+
+  /** The configured mode, normalized; also read by callers that gate deferral on the plan shape. */
+  def mode(spark: SparkSession): String =
+    spark.conf.get(ModeConf, DefaultMode).trim.toLowerCase(Locale.ROOT)
 
   def estimatedBytes(candidates: Long, rowWidth: Long): Long = {
     if (candidates <= 0 || rowWidth <= 0) {

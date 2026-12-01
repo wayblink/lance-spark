@@ -195,6 +195,19 @@ object LanceSearchTableFunctions {
       FullTextQueryUtils.fullTextQueryToString(fullTextQuery))
     version.foreach(v => options.put(LanceSparkReadOptions.CONFIG_VERSION, v.toString))
 
+    val filter = optionalString(parsed, "filter")
+    val deferred = deferredFtsPlan(
+      k,
+      searchColumns,
+      filter,
+      outputColumns,
+      withRowId,
+      options,
+      resolved)
+    if (deferred.isDefined) {
+      return deferred.get
+    }
+
     val relation = DataSourceV2Relation.create(
       resolved.table,
       Some(resolved.catalog),
@@ -204,7 +217,7 @@ object LanceSearchTableFunctions {
     // SEARCH is ranked top-k: optional filter, project requested columns + _score, order by
     // _score descending, limit k. k flows to the scan through Spark's limit pushdown; _score is
     // resolved as a metadata column on LanceDataset.
-    val filtered = optionalString(parsed, "filter")
+    val filtered = filter
       .map(f =>
         Filter(SparkSession.active.sessionState.sqlParser.parseExpression(f), relation))
       .getOrElse(relation)
@@ -216,6 +229,147 @@ object LanceSearchTableFunctions {
         projected)
     Limit(Literal(k.intValue()), ordered)
   }
+
+  /**
+   * The plan whose segment tasks return only `_score` and `_rowid` and whose payload is fetched by
+   * row id after the global top-k, or `None` for the fused plan.
+   *
+   * <p>This reuses the deferred-payload machinery of `VECTOR_SEARCH`: the same switch
+   * (`spark.sql.lance.search.payload.deferral.mode`), the same cost decision, the same fetch node
+   * and the same snapshot pin. What differs is the ranking column and where the payload comes from:
+   * a text query's payload is the requested table columns, and its rank value is `_score`.
+   *
+   * <p>Deferral is only possible when the first phase is the segment-parallel full-text scan: that
+   * scan publishes the snapshot it planned on, and it is the plan whose per-segment payload copies
+   * the fetch removes. Every other shape keeps the fused plan; `force` fails instead of silently
+   * measuring the fused path.
+   */
+  private def deferredFtsPlan(
+      k: Integer,
+      searchColumns: Seq[String],
+      filter: Option[String],
+      outputColumns: Seq[String],
+      withRowId: Option[java.lang.Boolean],
+      options: java.util.HashMap[String, String],
+      resolved: ResolvedLanceTable): Option[LogicalPlan] = {
+    val mode = LancePayloadDeferral.mode(SparkSession.active)
+    if (mode == "off" || mode == "false") {
+      return None
+    }
+    // `_rowid` is the identity the fetch needs, so the fetch schema always carries it; it is
+    // projected away below when the caller did not ask for it, exactly like the fused plan.
+    val fetchSchema = outputSchema(
+      resolved.table.schema(),
+      outputColumns,
+      FtsScoreColumn,
+      Some(java.lang.Boolean.TRUE))
+    val payloadFields = fetchSchema.fields.filterNot(field => isFtsRankingColumn(field.name)).toSeq
+    if (payloadFields.isEmpty) {
+      return None
+    }
+    ftsDeferralUnavailableReason(searchColumns, filter, resolved) match {
+      case Some(reason) =>
+        if (mode == "force" || mode == "always") {
+          throw new IllegalArgumentException(
+            s"${LancePayloadDeferral.ModeConf}=force cannot defer the SEARCH payload: $reason. " +
+              s"Set ${LancePayloadDeferral.ModeConf}=off to read the payload inside the scan.")
+        }
+        logger.warn("SEARCH keeps the fused payload plan: {}", reason)
+        None
+      case None =>
+        val unsupported = payloadFields.filterNot(isDeferrablePayload).map(_.name)
+        LancePayloadDeferral
+          .plan(
+            SparkSession.active,
+            "SEARCH",
+            fetchSchema,
+            payloadFields.map(_.name),
+            k.longValue(),
+            unsupported)
+          .map { settings =>
+            val plan = deferredFtsRelation(
+              fetchSchema,
+              payloadFields.map(_.name),
+              settings,
+              k,
+              options,
+              resolved)
+            if (withRowId.contains(java.lang.Boolean.TRUE)) plan
+            else finishSearch(plan, isBatch = false, fetchSchema, wantsRowId = false)
+          }
+    }
+  }
+
+  /** Why this SEARCH cannot run as a segment-parallel scan, or `None` when it can. */
+  private def ftsDeferralUnavailableReason(
+      searchColumns: Seq[String],
+      filter: Option[String],
+      resolved: ResolvedLanceTable): Option[String] = {
+    if (!DistributedFtsSettings.enabled()) {
+      return Some(
+        s"the segment-parallel full-text scan is off (${DistributedFtsSettings.ENABLED_CONF}=false)")
+    }
+    if (searchColumns.size != 1) {
+      return Some(
+        "a search over more than one column runs multi_match, which the segment-parallel " +
+          "full-text scan cannot execute")
+    }
+    if (filter.isDefined) {
+      return Some(
+        "a SEARCH filter is pushed into the scan, and the segment-parallel full-text scan runs " +
+          "unfiltered queries only")
+    }
+    val ref = resolved.table.readOptions().getRef
+    if (ref != null && ref.isBranchOrTag) {
+      return Some("the segment-parallel full-text scan cannot read a branch or a tag")
+    }
+    None
+  }
+
+  /** The narrow ranking plus the row-id fetch, both on the snapshot the scan publishes. */
+  private def deferredFtsRelation(
+      fetchSchema: StructType,
+      payloadNames: Seq[String],
+      settings: LancePayloadDeferral.Settings,
+      k: Integer,
+      options: java.util.HashMap[String, String],
+      resolved: ResolvedLanceTable): LogicalPlan = {
+    val versionPin = new LanceSearchVersionPin()
+    val relation = DataSourceV2Relation.create(
+      new LancePinnedFtsSearchTable(resolved.table, versionPin),
+      Some(resolved.catalog),
+      Some(resolved.identifier),
+      new CaseInsensitiveStringMap(options))
+    // `_score` and `_rowid` are metadata columns: they only become attributes of the relation once
+    // the analyzer adds them, which is after a table function has returned its plan. Adding them
+    // here lets the ranking and the fetch address them by name while the plan is built.
+    val withMetadata = relation.withMetadataColumns()
+    val score = columnOf(withMetadata, FtsScoreColumn)
+    val rowId = columnOf(withMetadata, RowIdColumn)
+    val narrow = Project(Seq(score, rowId), withMetadata)
+    val ordered = Sort(Seq(SortOrder(score, Descending)), global = true, narrow)
+    val winners = Limit(Literal(k.intValue()), ordered)
+    val source = new LanceFetchPayloadSource(
+      resolved.table.readOptions(),
+      resolved.table.getInitialStorageOptions,
+      resolved.table.getNamespaceImpl,
+      resolved.table.getNamespaceProperties,
+      DatasetLeaseSettings.fromActiveSession)
+    fetchPayload(
+      winners,
+      fetchSchema,
+      payloadNames,
+      Seq(FtsScoreColumn, RowIdColumn),
+      FtsScoreColumn,
+      isBatch = false,
+      source,
+      settings,
+      versionPin)
+  }
+
+  /** Whether a result column is ranking state rather than payload. */
+  private def isFtsRankingColumn(name: String): Boolean =
+    name.equalsIgnoreCase(FtsScoreColumn) || name.equalsIgnoreCase(RowIdColumn)
 
   private def searchProjectList(
       outputColumns: Seq[String],
@@ -428,6 +582,7 @@ object LanceSearchTableFunctions {
     val deferral =
       LancePayloadDeferral.plan(
         SparkSession.active,
+        "VECTOR_SEARCH",
         batchSchema,
         payloadFields.map(_.name),
         candidates,
@@ -472,9 +627,15 @@ object LanceSearchTableFunctions {
           batchSchema,
           payloadFields.map(_.name),
           narrowColumns,
+          DistanceMetricColumn,
+          scanQuery.isBatch,
+          new LanceFetchPayloadSource(
+            scanQuery.getReadOptions,
+            resolved.table.getInitialStorageOptions,
+            scanQuery.getNamespaceImpl,
+            scanQuery.getNamespaceProperties,
+            DatasetLeaseSettings.fromActiveSession),
           settings,
-          scanQuery,
-          resolved,
           versionPin)
     }
 
@@ -539,9 +700,10 @@ object LanceSearchTableFunctions {
       outputSchema: StructType,
       payloadNames: Seq[String],
       narrowColumns: Seq[String],
+      rankingColumn: String,
+      isBatch: Boolean,
+      source: LanceFetchPayloadSource,
       settings: LancePayloadDeferral.Settings,
-      query: LanceSearchQuery,
-      resolved: ResolvedLanceTable,
       versionPin: LanceSearchVersionPin): LogicalPlan = {
     // The payload columns have to be attributes of the child, not invented ones: Spark rejects a
     // plan whose output names attributes its input does not provide. They are null placeholders
@@ -566,13 +728,9 @@ object LanceSearchTableFunctions {
       columns,
       fetched,
       narrowColumns,
-      query.isBatch,
-      new LanceFetchPayloadSource(
-        query.getReadOptions,
-        resolved.table.getInitialStorageOptions,
-        query.getNamespaceImpl,
-        query.getNamespaceProperties,
-        DatasetLeaseSettings.fromActiveSession),
+      rankingColumn,
+      isBatch,
+      source,
       settings.chunkRows,
       versionPin)
   }

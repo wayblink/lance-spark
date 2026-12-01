@@ -352,6 +352,7 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
         fetch.columns(),
         fetch.fetched(),
         fetch.narrowColumns(),
+        fetch.rankingColumn(),
         fetch.isBatch(),
         fetch.source(),
         fetch.chunkRows(),

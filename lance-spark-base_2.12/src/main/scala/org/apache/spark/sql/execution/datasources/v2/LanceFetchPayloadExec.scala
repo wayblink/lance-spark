@@ -28,9 +28,9 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 /**
- * Second phase of a deferred distributed vector search: the child produced the global winners (`k`
- * per query, in rank order) with only the ranking columns, and this node materializes the payload
- * for exactly those rows.
+ * Second phase of a deferred distributed search - vector or full text: the child produced the
+ * global winners (`k` per query, in rank order) with only the ranking columns, and this node
+ * materializes the payload for exactly those rows.
  *
  * <p>The winners are collected on the driver so the payload fetch can be split into bounded chunks
  * that each read by row id at the pinned snapshot; the collected data is `k x queries` rows of at
@@ -51,6 +51,7 @@ case class LanceFetchPayloadExec(
     columns: Seq[Attribute],
     fetched: Seq[Attribute],
     narrowColumns: Seq[String],
+    rankingColumn: String,
     isBatch: Boolean,
     source: LanceFetchPayloadSource,
     chunkRows: Int,
@@ -72,6 +73,7 @@ case class LanceFetchPayloadExec(
     Iterator(
       fetched.map(_.name).mkString("[", ", ", "]"),
       narrowColumns.mkString("[", ", ", "]"),
+      rankingColumn,
       isBatch,
       chunkRows)
 
@@ -117,13 +119,13 @@ case class LanceFetchPayloadExec(
           "]") +
           " below the payload fetch, but got " + narrow.mkString("[", ", ", "]"))
     }
-    val distanceIndex = narrow.indexWhere(_ == LanceSearchProjection.DISTANCE_COLUMN)
+    val distanceIndex = narrow.indexWhere(_ == rankingColumn)
     val rowIdIndex = narrow.indexWhere(_ == LancePayloadFetcher.ROW_ID_COLUMN)
     val queryIndexIndex = narrow.indexWhere(_ == LanceSearchProjection.QUERY_INDEX)
     if (distanceIndex < 0 || rowIdIndex < 0) {
       throw new IllegalStateException(
-        "A deferred vector search needs _distance and _rowid below the payload fetch, but got " +
-          narrow.mkString("[", ", ", "]"))
+        "A deferred search needs " + rankingColumn + " and _rowid below the payload fetch, but " +
+          "got " + narrow.mkString("[", ", ", "]"))
     }
     val distancePosition = narrowIndexes(distanceIndex)
     val rowIdPosition = narrowIndexes(rowIdIndex)
@@ -172,6 +174,7 @@ case class LanceFetchPayloadExec(
         schema,
         fetched.map(_.name).asJava,
         narrow.asJava,
+        rankingColumn,
         chunkRows,
         payloadMetrics)
 

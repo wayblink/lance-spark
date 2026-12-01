@@ -32,11 +32,18 @@ class LanceDistributedFtsProfileTest {
   void theTaskLineCarriesEveryFieldTheProbeGrepsFor() {
     UUID segment = UUID.fromString("7f961f18-0f6a-4a0d-9d0e-8f8d3f3a1b2c");
     assertEquals(
-        "FTS_TASK_METRICS open_ms=12 scan_ms=34 rows=200 hits=15 misses=2 partition=317"
+        "FTS_TASK_METRICS open_ms=12 scanner_ms=21 batch_ms=13 scan_ms=34 rows=200 hits=15 misses=2 partition=317"
             + " segment=7f961f18-0f6a-4a0d-9d0e-8f8d3f3a1b2c",
         LanceDistributedFtsPartitionReaderFactory.LanceDistributedFtsPartitionReader
             .taskMetricsLine(
-                12_500_000L, 34_900_000L, 200L, 15L, 2L, 317, Collections.singletonList(segment)));
+                12_500_000L,
+                21_400_000L,
+                13_500_000L,
+                200L,
+                15L,
+                2L,
+                317,
+                Collections.singletonList(segment)));
   }
 
   @Test
@@ -44,10 +51,17 @@ class LanceDistributedFtsProfileTest {
     UUID first = UUID.fromString("7f961f18-0f6a-4a0d-9d0e-8f8d3f3a1b2c");
     UUID second = UUID.fromString("1a2b3c4d-5e6f-4a0b-8c9d-0e1f2a3b4c5d");
     assertEquals(
-        "FTS_TASK_METRICS open_ms=12 scan_ms=34 rows=200 hits=15 misses=2 partition=9"
+        "FTS_TASK_METRICS open_ms=12 scanner_ms=21 batch_ms=13 scan_ms=34 rows=200 hits=15 misses=2 partition=9"
             + " segment=7f961f18-0f6a-4a0d-9d0e-8f8d3f3a1b2c,1a2b3c4d-5e6f-4a0b-8c9d-0e1f2a3b4c5d",
         LanceDistributedFtsPartitionReaderFactory.LanceDistributedFtsPartitionReader
             .taskMetricsLine(
-                12_500_000L, 34_900_000L, 200L, 15L, 2L, 9, Arrays.asList(first, second)));
+                12_500_000L,
+                21_400_000L,
+                13_500_000L,
+                200L,
+                15L,
+                2L,
+                9,
+                Arrays.asList(first, second)));
   }
 }

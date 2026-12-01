@@ -225,7 +225,8 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
       LOG.warn(
           taskMetricsLine(
               openNs,
-              scannerCreateNs + batchLoadNs,
+              scannerCreateNs,
+              batchLoadNs,
               rows,
               indexCacheHits,
               indexCacheMisses,
@@ -239,7 +240,8 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
      */
     static String taskMetricsLine(
         long openNs,
-        long scanNs,
+        long scannerNs,
+        long batchNs,
         long rows,
         long hits,
         long misses,
@@ -247,10 +249,12 @@ public class LanceDistributedFtsPartitionReaderFactory implements PartitionReade
         List<UUID> segments) {
       return String.format(
           Locale.ROOT,
-          "FTS_TASK_METRICS open_ms=%d scan_ms=%d rows=%d hits=%d misses=%d partition=%d"
-              + " segment=%s",
+          "FTS_TASK_METRICS open_ms=%d scanner_ms=%d batch_ms=%d scan_ms=%d rows=%d hits=%d"
+              + " misses=%d partition=%d segment=%s",
           openNs / NANOS_PER_MILLI,
-          scanNs / NANOS_PER_MILLI,
+          scannerNs / NANOS_PER_MILLI,
+          batchNs / NANOS_PER_MILLI,
+          (scannerNs + batchNs) / NANOS_PER_MILLI,
           rows,
           hits,
           misses,

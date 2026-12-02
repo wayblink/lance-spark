@@ -189,6 +189,100 @@ class IndexUtilsTest {
     assertTrue(json.contains("64"))
   }
 
+  // ── FTS option validation ─────────────────────────────────────────────────
+
+  @Test
+  def validateFtsOptions_acceptsEverySqlExpressibleNativeOption(): Unit = {
+    val args = Seq(
+      LanceNamedArgument("analyzer", "text"),
+      LanceNamedArgument("lance_tokenizer", "text"),
+      LanceNamedArgument("base_tokenizer", "ngram"),
+      LanceNamedArgument("language", "English"),
+      LanceNamedArgument("with_position", java.lang.Boolean.FALSE),
+      LanceNamedArgument("max_token_length", java.lang.Integer.valueOf(40)),
+      LanceNamedArgument("lower_case", java.lang.Boolean.TRUE),
+      LanceNamedArgument("stem", java.lang.Boolean.FALSE),
+      LanceNamedArgument("remove_stop_words", java.lang.Boolean.FALSE),
+      LanceNamedArgument("ascii_folding", java.lang.Boolean.TRUE),
+      LanceNamedArgument("min_ngram_length", java.lang.Integer.valueOf(2)),
+      LanceNamedArgument("max_ngram_length", java.lang.Integer.valueOf(3)),
+      LanceNamedArgument("prefix_only", java.lang.Boolean.TRUE),
+      LanceNamedArgument("block_size", java.lang.Integer.valueOf(128)),
+      LanceNamedArgument("split_identifiers", java.lang.Boolean.TRUE),
+      LanceNamedArgument("split_on_numerics", java.lang.Boolean.TRUE),
+      LanceNamedArgument("preserve_original", java.lang.Boolean.TRUE),
+      LanceNamedArgument("index_operators", java.lang.Boolean.TRUE),
+      LanceNamedArgument("memory_limit", java.lang.Long.valueOf(64L)),
+      LanceNamedArgument("num_workers", java.lang.Integer.valueOf(1)),
+      LanceNamedArgument("format_version", java.lang.Integer.valueOf(2)),
+      LanceNamedArgument("document_granularity", "row"),
+      LanceNamedArgument("train", java.lang.Boolean.TRUE),
+      LanceNamedArgument("num_segments", java.lang.Integer.valueOf(2)))
+
+    IndexUtils.validateFtsOptions(args)
+  }
+
+  @Test
+  def validateFtsOptions_unknownOptionListsCompleteSupportAndSdkEscapeHatch(): Unit = {
+    val error = assertThrows(
+      classOf[IllegalArgumentException],
+      () => IndexUtils.validateFtsOptions(Seq(LanceNamedArgument("analyser", "simple"))))
+
+    val message = error.getMessage
+    assertTrue(message.contains("Unknown option(s) for fts indexes: analyser"), message)
+    Seq(
+      "analyzer",
+      "lance_tokenizer",
+      "base_tokenizer",
+      "language",
+      "with_position",
+      "max_token_length",
+      "lower_case",
+      "stem",
+      "remove_stop_words",
+      "ascii_folding",
+      "min_ngram_length",
+      "max_ngram_length",
+      "prefix_only",
+      "block_size",
+      "split_identifiers",
+      "split_on_numerics",
+      "preserve_original",
+      "index_operators",
+      "memory_limit",
+      "num_workers",
+      "format_version",
+      "document_granularity",
+      "train",
+      "num_segments",
+      "custom_stop_words").foreach(option =>
+      assertTrue(message.contains(option), s"supported-option list is missing $option: $message"))
+    assertTrue(message.contains("Lance SDK"), message)
+  }
+
+  @Test
+  def validateFtsOptions_rejectsKnownSparkOnlyOptionsThatDoNotApply(): Unit = {
+    Seq("build_mode", "rows_per_range").foreach { option =>
+      val error = assertThrows(
+        classOf[IllegalArgumentException],
+        () => IndexUtils.validateFtsOptions(Seq(LanceNamedArgument(option, "range"))))
+      assertTrue(
+        error.getMessage.contains(s"$option is not supported for fts indexes"),
+        error.getMessage)
+      assertFalse(error.getMessage.contains("Unknown option"), error.getMessage)
+    }
+  }
+
+  @Test
+  def validateFtsOptions_customStopWordsPointsToSdk(): Unit = {
+    val error = assertThrows(
+      classOf[IllegalArgumentException],
+      () => IndexUtils.validateFtsOptions(Seq(LanceNamedArgument("custom_stop_words", "the"))))
+    assertTrue(error.getMessage.contains("custom_stop_words"), error.getMessage)
+    assertTrue(error.getMessage.contains("array"), error.getMessage)
+    assertTrue(error.getMessage.contains("Lance SDK"), error.getMessage)
+  }
+
   // ── buildIndexType ─────────────────────────────────────────────────────────
 
   @Test

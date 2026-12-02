@@ -274,7 +274,7 @@ ORDER BY query_id, _distance;
 | `nprobes` | Integer | 否 | Lance 决定 | 每个段探测的 IVF 列表数；提高可增加召回，也增加扫描量 |
 | `ef` | Integer | 否 | Lance 决定 | 图索引搜索参数；当前 SQL 建索引不创建图索引 |
 | `refine_factor` | Integer | 否 | Lance 决定 | 过取 `k × refine_factor` 个候选，用原始向量重排 |
-| `index` / `index_name` | String | 否 | manifest 中该列第一个向量索引 | 按名选择索引；仅分布式路径支持 |
+| `index` / `index_name` | String | 否 | 同列仅一个向量索引时隐式使用；多索引必须指定 | 按名选择索引；仅分布式路径支持，未指定时不会再按 manifest 顺序暗选 |
 | `query_parallelism` | Integer | 否 | 未设置；取值 `-1`/`0`/正整数 | 单查询内分区并行度：`-1` 使用 CPU 池，`0` 自动策略，正数限制并行度；仅分布式路径支持 |
 | `lower_bound` / `upper_bound` | Float | 否 | — | 距离边界；分布式路径不支持 |
 | `bypass_vector_index` | Boolean | 否 | `false` | 绕过向量索引，走精确 flat KNN |
@@ -298,7 +298,7 @@ SET spark.sql.lance.search.distributed.enabled=true;
 
 分布式路径为每个向量索引段创建一个搜索单元，并为每个未覆盖 fragment 创建 flat KNN 单元，最后全局归并。`bypass_vector_index=true` 只走 flat 单元；`fast_search=true` 只使用已索引单元，可能漏掉未索引数据。
 
-同一列上存在多个向量索引时，未指定 `index` 的查询选择 manifest 顺序中的第一个索引，而不是名字排序第一个。需要明确控制时，使用：
+同一列上存在多个向量索引时，未指定 `index` 的查询会在规划期失败并列出可用索引，不会按 manifest 顺序或名字顺序暗选。需要明确控制时，使用：
 
 ```sql
 SET spark.sql.lance.search.distributed.enabled=true;
@@ -313,7 +313,7 @@ FROM VECTOR_SEARCH(
 ORDER BY _distance;
 ```
 
-`index` 只决定索引，不会静默回退到其他索引。名字不存在、索引度量与 `distance_type` 冲突、或同时给出的 `vector_column` 与索引列不一致，都会在规划期报错。未指定 `index` 时，如果显式 `distance_type` 与首个选中索引的度量冲突，连接器会忽略该索引并回退 flat，不会继续尝试同列的下一个索引；此时 `fast_search=true` 会直接报错。
+`index` 只决定索引，不会静默回退到其他索引。名字不存在、索引度量与 `distance_type` 冲突、或同时给出的 `vector_column` 与索引列不一致，都会在规划期报错。未指定 `index` 时，同列只能有一个向量索引；显式 `distance_type` 与它的度量冲突（或度量无法确认）会硬失败，不再回退 flat，`fast_search=true` 也会失败。`bypass_vector_index=true` 跳过索引选择与度量校验，仍可做精确 flat 扫描。namespace 非分布式路径无法按名选择索引，遇到多索引歧义时会提示开启 `spark.sql.lance.search.distributed.enabled` 并用 `index => '<name>'`。
 
 ### 4.8 向量索引维护
 
@@ -372,7 +372,7 @@ WITH (
 | `train` | Boolean | `true` | FTS 支持延迟注册空索引；随后用 `REFRESH INDEX` 或同名 `CREATE INDEX` 填充。`train=false` 不能与 `num_segments` 同用 |
 | `format_version` | Integer | 未设置；可选 `1`、`2`、`3` | 逐索引 FTS 格式版本；未设置时优先看环境变量，否则 text/block128 默认 v2，code 或 block256 默认 v3 |
 
-FTS 还支持一批直接透传给 native 的高级参数：`analyzer`（`text`/`code`）、`lance_tokenizer`（`text`/`json`）、`min_ngram_length`、`max_ngram_length`、`prefix_only`、`block_size`、`split_identifiers`、`split_on_numerics`、`preserve_original`、`index_operators`、`memory_limit`、`num_workers`、`document_granularity`。`custom_stop_words` 需要数组，当前 Spark SQL 常量语法无法表达，需使用 Lance SDK。连接器不会拒绝未知 FTS 选项，而 native 可能忽略未知字段，因此参数拼写错误可能静默回退默认值；修改分析器参数后应重建索引并验证命中集合。
+FTS 还支持一批直接透传给 native 的高级参数：`analyzer`（`text`/`code`）、`lance_tokenizer`（`text`/`json`）、`min_ngram_length`、`max_ngram_length`、`prefix_only`、`block_size`、`split_identifiers`、`split_on_numerics`、`preserve_original`、`index_operators`、`memory_limit`、`num_workers`、`document_granularity`。`custom_stop_words` 需要数组，当前 Spark SQL 常量语法无法表达，需使用 Lance SDK。`CREATE INDEX` 与 `REFRESH INDEX` 都会在规划期拒绝未知 FTS 选项，并在错误中列出支持项；`build_mode`、`rows_per_range` 对 FTS 无效，也会明确拒绝。修改分析器参数后应重建索引并验证命中集合。
 
 !!! warning "中文分词"
     `simple` 按 Unicode 字母数字切词，连续中文会成为一个 token，不做中文分词。需要中文分词时可评估 `icu`、`icu/split` 或 `jieba/*`；`icu` 系列有 CJK 词典分词和中文停用词测试，`jieba/*` 需要额外提供语言模型目录，仓库不打包。`language` 没有 `Chinese` 枚举，主要控制词干化和停用词，不要把它当作中文分词器。
@@ -684,7 +684,8 @@ lease 不会跨版本、凭证或 namespace 复用，也不会为 `latest` 缓�
 | 向量维度报错 | `ivf_rq` 要求维度是 8 的倍数 |
 | 带过滤的分布式向量查询报错 | 分布式只能 prefilter；显式设置 `prefilter=true`，或关闭分布式使用 namespace 后过滤语义 |
 | 指定 `index` 报错 | 按名选择只在分布式向量路径支持；开启 `spark.sql.lance.search.distributed.enabled` |
-| 查询结果与预期索引不一致 | 同列多索引时未指定 `index`；使用 `index => 'name'`，并确认度量匹配 |
+| 查询结果与预期索引不一致 | 同列多索引未指定 `index` 现在会在规划期报错；使用 `index => 'name'`，并确认度量匹配 |
+| `distance_type` 与索引度量冲突 | 两种执行路径都会硬失败；省略 `distance_type`、换用度量匹配的索引，或用 `bypass_vector_index=true` 走精确平扫 |
 | 短语查询失败 | 建索引时没有 `with_position=true`；重建 FTS 索引 |
 | 分布式 FTS 没生效 | 检查是否简单单列 `match`、无模糊/过滤/聚合、非 branch/tag、索引是否全覆盖 |
 | `REFRESH INDEX` 向量参数冲突 | 显式参数与原构建不同；去掉参数或保持一致，改参数请重建索引 |

@@ -22,6 +22,7 @@ import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, DataTypes, MapType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.lance.index.IndexCriteria
 import org.lance.ipc.FullTextQuery
 import org.lance.spark.{LanceDataset, LanceSparkReadOptions}
 import org.lance.spark.internal.DatasetLeaseSettings
@@ -528,7 +529,52 @@ object LanceSearchTableFunctions {
             "queryTable API cannot choose an index, so the server would pick it. Set " +
             "spark.sql.lance.search.distributed.enabled=true to search a named index.")
       }
+      validateNamespaceVectorSearch(query)
       searchRelation(functionName, schema, query, resolved)
+    }
+  }
+
+  /**
+   * The namespace API exposes neither index selection nor the index metric it chose. Validate the
+   * same single-index/metric contract on the driver before queryTable can silently pick an index or
+   * fall back to flat search. A bypassed search deliberately does not consult vector indexes.
+   */
+  private def validateNamespaceVectorSearch(query: LanceSearchQuery): Unit = {
+    if (java.lang.Boolean.TRUE.equals(query.getBypassVectorIndex)) {
+      return
+    }
+    val dataset = Utils
+      .openDatasetBuilder(query.getReadOptions)
+      .initialStorageOptions(query.getInitialStorageOptions)
+      .runtimeNamespace(query.getNamespaceImpl, query.getNamespaceProperties, query.getTableId)
+      .build()
+    try {
+      val indices = dataset.describeIndices(new IndexCriteria.Builder().build()).asScala.toSeq
+      val column = Option(query.getVectorColumn).filter(_.nonEmpty).getOrElse("vector")
+      val selected =
+        VectorIndexSelection.requireUnambiguousIndexOnColumn(
+          dataset,
+          indices.asJava,
+          column,
+          namespaceExecution = true)
+      if (selected.isPresent && query.getDistanceType != null) {
+        val index = selected.get()
+        val metric = VectorIndexSelection.resolveIndexMetric(dataset, index)
+        VectorIndexSelection.requireCompatibleMetric(
+          index,
+          query.getDistanceType,
+          metric,
+          fastSearch = java.lang.Boolean.TRUE.equals(query.getFastSearch))
+      }
+    } catch {
+      case e: IllegalArgumentException => throw e
+      case e: Exception =>
+        throw new IllegalStateException(
+          "Cannot validate vector index selection before namespace queryTable: " +
+            "index discovery failed",
+          e)
+    } finally {
+      dataset.close()
     }
   }
 

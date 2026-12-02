@@ -100,7 +100,7 @@ For the `fts` method (or its `inverted` alias), the following options are option
 | `with_position`    | Boolean | `false` | Record positions for phrase queries. Increases index size; not supported by `ngram`. |
 | `format_version`   | Integer | native default | FTS format version: `1`, `2`, or `3`. |
 
-Advanced native options include `analyzer`, `lance_tokenizer`, `min_ngram_length`, `max_ngram_length`, `prefix_only`, `block_size`, `split_identifiers`, `split_on_numerics`, `preserve_original`, `index_operators`, `memory_limit`, `num_workers`, and `document_granularity`. `custom_stop_words` requires an array and cannot be expressed by the current Spark SQL constant syntax. Unknown FTS option names are passed through and may be silently ignored by native code, so verify the resulting index after changing analyzer settings.
+Advanced native options include `analyzer`, `lance_tokenizer`, `min_ngram_length`, `max_ngram_length`, `prefix_only`, `block_size`, `split_identifiers`, `split_on_numerics`, `preserve_original`, `index_operators`, `memory_limit`, `num_workers`, and `document_granularity`. `custom_stop_words` requires an array and cannot be expressed by the current Spark SQL constant syntax; use the Lance SDK for it. `train` and `num_segments` are valid Spark build controls for FTS, while `build_mode` and `rows_per_range` are rejected. Unknown FTS option names fail during planning, before any build is scheduled, and the error lists every supported option.
 
 For advanced tokenizer configuration, refer to the [Lance FTS documentation](https://lance.org/format/table/index/scalar/fts/#tokenizers).
 

@@ -88,6 +88,9 @@ case class AddIndexExec(
 
     val readOptions = lanceDataset.readOptions()
     val indexType = IndexUtils.buildIndexType(method)
+    if (indexType == IndexType.INVERTED) {
+      IndexUtils.validateFtsOptions(args)
+    }
     val btreeBuildMode = IndexUtils.btreeBuildMode(indexType, args)
     val scalarSegmentIndexType = IndexUtils.scalarSegmentIndexType(method)
     val vectorSegmentIndexType = IndexUtils.vectorSegmentIndexType(method)
@@ -736,6 +739,68 @@ object IndexUtils extends Logging {
     methodToIndexTypes
       .get(method.toLowerCase(Locale.ROOT))
       .filter(vectorSegmentIndexTypes.contains)
+
+  /**
+   * Options accepted by `USING fts` / `USING inverted`. This is the complete set of parameters
+   * serialized by lance-core's `InvertedIndexParams.Builder`, plus the Spark build controls.
+   * `custom_stop_words` is listed because it is a native option, but Spark SQL's constant syntax
+   * cannot express its array value; callers must use the Lance SDK for it.
+   */
+  private val FtsOptions: Set[String] = Set(
+    "train",
+    "num_segments",
+    "analyzer",
+    "lance_tokenizer",
+    "base_tokenizer",
+    "language",
+    "with_position",
+    "max_token_length",
+    "lower_case",
+    "stem",
+    "remove_stop_words",
+    "custom_stop_words",
+    "ascii_folding",
+    "min_ngram_length",
+    "max_ngram_length",
+    "prefix_only",
+    "block_size",
+    "split_identifiers",
+    "split_on_numerics",
+    "preserve_original",
+    "index_operators",
+    "memory_limit",
+    "num_workers",
+    "format_version",
+    "document_granularity")
+
+  private val FtsUnsupportedSparkOptions: Set[String] = Set("build_mode", "rows_per_range")
+
+  private def ftsSupportedOptionsDescription: String =
+    FtsOptions.toSeq.sorted.mkString(", ") +
+      " (custom_stop_words is an array and requires the Lance SDK; Spark SQL WITH constants " +
+      "cannot express it)"
+
+  /** Rejects typos and non-FTS Spark controls before any index build is scheduled. */
+  def validateFtsOptions(args: Seq[LanceNamedArgument]): Unit = {
+    val names = args.map(_.name)
+    val unsupported = names.filter(FtsUnsupportedSparkOptions.contains).distinct.sorted
+    if (unsupported.nonEmpty) {
+      throw new IllegalArgumentException(
+        unsupported.map(name => s"$name is not supported for fts indexes").mkString("; ") +
+          s". Supported options: ${ftsSupportedOptionsDescription}")
+    }
+    val unknown = names.filterNot(FtsOptions.contains).distinct.sorted
+    if (unknown.nonEmpty) {
+      throw new IllegalArgumentException(
+        s"Unknown option(s) for fts indexes: ${unknown.mkString(", ")}. " +
+          s"Supported options: ${ftsSupportedOptionsDescription}")
+    }
+    if (names.contains("custom_stop_words")) {
+      throw new IllegalArgumentException(
+        "custom_stop_words is an array and cannot be expressed by Spark SQL WITH constants; " +
+          "use the Lance SDK to create the FTS index with custom stop words")
+    }
+  }
 
   /**
    * Options accepted by `USING ivf_rq`. `train` and `num_segments` are consumed by the Spark layer

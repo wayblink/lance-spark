@@ -237,6 +237,11 @@ case class RefreshIndexExec(
         }
       }
 
+    if (indexType == IndexType.INVERTED) {
+      // Validate before the no-op check as well: a fully covered index must not hide a typo.
+      IndexUtils.validateFtsOptions(args)
+    }
+
     val fieldIds = segments.head.fields()
     if (fieldIds == null || fieldIds.isEmpty) {
       throw new IllegalStateException(

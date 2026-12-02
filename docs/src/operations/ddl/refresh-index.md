@@ -38,6 +38,11 @@ Index method options — such as `rows_per_zone` for `zonemap` or the tokenizer 
 are accepted as well, and are applied to the segments this command builds. See
 [Index Method Options](#index-method-options) for when you need to pass them.
 
+FTS options use the same whitelist as [CREATE INDEX](./create-index.md#fts-inverted-options).
+Unknown names fail during planning even when the index already covers every fragment and the
+refresh would otherwise be a no-op. `custom_stop_words` requires an array and must be set through
+the Lance SDK rather than Spark SQL.
+
 ## Examples
 
 ### Refresh after appending data
@@ -170,7 +175,8 @@ changes performance characteristics rather than results.
 `fts` (or `inverted`) is the exception: a full-text index is read with one configuration for all of
 its segments, and a set that disagrees cannot be queried. `REFRESH INDEX` therefore compares what it
 built against the segments it would join and **fails without committing** when they differ, leaving
-the index exactly as it was.
+the index exactly as it was. Option names are validated before that comparison, so a typo cannot be
+hidden by a configuration mismatch or a no-op refresh.
 
 Re-run with the original options, or rebuild with [CREATE INDEX](./create-index.md), which replaces
 every segment and so has nothing to agree with. An `fts` index built by an older Lance version can

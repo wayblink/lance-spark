@@ -76,7 +76,7 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `offset` | Integer | No | Number of results to skip. Lance Spark requests `num_results + offset` rows from Lance before applying the offset. Not supported with a batch search. |
 | `version` | Long | No | Lance table version to search. |
 | `nprobes`, `ef` | Integer | No | Vector index search tuning parameters. Raise `nprobes` to probe more IVF partitions, which is what recovers recall lost to an approximate search. |
-| `index` or `index_name` | String | No | Name of the vector index to search. Distributed execution only; without it the first index on the column in manifest order is used. |
+| `index` or `index_name` | String | No | Name of the vector index to search. Required when the column has more than one vector index. Distributed execution only; the namespace path rejects it and explains how to enable distributed search. |
 | `refine_factor` | Integer | No | Over-fetch `num_results * refine_factor` candidates from the index, then re-score them against the original vectors and keep the best `num_results`. Improves accuracy for quantized indexes such as IVF_PQ, at the cost of reading the vectors back. |
 | `query_parallelism` | Integer | No | Partitions searched in parallel inside one query. `-1` uses the CPU pool size, `0` keeps the automatic policy (a single worker for IVF indexes), and a positive value caps the parallelism. Distributed execution only: enable `spark.sql.lance.search.distributed.enabled`, because the namespace `queryTable` request cannot carry it. |
 | `lower_bound`, `upper_bound` | Float | No | Distance bounds. |
@@ -226,16 +226,20 @@ in task-arrival order, and a batch would stop being repeatable.
 distributed execution: the namespace `queryTable` API has no index field, so with
 `spark.sql.lance.search.distributed.enabled=false` the option fails instead of being ignored.
 
-Without `index`, the connector keeps its previous behaviour: the first index on the vector column in
-manifest (creation) order, which is what lance-core itself searches. A named index also decides the
-search column, so `vector_column` can be omitted; when both are given they must agree, compared as
-field paths so an unquoted `my-vec` matches the quoted canonical form. An empty name is rejected, and
-`bypass_vector_index => true` still uses the named index to resolve the column even though it does
-not search that index.
+Without `index`, the selected column must have at most one vector index. Zero indexes keeps the
+flat-search behavior; one index is used implicitly; more than one fails during planning and lists
+the available names. On the namespace path the error also says to enable
+`spark.sql.lance.search.distributed.enabled` and pass `index => '<name>'`, because `queryTable`
+cannot make that choice. A named index decides the search column, so `vector_column` can be omitted;
+when both are given they must agree, compared as field paths so an unquoted `my-vec` matches the
+quoted canonical form. An empty name is rejected, and `bypass_vector_index => true` still uses a
+named index to resolve the column even though it does not search that index.
 
-An unknown name fails and lists the vector indexes the table has. A `distance_type` that contradicts
-the index metric also fails - a named index is never silently replaced by a flat scan, because that
-is how a query ends up measuring an index it did not ask for.
+An unknown name fails and lists the vector indexes the table has. An explicit `distance_type` must
+match the selected index metric on both execution paths. A mismatch, or a metric that cannot be
+verified, fails during planning instead of silently replacing the index with a flat scan;
+`fast_search => true` fails as well. `bypass_vector_index => true` skips index and metric validation
+and remains an exact flat search.
 
 ## Segment-local vector indexes
 

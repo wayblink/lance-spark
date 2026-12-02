@@ -26,8 +26,6 @@ import org.lance.spark.read.metric.LanceCustomMetrics;
 import org.lance.spark.utils.FieldPathUtils;
 import org.lance.spark.utils.Utils;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.metric.CustomMetric;
 import org.apache.spark.sql.connector.metric.CustomTaskMetric;
@@ -66,9 +64,6 @@ import java.util.UUID;
 public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   private static final long serialVersionUID = -917364523098172364L;
   private static final Logger LOG = LoggerFactory.getLogger(LanceDistributedSearchScan.class);
-  private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
-  private static final String VECTOR_INDEX_DETAILS = "lance.index.pb.VectorIndexDetails";
-  private static final String LEGACY_VECTOR_INDEX_DETAILS = "lance.index.VectorIndexDetails";
 
   /** Must stay the field namespace execution defaults to; see vector-search.md. */
   private static final String DEFAULT_VECTOR_COLUMN = "vector";
@@ -918,65 +913,20 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       }
     }
 
-    int columnFieldId;
-    try {
-      columnFieldId = FieldPathUtils.resolveField(dataset.getLanceSchema(), column).getId();
-    } catch (IllegalArgumentException e) {
-      throw new IllegalArgumentException(
-          "Cannot find vector column '" + column + "' in the Lance schema", e);
-    }
-
-    // A column can carry several vector indexes, so the choice has to match lance-core's - unless
-    // the user named one, in which case the name wins.
+    // A column can carry several vector indexes. Without an explicit name that is ambiguous,
+    // rather than an invitation to pick whichever index happens to come first.
     Optional<IndexDescription> selected =
         namedIndex != null
             ? Optional.of(namedIndex)
-            : firstIndexOnColumn(dataset, indices, columnFieldId, discoveryFailed);
+            : VectorIndexSelection.requireUnambiguousIndexOnColumn(dataset, indices, column, false);
     if (!selected.isPresent()) {
       return Optional.empty();
     }
     IndexDescription idx = selected.get();
 
-    String normalizedRequested = normalizeMetric(requestedMetric);
-    Optional<String> indexMetric = resolveIndexMetric(dataset, idx);
-    if (!indexMetricIsUsable(normalizedRequested, indexMetric)) {
-      if (namedIndex != null) {
-        // Naming an index is a promise about which index the query uses; a metric mismatch is a
-        // query error, not something to paper over by scanning flat.
-        throw new IllegalArgumentException(
-            "Cannot search vector index '"
-                + idx.getName()
-                + "' with distance_type '"
-                + normalizedRequested
-                + "': the index was built with '"
-                + indexMetric.orElse("an unreadable metric")
-                + "'. Omit distance_type to use the index metric, or query a matching index.");
-      }
-      if (indexMetric.isPresent()) {
-        LOG.warn(
-            "Ignoring vector index {} because query metric {} does not match index metric {}",
-            idx.getName(),
-            normalizedRequested,
-            indexMetric.get());
-      } else {
-        LOG.warn(
-            "Ignoring vector index {} because its metric could not be read from the index "
-                + "metadata, so it cannot be confirmed to match query metric {}",
-            idx.getName(),
-            normalizedRequested);
-      }
-      if (fastSearch) {
-        throw new IllegalArgumentException(
-            "fast_search cannot use vector index '"
-                + idx.getName()
-                + "' on column '"
-                + column
-                + "' with distance_type '"
-                + normalizedRequested
-                + "'");
-      }
-      return Optional.empty();
-    }
+    String normalizedRequested = LanceSearchQuery.canonicalizeDistanceType(requestedMetric);
+    Optional<String> indexMetric = VectorIndexSelection.resolveIndexMetric(dataset, idx);
+    VectorIndexSelection.requireCompatibleMetric(idx, normalizedRequested, indexMetric, fastSearch);
 
     List<VectorIndexSegment> segments = new ArrayList<>();
     for (Index segment : idx.getSegments()) {
@@ -989,126 +939,13 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     return Optional.of(new VectorIndexInfo(idx.getName(), segments, indexMetric));
   }
 
-  /**
-   * The first index keyed on the column in manifest order, which is what lance-core searches.
-   * {@code getIndexes()} is in that order; {@code describeIndices} is sorted by name, so it can
-   * supply the segments and metric but cannot make the choice.
-   */
-  private static Optional<IndexDescription> firstIndexOnColumn(
-      Dataset dataset,
-      List<IndexDescription> indices,
-      int columnFieldId,
-      boolean[] discoveryFailed) {
-    Map<String, IndexDescription> vectorIndexesByName = new HashMap<>();
-    for (IndexDescription idx : indices) {
-      if (isVectorIndex(idx)) {
-        vectorIndexesByName.put(idx.getName(), idx);
-      }
-    }
-    if (vectorIndexesByName.isEmpty()) {
-      return Optional.empty();
-    }
-    List<Index> manifestOrder;
-    try {
-      manifestOrder = dataset.getIndexes();
-    } catch (Exception e) {
-      discoveryFailed[0] = true;
-      LOG.warn("getIndexes failed, keeping the name-sorted order: {}", e.getMessage());
-      manifestOrder = Collections.emptyList();
-    }
-    for (Index segment : manifestOrder) {
-      if (segment.fields().isEmpty() || segment.fields().get(0) != columnFieldId) {
-        continue;
-      }
-      IndexDescription idx = vectorIndexesByName.get(segment.name());
-      if (idx != null) {
-        return Optional.of(idx);
-      }
-    }
-    // Nothing usable from getIndexes; fall back to the name-sorted order.
-    for (IndexDescription idx : indices) {
-      if (isVectorIndex(idx)
-          && !idx.getFieldIds().isEmpty()
-          && idx.getFieldIds().get(0) == columnFieldId) {
-        return Optional.of(idx);
-      }
-    }
-    return Optional.empty();
-  }
-
-  private static Optional<String> resolveIndexMetric(
-      Dataset dataset, IndexDescription description) {
-    String details = description.getDetailsJson();
-    if (details != null && !details.trim().isEmpty()) {
-      try {
-        JsonNode metric = JSON_MAPPER.readTree(details).get("metric_type");
-        if (metric != null && metric.isTextual()) {
-          String normalized = normalizeMetric(metric.asText());
-          if (normalized != null) {
-            return Optional.of(normalized);
-          }
-        }
-      } catch (Exception e) {
-        LOG.warn(
-            "Could not parse details for vector index {}: {}",
-            description.getName(),
-            e.getMessage());
-      }
-    }
-
-    try {
-      Set<String> metrics = indexMetricTypes(dataset.getIndexStatistics(description.getName()));
-      if (metrics.size() == 1) {
-        return Optional.of(metrics.iterator().next());
-      }
-    } catch (Exception e) {
-      LOG.warn(
-          "Could not read statistics for vector index {}: {}",
-          description.getName(),
-          e.getMessage());
-    }
-    return Optional.empty();
-  }
-
   static Set<String> indexMetricTypes(Map<String, Object> statistics) {
-    Set<String> metrics = new HashSet<>();
-    Object indices = statistics.get("indices");
-    if (!(indices instanceof Iterable)) {
-      return metrics;
-    }
-    for (Object item : (Iterable<?>) indices) {
-      if (!(item instanceof Map)) {
-        continue;
-      }
-      Object metric = ((Map<?, ?>) item).get("metric_type");
-      String normalized = metric == null ? null : normalizeMetric(String.valueOf(metric));
-      if (normalized != null) {
-        metrics.add(normalized);
-      }
-    }
-    return metrics;
+    return VectorIndexSelection.indexMetricTypes(statistics);
   }
 
-  private static String normalizeMetric(String metric) {
-    try {
-      return LanceSearchQuery.canonicalizeDistanceType(metric);
-    } catch (IllegalArgumentException e) {
-      return null;
-    }
-  }
-
-  /**
-   * Whether an index may answer a query asking for {@code requested}. An omitted metric accepts any
-   * index. A requested one needs a resolved, equal index metric: an unverified segment handed to
-   * {@code indexSegments(...)} makes lance-core fail the task rather than fall back, so losing the
-   * index is the safe direction. A mismatch never moves on to the next index, matching lance-core,
-   * where the metric only vetoes the index already chosen.
-   */
+  /** An explicit metric needs a resolved, equal index metric; omission accepts any index. */
   static boolean indexMetricIsUsable(String requested, Optional<String> indexMetric) {
-    if (requested == null) {
-      return true;
-    }
-    return indexMetric.isPresent() && requested.equals(indexMetric.get());
+    return VectorIndexSelection.indexMetricIsUsable(requested, indexMetric);
   }
 
   /**
@@ -1139,20 +976,11 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   }
 
   static boolean isVectorIndexTypeUrl(String typeUrl) {
-    if (typeUrl == null) {
-      return false;
-    }
-    int separator = typeUrl.lastIndexOf('/');
-    if (separator < 0 || separator == typeUrl.length() - 1) {
-      return false;
-    }
-    String detailsType = typeUrl.substring(separator + 1);
-    return VECTOR_INDEX_DETAILS.equalsIgnoreCase(detailsType)
-        || LEGACY_VECTOR_INDEX_DETAILS.equalsIgnoreCase(detailsType);
+    return VectorIndexSelection.isVectorIndexTypeUrl(typeUrl);
   }
 
   private static boolean isVectorIndex(IndexDescription idx) {
-    return isVectorIndexTypeUrl(idx.getTypeUrl());
+    return VectorIndexSelection.isVectorIndex(idx);
   }
 
   /** Lightweight view of a vector index for planning. */

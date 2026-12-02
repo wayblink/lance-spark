@@ -33,9 +33,11 @@ import java.util.Locale
  * so the threshold is stated per unit and the mode is explicit:
  *
  * <ul>
- *   <li>`off` - always fused. The default until the tradeoff is measured on a cluster.
- *   <li>`auto` - defer when one unit's estimated payload volume reaches the threshold. A payload
- *       column that cannot be fetched by row id makes it fall back to fused with a warning.
+ *   <li>`off` - always fused.
+ *   <li>`auto` - the default. Vector search defers when one unit's estimated payload volume
+ *       reaches the threshold; full-text search defers when `k` is inside its calibrated window.
+ *       A payload column that cannot be fetched by row id makes it fall back to fused with a
+ *       warning.
  *   <li>`force` - defer whenever the result carries a payload column, and fail if one of them
  *       cannot be fetched by row id instead of silently running the fused plan.
  * </ul>

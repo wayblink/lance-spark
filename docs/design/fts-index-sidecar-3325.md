@@ -1,6 +1,6 @@
 # FTS 索引侧车与缓存设计（对标 iceberg-index）
 
-状态：P1 按 query 侧车已实现（card/3325），P2 段级并行与位置调度已落地（card/3320），词表导出 v2 已实现（card/3327），查询优先使用索引构建期持久化的词表（card/3327，internal.5）。目标：表级 BM25 统计常驻 driver、段 payload 常驻 executor、任务按位置调度，把 100M 新 query 的规划成本从 ~100s 降到毫秒级，同时保持与 `queryTable` 全量扫描逐行等价。
+状态：P1 按 query 侧车已实现（card/3325），P2 段级并行与位置调度已落地（card/3320），词表导出 v2 已实现（card/3327），查询优先使用索引构建期持久化的词表（card/3327，internal.5），DDL 分段提交也写构建期词表（card/3332，internal.6），internal.7 增加段预载与缓存统计 API。目标：表级 BM25 统计常驻 driver、段 payload 常驻 executor、任务按位置调度，把 100M 新 query 的规划成本从 ~100s 降到毫秒级，同时保持与 `queryTable` 全量扫描逐行等价。
 
 ## 1. 问题
 
@@ -54,7 +54,7 @@ P1 依赖的上游接口已由 lance-fork 补齐（`7c8033b` 导出词表、`ec1
 词表有两个来源，优先用索引构建期已经持久化的那份，driver 自己的导出只作为回退：
 
 - **构建期表**（首选）：`_indices/<segment-uuid>/corpus_stats.tdf`，建索引时由 native 导出，旁边有 `corpus_stats.tdf.json` 记录它覆盖的段集合与 fingerprint。`Dataset.ftsCorpusStatsFile(column)` 只在该表仍描述当前 manifest 的段集合、且文件确实存在时返回 URI，索引重建、追加、合并或文件被删都返回 `null`，因此不会拿到过期表。命中时 driver 不 stat、不写、不删，直接把这个 URI 交给 `ftsCorpusStatisticsFromVocabulary`。这一路是 lance-fork `1788138`（构件 `14.0.3-internal.5`）新增的：建索引/`optimize_indices` 提交后导出，`Dataset.ftsCorpusStatsFile` 负责校验。
-- **driver 导出**（回退）：索引没有构建期表（旧格式索引、构建钩子失败、Spark DDL 路径提交的段）时才走。位置：`<dataset-root>/_lance_spark/fts_vocabulary/<column>/v<version>.tdf`，与 v1 同根、不同子目录，同样避开 `_indices/`。一个文件覆盖该版本所有 query，流程是：
+- **driver 导出**（回退）：索引没有构建期表（旧格式索引、构建钩子失败、非 FTS/非行粒度索引）时才走。位置：`<dataset-root>/_lance_spark/fts_vocabulary/<column>/v<version>.tdf`，与 v1 同根、不同子目录，同样避开 `_indices/`。一个文件覆盖该版本所有 query，流程是：
 
   1. 首次需要统计时调 `Dataset.writeFtsCorpusStats(column, path)` 导出排好序的 `(term, df)` 表（LANCETDF v2，footer 带 `num_docs`/`total_tokens`），返回 summary JSON（`column`、`num_docs`、`total_tokens`、`terms`、`bytes`、`fingerprint`）。
   2. 之后每条 query 调 `Dataset.ftsCorpusStatisticsFromVocabulary(column, queryText, path)`：索引 analyzer 分词去重 → 按词二分点查 df → 用文件 footer 的 totals 构造与 `MemBM25Scorer` 一致的 scorer JSON。100M 上这把“一次原生全段统计（~55s）”换成一次毫秒级点查。
@@ -68,7 +68,7 @@ P1 依赖的上游接口已由 lance-fork 补齐（`7c8033b` 导出词表、`ec1
 - 配置：`spark.sql.lance.search.fts.stats.sidecar.enabled`（默认 true，控制 v1+v2 与 `_lance_spark/` 读写）、`spark.sql.lance.search.fts.stats.vocabulary.enabled`（默认 true，单独关 v2 用于回退对比）。
 - 计数与日志：`FtsVocabularySidecar.stats()` 暴露 `exportAttempts` / `exports` / `exportFailures` / `hits` / `misses` / `fallbacks` / `builtHits` / `builtMisses`。`builtHits` 只在一个版本首次采用构建期表时 +1（缓存命中不重复计数），`builtMisses` 表示该版本没有可用构建期表、回退到 driver 导出。采用时打 DEBUG `Adopted the build-time ... table`，导出路径沿用原有告警；测试经 `FtsStatsTestSupport.snapshot()` 读 `vocabularyBuiltHits` / `vocabularyBuiltMisses`，断言“构建期表命中时 `nativeLoads == 0` 且 `vocabularyExports == 0`”。
 - 边界与风险：导出文件大小随词表增长（100M 文本远大于小表；导出过程在 driver 本地临时盘 spill，空间约等于输出大小）；旧版本 `.tdf` 目前不主动清理，按文件名版本累积；对象存储路径沿用 dataset URI（`s3://` 由 Rust 侧解析），存在性检查/删除经 Hadoop FS（`s3`→`s3a`），与 v1 一样依赖 Hadoop `s3a` 配置；只读表首次规划记一次 WARN 后固定走回退路径。
-- 构建期表的覆盖面：只有 native `Dataset.createIndex`（以及 `optimize_indices` 的追加/合并）会在提交后写这份表。Spark SQL 的 `ALTER TABLE ... CREATE INDEX ... USING fts` 走 `AddIndexExec` 的分布式段构建 + `commitExistingIndexSegments`，该提交路径没有构建钩子，所以 DDL 建出来的索引仍然只有 driver 导出可用（功能不受影响，只是少省一次导出）。要对 DDL 索引也省掉这次导出，需要让 native 在 `commit_existing_index_segments` 之后补同样的导出，并重出 native 构件。
+- 构建期表的覆盖面：native `Dataset.createIndex`、`optimize_indices` 的追加/合并，以及 Spark SQL 的 `ALTER TABLE ... CREATE INDEX ... USING fts`（`AddIndexExec` 的分布式段构建后走 `commit_existing_index_segments`）都会在提交成功后写这份表（`14.0.3-internal.6` 起；三条路径共用 `Dataset::maybe_persist_fts_corpus_stats`，失败只 WARN、查询回退 driver 导出）。不写表的情形：非 FTS 索引提交、list-element 粒度的 FTS 索引（语料统计按行文档计）、提交失败、以及本次提交的段覆盖不完整（RefreshIndex 的增量场景）。
 - 进程内已采用构建期表后文件被外部删除：缓存决定不会重新探测，当前缓存的路径点查失败 → 计一次 fallback 并回退原生打分，下一次规划标记 built 不可用、改走 driver 导出。实测路径见 `aDeletedBuildTimeVocabularyIsExportedLazily`（删文件发生在首次判定之前）与单测 `aBrokenBuildTimeTableIsNotRemovedAndIsSkippedAfterwards`（判定之后）。
 
 ## 4. 语义

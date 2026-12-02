@@ -47,16 +47,17 @@ import java.util.Locale
  *
  * <p>Only an otherwise-deferrable plan is rewritten: one match query over one column, no pushed
  * filter (a filter on a payload column cannot be applied before the ranking, because that column
- * is not read yet), and no branch or tag. Every other shape keeps the fused plan, which is why
- * this rule is inert unless `spark.sql.lance.search.payload.deferral.mode` opts in.
+ * is not read yet), and no branch or tag. Every other shape keeps the fused plan. The rule is
+ * active by default because `spark.sql.lance.search.payload.deferral.mode` defaults to `auto`;
+ * setting it to `off` restores the previous fused-only behavior.
  */
 class LanceMatchPayloadDeferralRule extends Rule[LogicalPlan] {
 
   private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
 
   override def apply(plan: LogicalPlan): LogicalPlan = activeSession match {
-    // The default is off: a session that did not opt in must plan exactly as before, without even
-    // walking the plan, and every Spark version must stay on the fused path.
+    // Auto is the default, so the rule walks the plan unless the session explicitly disabled
+    // deferral. Every Spark version must stay correct on both paths.
     case Some(spark) if LancePayloadDeferral.mode(spark) != "off" =>
       plan.transformDown {
         case limit: GlobalLimit => defer(limit, spark).getOrElse(limit)

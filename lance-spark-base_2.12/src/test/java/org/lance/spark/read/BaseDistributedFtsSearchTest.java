@@ -1136,15 +1136,25 @@ public abstract class BaseDistributedFtsSearchTest {
 
       List<Row> first = spark.sql(firstQuery).collectAsList();
       FtsStatsTestSupport.Snapshot afterFirst = FtsStatsTestSupport.snapshot();
-      assertEquals(1, afterFirst.vocabularyExports, "the first plan exports the vocabulary once");
-      assertTrue(hasVocabularyExport(table), "the export must be written under _lance_spark");
+      // The first plan must answer from something already on disk: a corpus table written when the
+      // index was built (14.0.3-internal.6 and later, for createIndex, optimize and the DDL
+      // commit), or the driver export the connector writes itself when there is none.
+      assertTrue(
+          afterFirst.vocabularyBuiltHits + afterFirst.vocabularyExports >= 1,
+          "the first plan answers from a built-time table or exports the vocabulary once");
+      assertEquals(0, afterFirst.nativeLoads, "the first plan must not scan native statistics");
+      if (afterFirst.vocabularyBuiltHits == 0) {
+        assertTrue(hasVocabularyExport(table), "without a built-time table the export is written");
+      }
 
       // A different query text cannot come from the in-process cache: it must be answered by the
       // exported vocabulary, without another native statistics scan.
       List<Row> second = spark.sql(secondQuery).collectAsList();
       FtsStatsTestSupport.Snapshot afterSecond = FtsStatsTestSupport.snapshot();
-      assertEquals(0, afterSecond.nativeLoads, "a new query reads the exported vocabulary");
-      assertTrue(afterSecond.vocabularyHits >= 2, "both queries are answered from the vocabulary");
+      assertEquals(0, afterSecond.nativeLoads, "a new query reads the persisted vocabulary");
+      assertTrue(
+          afterSecond.vocabularyHits + afterSecond.vocabularyBuiltHits >= 2,
+          "both queries are answered from a persisted vocabulary");
 
       assertScoresMatch(baselineFirst, first);
       assertScoresMatch(baselineSecond, second);
@@ -1271,6 +1281,64 @@ public abstract class BaseDistributedFtsSearchTest {
       assertEquals(1, afterSecond.vocabularyBuiltHits, "the table is resolved once per version");
       assertEquals(0, afterSecond.vocabularyExports, "nothing is exported");
       assertTrue(afterSecond.vocabularyHits >= 2, "both queries are answered from the table");
+
+      assertScoresMatch(baselineFirst, first);
+      assertScoresMatch(baselineSecond, second);
+    } finally {
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void theDdlBuildTimeVocabularyAnswersQueriesWithoutAnExport() throws IOException {
+    String table = "dist_fts_ddl_built_vocabulary";
+    createTextTableRows(table);
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
+
+    try (Dataset dataset =
+        Utils.openDatasetBuilder(LanceSparkReadOptions.from(locationOf(table))).build()) {
+      assertNotNull(
+          dataset.ftsCorpusStatsFile("body"),
+          "the DDL segment commit must persist the corpus vocabulary in the index directory");
+    }
+    assertEquals(1, builtVocabularyTables(table).size(), "one build-time table is persisted");
+
+    String firstQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+    String secondQuery =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'gamma delta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    List<Row> baselineFirst = spark.sql(firstQuery).collectAsList();
+    List<Row> baselineSecond = spark.sql(secondQuery).collectAsList();
+
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.SIDECAR_ENABLED_CONF, "true");
+      spark.conf().set(DistributedFtsSettings.VOCABULARY_ENABLED_CONF, "true");
+      FtsStatsTestSupport.reset();
+
+      List<Row> first = spark.sql(firstQuery).collectAsList();
+      FtsStatsTestSupport.Snapshot afterFirst = FtsStatsTestSupport.snapshot();
+      assertEquals(1, afterFirst.vocabularyBuiltHits, "the DDL-built table is used");
+      assertEquals(0, afterFirst.vocabularyExports, "the DDL-built table needs no export");
+      assertEquals(0, afterFirst.nativeLoads, "the first query does not scan native statistics");
+
+      List<Row> second = spark.sql(secondQuery).collectAsList();
+      FtsStatsTestSupport.Snapshot afterSecond = FtsStatsTestSupport.snapshot();
+      assertEquals(1, afterSecond.vocabularyBuiltHits, "the table is resolved once per version");
+      assertEquals(0, afterSecond.vocabularyExports, "a new query still needs no export");
+      assertEquals(0, afterSecond.nativeLoads, "a new query reads the persisted vocabulary");
 
       assertScoresMatch(baselineFirst, first);
       assertScoresMatch(baselineSecond, second);
@@ -2091,7 +2159,7 @@ public abstract class BaseDistributedFtsSearchTest {
   /**
    * Builds the FTS index through the native {@code Dataset.createIndex} path, which persists the
    * corpus term table inside the index directory. The Spark DDL path commits pre-built segments
-   * instead, so it does not run that build-time hook and keeps using the driver-side export.
+   * through {@code commitExistingIndexSegments}; internal.6 and later persist the same table there.
    */
   private static void buildFtsIndexNatively(String table) {
     String location = locationOf(table);

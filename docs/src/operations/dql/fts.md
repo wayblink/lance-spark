@@ -194,17 +194,19 @@ cost, so both are paid once per executor rather than once per task:
   Affinity off, or no executor visible at planning time, leaves no host to group by, and the
   segment-per-task plan stays; grouping never drops a segment.
 
-Planning costs are cached per dataset version on the driver: the segment coverage and the corpus
-statistics for a given query text are read or computed once per version.
+Planning caches the segment coverage per dataset version on the driver. Corpus vocabulary is
+persisted when the FTS index is built, under
+`<dataset-root>/_indices/<anchor-segment>/corpus_stats.tdf`, by native `createIndex`,
+`optimize_indices`, and the Spark DDL segment-commit path. The driver validates that the table
+still covers the current segment set and uses term-to-document-frequency lookups for each query,
+so a new query text does not need another native statistics pass.
 
-Once the statistics have been computed, the driver persists them next to the dataset under
-`<dataset-root>/_lance_spark/fts_stats/`, so a later driver or a restarted job serving the same
-query text at the same version reads them back instead of scanning the index dictionaries again.
-The entry is keyed by the dataset version, the query text and a fingerprint of the index segments;
-a new commit or an index rebuild invalidates it, and a missing, read-only or unsupported location
-falls back to the in-memory computation. A query text that was never computed still needs one
-native statistics pass. Set `spark.sql.lance.search.fts.stats.sidecar.enabled=false` to disable the
-persistence entirely.
+Older indexes that predate this build-time table, or whose table is missing or invalid, fall back
+to a one-time driver export under `<dataset-root>/_lance_spark/fts_vocabulary/`. A later driver or
+restarted job serving the same version reuses that export. The older per-query statistics cache
+remains under `<dataset-root>/_lance_spark/fts_stats/`. Set
+`spark.sql.lance.search.fts.stats.vocabulary.enabled=false` to disable the vocabulary path, or
+`spark.sql.lance.search.fts.stats.sidecar.enabled=false` to disable the connector-side persistence.
 
 ### Deferring the payload read
 

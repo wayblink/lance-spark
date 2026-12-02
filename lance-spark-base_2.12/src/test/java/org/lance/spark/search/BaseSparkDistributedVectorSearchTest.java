@@ -197,7 +197,7 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
-  void distanceBoundsAreRejectedByDistributedSearch() {
+  void distanceBoundsFallbackToNamespaceWhenDistributed() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),
         "Spark 3.4 table-valued functions do not support named arguments");
@@ -215,15 +215,13 @@ public abstract class BaseSparkDistributedVectorSearchTest {
     assertEquals(4.0f, rows.get(0).getFloat(1), 1e-4f);
 
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
-    Exception error = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
-    assertTrue(
-        rootMessage(error)
-            .contains("Distributed VECTOR_SEARCH does not support lower_bound or upper_bound"),
-        rootMessage(error));
+    Dataset<Row> fallback = spark.sql(sql);
+    assertEquals(rows, fallback.collectAsList(), "bounds fallback must preserve namespace results");
+    assertTrue(fallback.queryExecution().executedPlan().toString().contains("fallback"));
   }
 
   @Test
-  void queryParallelismRequiresDistributedExecution() {
+  void queryParallelismIsOnlyAHintOnNamespaceExecution() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),
         "Spark 3.4 table-valued functions do not support named arguments");
@@ -234,14 +232,11 @@ public abstract class BaseSparkDistributedVectorSearchTest {
             + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 5, query_parallelism => 2)";
 
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
-    Exception namespaceError = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
-    assertTrue(
-        rootMessage(namespaceError)
-            .contains("query_parallelism is only supported by distributed VECTOR_SEARCH"),
-        rootMessage(namespaceError));
+    List<Row> namespaceRows = spark.sql(sql).collectAsList();
+    assertEquals(5, namespaceRows.size(), "a performance hint must not prevent a namespace query");
 
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
-    assertEquals(5, spark.sql(sql).collectAsList().size());
+    assertEquals(namespaceRows, spark.sql(sql).collectAsList());
   }
 
   @Test
@@ -270,7 +265,7 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
-  void aFilterRequiresAnExplicitPrefilterChoice() {
+  void aPostfilterFallsBackWithoutChangingItsMeaning() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),
         "Spark 3.4 table-valued functions do not support named arguments");
@@ -289,12 +284,12 @@ public abstract class BaseSparkDistributedVectorSearchTest {
         spark.sql(filtered + ")").collectAsList().size(),
         "namespace execution post-filters the top k");
 
-    // Silently prefiltering instead would return id 4 here, so the query is rejected until the
-    // user says which semantics they want.
+    // A prefilter would return id 4. Keep the namespace postfilter contract instead.
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
-    Exception error =
-        assertThrows(Exception.class, () -> spark.sql(filtered + ")").collectAsList());
-    assertTrue(rootMessage(error).contains("requires prefilter=true"), rootMessage(error));
+    assertTrue(spark.sql(filtered + ")").collectAsList().isEmpty());
+    assertTrue(spark.sql(filtered + ", prefilter => false)").collectAsList().isEmpty());
+    String fallbackPlan = spark.sql(filtered + ")").queryExecution().executedPlan().toString();
+    assertTrue(fallbackPlan.contains("fallback"), fallbackPlan);
 
     List<Row> prefiltered = spark.sql(filtered + ", prefilter => true)").collectAsList();
     assertEquals(1, prefiltered.size(), "prefilter=true yields the true filtered top k");

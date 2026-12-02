@@ -26,16 +26,23 @@ public class LanceSearchTable implements SupportsRead {
   private final String name;
   private final StructType schema;
   private final LanceSearchQuery query;
+  private final String fallbackReason;
 
   public LanceSearchTable(String name, StructType schema, LanceSearchQuery query) {
+    this(name, schema, query, null);
+  }
+
+  public LanceSearchTable(
+      String name, StructType schema, LanceSearchQuery query, String fallbackReason) {
     this.name = name;
     this.schema = schema;
     this.query = query;
+    this.fallbackReason = fallbackReason;
   }
 
   @Override
   public ScanBuilder newScanBuilder(CaseInsensitiveStringMap options) {
-    return new LanceSearchScanBuilder(schema, query);
+    return new LanceSearchScanBuilder(schema, query, fallbackReason);
   }
 
   @Override

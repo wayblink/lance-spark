@@ -24,7 +24,7 @@ import org.apache.spark.sql.types.{ArrayType, DataTypes, MapType, StructField, S
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.lance.index.IndexCriteria
 import org.lance.ipc.FullTextQuery
-import org.lance.spark.{LanceDataset, LanceSparkReadOptions}
+import org.lance.spark.{LanceDataset, LanceRuntime, LanceSparkReadOptions}
 import org.lance.spark.internal.DatasetLeaseSettings
 import org.lance.spark.search.LanceSearchQuery.SearchType
 import org.lance.spark.utils.{FullTextQueryUtils, Utils}
@@ -509,9 +509,22 @@ object LanceSearchTableFunctions {
       schema: StructType,
       query: LanceSearchQuery,
       resolved: ResolvedLanceTable): LogicalPlan = {
-    if (shouldUseDistributed(query)) {
+    val fallbackReason = distributedFallbackReason(query)
+    if (distributedSearchEnabled && fallbackReason.isEmpty) {
       distributedRelation(functionName, schema, query, resolved)
     } else {
+      if (fallbackReason.isDefined &&
+        (query.isBatch || Option(query.getIndexName).exists(_.nonEmpty))) {
+        throw new IllegalArgumentException(
+          s"$functionName cannot fall back to namespace execution: ${fallbackReason.get}. " +
+            "The namespace API cannot preserve a batch's query_id or a named index. " +
+            "This query needs distributed post-filter/distance-bound support.")
+      }
+      if (fallbackReason.isDefined && !LanceRuntime.supportsQueryTable(query.getNamespaceImpl)) {
+        throw new IllegalArgumentException(
+          s"$functionName cannot preserve this query through the namespace: ${fallbackReason.get}. " +
+            "The configured namespace does not implement queryTable.")
+      }
       if (query.isBatch) {
         throw new IllegalArgumentException(
           s"$functionName with a batch of queries requires distributed search: the namespace " +
@@ -529,8 +542,14 @@ object LanceSearchTableFunctions {
             "queryTable API cannot choose an index, so the server would pick it. Set " +
             "spark.sql.lance.search.distributed.enabled=true to search a named index.")
       }
+      fallbackReason.foreach(reason =>
+        logger.warn(s"$functionName uses namespace fallback: $reason"))
+      if (query.getQueryParallelism != null) {
+        logger.warn(
+          "Ignoring query_parallelism on namespace VECTOR_SEARCH; it is a performance hint only")
+      }
       validateNamespaceVectorSearch(query)
-      searchRelation(functionName, schema, query, resolved)
+      searchRelation(functionName, schema, query, resolved, fallbackReason)
     }
   }
 
@@ -583,9 +602,10 @@ object LanceSearchTableFunctions {
       functionName: String,
       schema: StructType,
       query: LanceSearchQuery,
-      resolved: ResolvedLanceTable): LogicalPlan =
+      resolved: ResolvedLanceTable,
+      fallbackReason: Option[String] = None): LogicalPlan =
     DataSourceV2Relation.create(
-      new LanceSearchTable(functionName, schema, query),
+      new LanceSearchTable(functionName, schema, query, fallbackReason.orNull),
       Some(resolved.catalog),
       Some(resolved.identifier),
       CaseInsensitiveStringMap.empty())
@@ -855,41 +875,25 @@ object LanceSearchTableFunctions {
     Filter(LessThanOrEqual(rankColumn, Literal(k)), ranking)
   }
 
-  private def shouldUseDistributed(query: LanceSearchQuery): Boolean = {
-    val spark = SparkSession.active
-    // Not String.toBoolean: it throws on anything but "true"/"false", and this runs for every
-    // VECTOR_SEARCH.
-    val enabled = java.lang.Boolean.parseBoolean(
-      spark.conf.get("spark.sql.lance.search.distributed.enabled", "false"))
-    if (!enabled) {
-      if (query.getQueryParallelism != null) {
-        throw new IllegalArgumentException(
-          "query_parallelism is only supported by distributed VECTOR_SEARCH; enable " +
-            "spark.sql.lance.search.distributed.enabled")
-      }
-      return false
+  private def distributedSearchEnabled: Boolean =
+    java.lang.Boolean.parseBoolean(
+      SparkSession.active.conf.get("spark.sql.lance.search.distributed.enabled", "false"))
+
+  /** A performance preference must not change a query's filter or distance-bound semantics. */
+  private def distributedFallbackReason(query: LanceSearchQuery): Option[String] = {
+    if (!distributedSearchEnabled) {
+      return None
     }
-    // A distributed plan can only prefilter, while namespace execution defaults to post-filtering
-    // the top k, which returns a different set of rows. Make the user pick.
     val hasFilter = query.getFilter != null && !query.getFilter.isEmpty
     if (hasFilter && java.lang.Boolean.TRUE != query.getPrefilter) {
-      throw new IllegalArgumentException(
-        "Distributed VECTOR_SEARCH with a filter requires prefilter=true, which returns the true " +
-          "filtered top k; disable spark.sql.lance.search.distributed.enabled to keep namespace " +
-          "post-filter semantics, where the filter is applied after the top k is chosen")
+      Some("post-filtering the global top-k is not supported by the distributed scan")
+    } else if (java.lang.Boolean.FALSE == query.getPrefilter) {
+      Some("prefilter=false is not supported by the distributed scan")
+    } else if (query.getLowerBound != null || query.getUpperBound != null) {
+      Some("lower_bound/upper_bound are not supported by the distributed Java scanner")
+    } else {
+      None
     }
-    if (java.lang.Boolean.FALSE == query.getPrefilter) {
-      throw new IllegalArgumentException(
-        "Distributed VECTOR_SEARCH does not support prefilter=false; disable " +
-          "spark.sql.lance.search.distributed.enabled to use namespace execution")
-    }
-    // lance-core's Java scanner cannot apply distance bounds yet.
-    if (query.getLowerBound != null || query.getUpperBound != null) {
-      throw new IllegalArgumentException(
-        "Distributed VECTOR_SEARCH does not support lower_bound or upper_bound; disable " +
-          "spark.sql.lance.search.distributed.enabled to use namespace execution")
-    }
-    true
   }
 
   private def hybridRelation(

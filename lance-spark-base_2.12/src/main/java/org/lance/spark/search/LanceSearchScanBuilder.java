@@ -25,11 +25,17 @@ public class LanceSearchScanBuilder implements SupportsPushDownRequiredColumns {
 
   private StructType schema;
   private LanceSearchQuery query;
+  private final String fallbackReason;
 
   public LanceSearchScanBuilder(StructType schema, LanceSearchQuery query) {
+    this(schema, query, null);
+  }
+
+  public LanceSearchScanBuilder(StructType schema, LanceSearchQuery query, String fallbackReason) {
     this.fullSchema = schema;
     this.schema = schema;
     this.query = query;
+    this.fallbackReason = fallbackReason;
   }
 
   @Override
@@ -44,6 +50,6 @@ public class LanceSearchScanBuilder implements SupportsPushDownRequiredColumns {
 
   @Override
   public Scan build() {
-    return new LanceSearchScan(schema, query);
+    return new LanceSearchScan(schema, query, fallbackReason);
   }
 }

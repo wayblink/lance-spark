@@ -1,6 +1,8 @@
 # 检索 profile 配置收敛设计
 
-状态：设计稿，未实现；基线 `dev=f5c94f1`（card/3356 worktree）。当前代码没有 `spark.sql.lance.search.profile`，本文给出的 profile 名称、映射和校验规则都是提案。本文不声称任何性能收益；所有映射都要在实现后按固定 query/truth、数据快照、索引、资源和缓存口径重新验证。
+> **历史提案，不实施。** 2026-12-02 用户已否决引擎层 profile/preset，明确按“先降级、再补能力、最后收敛参数”的路线 A 推进。本文仅保留为历史设计与论证记录，不代表当前实现或后续方向；现行路线见 [检索自动规划与参数精简路线](search-automatic-planning-plan.md)。现有 `spark.sql.lance.search.fts.profile.enabled` 是 profiling/计时诊断开关，不属于被否决的 profile 预设，继续保留。
+
+状态：历史设计稿，未实现；原基线 `dev=f5c94f1`（card/3356 worktree）。当前代码没有 `spark.sql.lance.search.profile`，本文给出的 profile 名称、映射和校验规则均已被否决。本文不声称任何性能收益；其中涉及映射和收益的论述不能作为路线 A 的事实依据。
 
 ## 1. 结论与推荐
 

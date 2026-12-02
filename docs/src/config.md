@@ -165,9 +165,17 @@ therefore usually returns fewer rows. A filtered distributed search must say `pr
 explicitly; omitting `prefilter` or setting it to `false` fails during planning rather than
 silently changing what the filter means.
 
-`lower_bound` and `upper_bound` are not supported either, because lance-core's Java scanner cannot
-apply them yet. Disable `spark.sql.lance.search.distributed.enabled` to run any of these through
-the namespace.
+`lower_bound` and `upper_bound` are not supported by the current distributed connector path.
+Supporting them requires preserving lower-bound filtering, top-k/offset order, boundary
+inclusivity, NULL/filter interaction, and approximate candidate semantics; it is not merely a
+matter of forwarding two fields. Until then, disable
+`spark.sql.lance.search.distributed.enabled` to run bounded searches through the namespace.
+
+Search planning is capability-driven: there is no profile or preset entry point. The connector
+uses an optimized path only when it preserves query semantics; otherwise it selects a correct
+fallback or fails explicitly. Parameters that represent real recall, memory, credential-lifetime,
+or write-permission tradeoffs remain user-visible. `fts.profile.enabled` remains a diagnostic
+switch, not a profile preset.
 
 ### Batch query chunking
 
@@ -193,9 +201,9 @@ estimate's limits.
 | `spark.sql.lance.search.payload.deferral.chunk.rows` | `1024` | Row cap per deferred payload fetch request. A ~16 MiB payload budget computed from the dataset's real Arrow schema lowers it for wide rows, so a 2560-dimensional vector payload fetches far fewer rows per request. |
 | `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | Number of Spark tasks a single full-text query's deferred payload fetch splits into. The winners are split into contiguous rank slices, so the partitions concatenate back into ranking order; the count is bounded by the winner count. `0` keeps the single-task behaviour. The batch vector path keeps its request-sized split. Each task still issues `chunk.rows`-sized requests, so this changes parallelism without raising the per-request memory bound. |
 
-The deferred shape keeps the ranking contract identical: the same per-unit top-k candidates, the
-same `(distance, rowid)` tie-break, and the same `_distance` values. It only changes where the
-payload columns are read, and it verifies each fetched row id rather than trusting response order.
+For the same per-unit candidates, distance values, snapshot, and tie rules, the deferred shape
+keeps the ranking contract identical. It only changes where the payload columns are read, and it
+verifies each fetched row id rather than trusting response order.
 The text paths (`SEARCH` and `lance_match`) use the same switch and the same fetch: their
 candidates are the query's `k`, `_score` plays the role of `_distance`, and the fetch reads the
 payload columns of the global top-k instead of `segments x k` copies. They apply only to the

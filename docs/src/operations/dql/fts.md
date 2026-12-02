@@ -31,7 +31,7 @@ lance_match(column, query, 'key=value,...')
 |------------------|---------|---------|------------------|----------------------------------------------------------------|
 | `fuzziness`      | Integer | not set (auto) | ≥ 0       | Edit distance for fuzzy matching. When omitted, the engine determines fuzziness by token length. |
 | `operator`       | String  | `OR`    | `AND` or `OR`    | Whether all terms must match (`AND`) or any term (`OR`).       |
-| `boost`          | Float   | `1.0`   | any number       | Scoring multiplier (affects ranking, not row selection).        |
+| `boost`          | Float   | `1.0`   | finite, non-negative | Scoring multiplier (affects ranking, not row selection).        |
 | `prefix_length`  | Integer | `0`     | ≥ 0              | Number of leading characters that must match exactly for fuzzy. |
 | `max_expansions` | Integer | `50`    | ≥ 1              | Maximum fuzzy term expansions.                                 |
 
@@ -55,7 +55,7 @@ WHERE lance_match(body, 'spark', 'boost=2.0,prefix_length=2');
 Phrase search against a single FTS-indexed column. Returns rows where the query terms appear consecutively (or within a `slop` distance).
 
 !!! note
-    The FTS index must be built with `with_position = true` for phrase queries.
+    The FTS index must be built with `with_position = true` for phrase queries. The `ngram` tokenizer does not support position indexing.
 
 ```sql
 lance_match_phrase(column, query)
@@ -97,7 +97,7 @@ lance_multi_match(query, 'operator=AND|OR', col1, col2, ...)
 | 2        | options  | String | Optional. `'operator=AND'` or `'operator=OR'`. If omitted, default is OR. |
 | 2+       | columns  | String | Two or more column names, each with an FTS index.                        |
 
-When the second argument is a string literal containing `=` with a recognized option key, it is treated as an options string. Otherwise it is treated as the first column name.
+When the second argument is a string literal containing `=`, it is treated as an options string; unknown option keys then fail during planning. Otherwise it is treated as the first column name.
 
 **Examples:**
 
@@ -113,7 +113,7 @@ WHERE lance_multi_match('machine learning', 'operator=AND', title, body);
 
 ## Relevance Score (`_score`)
 
-The `_score` metadata column exposes the BM25 relevance score computed by the FTS index. It is available only when a full-text search predicate is active.
+The `_score` metadata column exposes the BM25 relevance score computed by the FTS index. It is available only when a full-text search query is active.
 
 ```sql
 -- Project _score alongside data columns
@@ -159,16 +159,17 @@ matches a whole-index scan.
 The distributed plan applies only when every condition holds; otherwise the query silently keeps
 the default path:
 
-- the predicate is `lance_match` with an explicit column and no `fuzziness`
+- the predicate is `lance_match` with an explicit column and `fuzziness` unset or `0`
 - the query has `ORDER BY _score DESC LIMIT k`, which bounds each task's local top-k
 - the FTS index covers every fragment of the table; a partial index fails planning instead of
   ranking fewer rows
-- no other filter is pushed down, no aggregation is requested, and the read is not on a branch or
-  tag
+- no pushed or residual filter is present, no aggregation is requested, and the read is not on a
+  branch or tag
 
-Scores and ordering are the same as the default path when scores do not tie. Tied scores are merged
-on `_score` alone, so which of the tied rows survives the global limit is not defined; keep the
-default path if that matters.
+Scores and ordering are the same as the default path when scores do not tie. The distributed merge
+orders tied scores on `_score` alone, so which tied row survives the global limit is not defined.
+Use `ORDER BY _score DESC, _rowid ASC` when a stable total order is required; that multi-key sort
+opts out of distributed top-k pushdown. Otherwise treat the tied boundary as unspecified.
 
 The segment-per-task shape turns the dataset open and the segment's index load into per-query fixed
 cost, so both are paid once per executor rather than once per task:

@@ -76,7 +76,7 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `offset` | Integer | No | Number of results to skip. Lance Spark requests `num_results + offset` rows from Lance before applying the offset. Not supported with a batch search. |
 | `version` | Long | No | Lance table version to search. |
 | `nprobes`, `ef` | Integer | No | Vector index search tuning parameters. Raise `nprobes` to probe more IVF partitions, which is what recovers recall lost to an approximate search. |
-| `index` | String | No | Name of the vector index to search. Distributed execution only; without it the first index on the column in manifest order is used. |
+| `index` or `index_name` | String | No | Name of the vector index to search. Distributed execution only; without it the first index on the column in manifest order is used. |
 | `refine_factor` | Integer | No | Over-fetch `num_results * refine_factor` candidates from the index, then re-score them against the original vectors and keep the best `num_results`. Improves accuracy for quantized indexes such as IVF_PQ, at the cost of reading the vectors back. |
 | `query_parallelism` | Integer | No | Partitions searched in parallel inside one query. `-1` uses the CPU pool size, `0` keeps the automatic policy (a single worker for IVF indexes), and a positive value caps the parallelism. Distributed execution only: enable `spark.sql.lance.search.distributed.enabled`, because the namespace `queryTable` request cannot carry it. |
 | `lower_bound`, `upper_bound` | Float | No | Distance bounds. |
@@ -318,7 +318,8 @@ through Spark's sort or exchange.
 | `force` | Defer whenever the result carries a payload column, and **fail** if one of them cannot be fetched by row id instead of quietly running the fused plan. |
 
 The switch is shared with the text paths and defaults to `auto` everywhere. For `VECTOR_SEARCH` the
-decision uses the byte threshold above; for `SEARCH(...)` and `WHERE lance_match(...)` it uses the
+decision uses the byte threshold above, except that a batch with more than one query keeps the fused
+plan under `auto`; use `force` to override. For `SEARCH(...)` and `WHERE lance_match(...)` it uses the
 calibrated `k` window instead. `off` is the one-switch rollback for every search path, and a
 `SEARCH` query's own `deferral` argument wins over the session value. See [deferring the payload
 read](fts.md#deferring-the-payload-read).

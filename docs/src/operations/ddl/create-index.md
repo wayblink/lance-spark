@@ -86,18 +86,21 @@ its partition count from the fragment count. Range width is not configurable.
 
 ### FTS / Inverted Options
 
-For the `fts` method (or its `inverted` alias), the following options are required:
+For the `fts` method (or its `inverted` alias), the following options are optional. Defaults are supplied by Lance native; the SQL layer passes the values through.
 
-| Option             | Type    | Description                                                    |
-|--------------------|---------|----------------------------------------------------------------|
-| `base_tokenizer`   | String  | Tokenizer type: "simple" (whitespace/punctuation) or "ngram".  |
-| `language`         | String  | Language for text processing (e.g., "English").                |
-| `max_token_length` | Integer | Maximum token length (e.g., 40).                               |
-| `lower_case`       | Boolean | Convert text to lowercase.                                     |
-| `stem`             | Boolean | Enable stemming to reduce words to root form.                  |
-| `remove_stop_words`| Boolean | Remove common stop words from index.                           |
-| `ascii_folding`    | Boolean | Normalize accented characters (e.g., 'é' to 'e').              |
-| `with_position`    | Boolean | Enable phrase queries. Increases index size.                   |
+| Option             | Type    | Default | Description |
+|--------------------|---------|---------|-------------|
+| `base_tokenizer`   | String  | `simple` | Tokenizer type, for example `simple`, `whitespace`, `raw`, `code`, `ngram`, `icu`, `icu/split`, `lindera/*`, or `jieba/*`. |
+| `language`         | String  | `English` | Language used for stemming and stop words. |
+| `max_token_length` | Integer | `40` | Maximum token length in UTF-8 bytes; tokens must be strictly shorter than this value. |
+| `lower_case`       | Boolean | `true` | Convert text to lowercase. |
+| `stem`             | Boolean | `true` | Enable stemming to reduce words to root form. |
+| `remove_stop_words`| Boolean | `true` | Remove common stop words from the index. |
+| `ascii_folding`    | Boolean | `true` | Normalize accented characters (for example, `é` to `e`). |
+| `with_position`    | Boolean | `false` | Record positions for phrase queries. Increases index size; not supported by `ngram`. |
+| `format_version`   | Integer | native default | FTS format version: `1`, `2`, or `3`. |
+
+Advanced native options include `analyzer`, `lance_tokenizer`, `min_ngram_length`, `max_ngram_length`, `prefix_only`, `block_size`, `split_identifiers`, `split_on_numerics`, `preserve_original`, `index_operators`, `memory_limit`, `num_workers`, and `document_granularity`. `custom_stop_words` requires an array and cannot be expressed by the current Spark SQL constant syntax. Unknown FTS option names are passed through and may be silently ignored by native code, so verify the resulting index after changing analyzer settings.
 
 For advanced tokenizer configuration, refer to the [Lance FTS documentation](https://lance.org/format/table/index/scalar/fts/#tokenizers).
 
@@ -106,7 +109,7 @@ For advanced tokenizer configuration, refer to the [Lance FTS documentation](htt
 
 ### FTS Format Version
 
-Lance FTS index format v2 is selected by the Lance runtime environment variable `LANCE_FTS_FORMAT_VERSION=2`. Configure it on both the Spark driver and executors before creating the index.
+The per-index SQL option is `format_version` (not `fts_version`) and accepts `1`, `2`, or `3`. When omitted, Lance uses `LANCE_FTS_FORMAT_VERSION` if present; otherwise it selects v3 for the code analyzer, `base_tokenizer = 'code'`, or `block_size = 256`, and v2 for other indexes. The runtime environment variable overrides the default on both the Spark driver and executors:
 
 === "spark-submit"
     ```bash
@@ -115,7 +118,7 @@ Lance FTS index format v2 is selected by the Lance runtime environment variable 
         ...
     ```
 
-Spark SQL currently does not expose a per-index `fts_version` option. Use `USING fts` (or `USING inverted`) with the normal FTS options shown above; Spark records the index details and version returned by Lance.
+Spark records the index details and version returned by Lance. Use the same format-related configuration when refreshing an existing index.
 
 ## Examples
 
@@ -229,7 +232,7 @@ Lance validates each method's column type and parameters during index creation.
 
 ### Vector Index (IVF + RaBitQ)
 
-Create a vector index on a fixed-size list of floats. The dimension must be a multiple of 8, which
+Create a vector index on a fixed-size list of floats or doubles. The dimension must be a multiple of 8, which
 is what RaBitQ packs its codes into:
 
 === "SQL"
@@ -245,7 +248,7 @@ is what RaBitQ packs its codes into:
 | Option           | Type    | Description                                                                                     |
 |------------------|---------|-------------------------------------------------------------------------------------------------|
 | `metric`         | String  | `l2` (default), `cosine`, or `dot`. Aliases are normalized to the canonical name.               |
-| `num_partitions` | Integer | IVF lists per segment. Defaults to `sqrt(rows per segment)`, capped at `4096`; explicit values are capped at `65536`. A task builds a `num_partitions × dimension` float centroid matrix, so very large values cost heap on executors. |
+| `num_partitions` | Integer | IVF lists per segment. Defaults to `sqrt(rows per segment)`, capped at `4096`; explicit values must be at most `65536` and larger values fail. A task builds a `num_partitions × dimension` float centroid matrix, so very large values cost heap on executors. |
 | `num_bits`       | Integer | RaBitQ bits per dimension, `1` to `8`. Default `4`.                                              |
 | `num_segments`   | Integer | Number of segments to build in parallel, clamped to the fragment count. Defaults to `min(fragment_count, spark.default.parallelism)`. |
 
@@ -324,6 +327,7 @@ Create an FTS index on a text column:
         remove_stop_words = false,
         ascii_folding = false,
         with_position = true,
+        format_version = 2,
         num_segments = 8
     );
     ```
@@ -359,7 +363,7 @@ to scanning the data until it is populated. There are two ways to populate it:
     ALTER TABLE lance.db.users OPTIMIZE INDEX idx_id;
     ```
 
-`train = false` is supported for all index methods. Because deferred index creation does not build
+`train = false` is supported for all scalar index methods. Because deferred index creation does not build
 index data, `num_segments` cannot be combined with `train = false` — pass it on the eager build
 that populates the index instead.
 

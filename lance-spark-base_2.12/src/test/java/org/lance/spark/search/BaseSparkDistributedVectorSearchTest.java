@@ -854,14 +854,16 @@ public abstract class BaseSparkDistributedVectorSearchTest {
 
       spark.conf().set("spark.sql.lance.search.batch.merge.mode", "spark");
       Dataset<Row> window = spark.sql(sql);
-      assertEquals(4, window.collectAsList().size(), "the switch must not change the answer");
+      assertEquals(4, window.collectAsList().size(), "the deprecated alias must keep the answer");
       List<String> windowNodes = operatorNamesOf(window.queryExecution().executedPlan());
       assertTrue(
-          windowNodes.contains("WindowExec"),
-          "merge.mode=spark must restore the window plan, plan: " + windowNodes);
-      assertFalse(
           windowNodes.contains("LanceBatchTopKExec"),
-          "merge.mode=spark must not merge, plan: " + windowNodes);
+          "merge.mode=spark must resolve to the bounded merge, plan: " + windowNodes);
+      assertFalse(windowNodes.contains("WindowExec"), "the deprecated alias must not restore a window");
+      assertFalse(
+          windowNodes.contains("WindowGroupLimitExec"),
+          "the deprecated alias must not restore a window group limit");
+      assertFalse(windowNodes.contains("SortExec"), "the bounded merge must not sort");
     } finally {
       spark.conf().set("spark.sql.lance.search.batch.merge.mode", "bounded");
     }

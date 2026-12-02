@@ -18,7 +18,7 @@ import org.apache.spark.sql.SparkSession;
 /** Reads the switches that control how full-text search is planned and cached. */
 public final class DistributedFtsSettings {
   public static final String ENABLED_CONF = "spark.sql.lance.search.fts.distributed.enabled";
-  public static final boolean DEFAULT_ENABLED = false;
+  public static final boolean DEFAULT_ENABLED = true;
 
   /**
    * Whether the driver may read and write the corpus statistics sidecar next to the dataset.
@@ -94,7 +94,11 @@ public final class DistributedFtsSettings {
 
   /** Whether a full-text query should run as one Spark task per FTS index segment. */
   public static boolean enabled() {
-    return booleanConf(ENABLED_CONF, DEFAULT_ENABLED);
+    try {
+      return booleanConf(ENABLED_CONF, DEFAULT_ENABLED);
+    } catch (RuntimeException e) {
+      return false;
+    }
   }
 
   /** Whether the corpus statistics may be persisted and reused through the sidecar. */

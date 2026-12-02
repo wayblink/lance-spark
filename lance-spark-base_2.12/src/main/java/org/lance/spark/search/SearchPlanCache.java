@@ -13,9 +13,14 @@
  */
 package org.lance.spark.search;
 
+import org.apache.spark.sql.SparkSession;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Driver-side cache of immutable, version-scoped search metadata: which fragments exist, which
@@ -40,6 +45,35 @@ public final class SearchPlanCache<V> {
   public static final String ENABLED_CONF = "spark.sql.lance.search.metadata.cache.enabled";
   public static final String ENTRIES_CONF = "spark.sql.lance.search.metadata.cache.entries";
   public static final int DEFAULT_ENTRIES = 8;
+  private static final Logger LOG = LoggerFactory.getLogger(SearchPlanCache.class);
+  private static final AtomicBoolean ENABLED_ALIAS_WARNED = new AtomicBoolean();
+
+  /** Resolve the cache bound from one session, with the old boolean as a compatibility alias. */
+  public static int effectiveEntries(SparkSession spark) {
+    if (spark == null) {
+      return 0;
+    }
+    String enabled = spark.conf().get(ENABLED_CONF, "true").trim();
+    if ("false".equalsIgnoreCase(enabled)) {
+      if (ENABLED_ALIAS_WARNED.compareAndSet(false, true)) {
+        LOG.warn(
+            "{} is deprecated; use {}=0 to disable the metadata cache",
+            ENABLED_CONF,
+            ENTRIES_CONF);
+      }
+      return 0;
+    }
+    if ("true".equalsIgnoreCase(enabled) == false && !enabled.isEmpty()) {
+      throw new IllegalArgumentException(
+          ENABLED_CONF + " must be true or false, but was '" + enabled + "'");
+    }
+    String configured = spark.conf().get(ENTRIES_CONF, String.valueOf(DEFAULT_ENTRIES)).trim();
+    try {
+      return Math.max(Integer.parseInt(configured), 0);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(ENTRIES_CONF + " must be a non-negative integer", e);
+    }
+  }
 
   /**
    * Identity of one planning result: the resolved dataset, the pinned version, and every request

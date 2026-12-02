@@ -795,12 +795,12 @@ public class LanceScanBuilder
     if (hasResidualPredicates) {
       return false;
     }
+    this.limit = Optional.of(limit);
     if (isDistributedFtsCandidate()) {
-      // The distributed FTS plan returns each segment's top-k and lets Spark keep the global
-      // Limit above the scan, so it must not claim the limit here.
+      // Keep Spark's global Limit above the distributed candidate scan; the namespace fallback
+      // still needs the caller's limit when this candidate later turns out to be ineligible.
       return false;
     }
-    this.limit = Optional.of(limit);
     return true;
   }
 

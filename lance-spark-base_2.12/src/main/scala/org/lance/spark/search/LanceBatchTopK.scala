@@ -63,6 +63,7 @@ case class LanceBatchTopK(
 
 object LanceBatchTopK {
   private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
+  private val sparkAliasWarned = new java.util.concurrent.atomic.AtomicBoolean(false)
 
   /**
    * How a batch search ranks its queries: `bounded` merges with `k` rows of state per query,
@@ -80,19 +81,19 @@ object LanceBatchTopK {
     val configured =
       session.conf.getOption(MergeModeConf).map(_.trim.toLowerCase(Locale.ROOT)).getOrElse("")
     if (configured.isEmpty) {
-      return DefaultMergeMode == Bounded
+      return true
     }
     configured match {
       case Bounded => true
       case Spark =>
-        logger.info(
-          s"Batch VECTOR_SEARCH ranking uses Spark's window plan because $MergeModeConf=$Spark; " +
-            "a batch above spark.sql.optimizer.windowGroupLimitThreshold materializes every " +
-            "candidate")
-        false
+        if (sparkAliasWarned.compareAndSet(false, true)) {
+          logger.warn(
+            s"$MergeModeConf=$Spark is deprecated; using '$Bounded' bounded merge")
+        }
+        true
       case other =>
         throw new IllegalArgumentException(
-          s"$MergeModeConf must be '$Bounded' or '$Spark', but was '$other'")
+          s"$MergeModeConf must be '$Bounded' (or deprecated alias '$Spark'), but was '$other'")
     }
   }
 }

@@ -509,19 +509,11 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   private SearchPlanCache<PlanSnapshot> metadataCache() {
     int entries = 0;
     try {
-      SparkSession spark = SparkSession.active();
-      if (spark.conf().get(SearchPlanCache.ENABLED_CONF, "true").equalsIgnoreCase("true")) {
-        String configured =
-            spark
-                .conf()
-                .get(SearchPlanCache.ENTRIES_CONF, String.valueOf(SearchPlanCache.DEFAULT_ENTRIES))
-                .trim();
-        entries = Math.max(Integer.parseInt(configured), 0);
-      }
+      entries = SearchPlanCache.effectiveEntries(SparkSession.active());
     } catch (RuntimeException e) {
-      // No active session while planning would be a bug elsewhere; planning without the cache is
-      // still correct, so say so rather than failing the query.
-      LOG.debug("Lance search metadata cache disabled: no active session ({})", e.getMessage());
+      LOG.warn(
+          "Lance search metadata cache disabled: invalid cache configuration ({})",
+          e.getMessage());
     }
     METADATA_CACHE.configure(entries);
     return entries > 0 ? METADATA_CACHE : null;

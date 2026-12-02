@@ -947,28 +947,13 @@ object LanceSearchTableFunctions {
       Seq(
         SortOrder(columnOf(rel, DistanceMetricColumn), Ascending),
         SortOrder(columnOf(rel, RowIdColumn), Ascending))
-    if (LanceBatchTopK.isBounded(SparkSession.active)) {
-      return LanceBatchTopK(rel, k.intValue(), partitionSpec, orderSpec)
-    }
-    // A bare RowNumber inside Window is rejected by the analyzer; the window function has to carry
-    // its OVER clause the way the parser builds it.
-    val ranking =
-      Window(
-        Seq(
-          Alias(
-            WindowExpression(
-              RowNumber(),
-              WindowSpecDefinition(
-                partitionSpec,
-                orderSpec,
-                SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow))),
-            BatchRankColumn)()),
-        partitionSpec,
-        orderSpec,
-        rel)
+    LanceBatchTopK.isBounded(SparkSession.active)
+    LanceBatchTopK(
+      rel,
+      k.intValue(),
+      partitionSpec,
+      orderSpec)
 
-    val rankColumn = columnOf(ranking, BatchRankColumn)
-    Filter(LessThanOrEqual(rankColumn, Literal(k)), ranking)
   }
 
   /** Returns canonical top-level columns referenced by a Spark filter expression. */
@@ -1001,7 +986,7 @@ object LanceSearchTableFunctions {
 
   private def distributedSearchEnabled: Boolean =
     java.lang.Boolean.parseBoolean(
-      SparkSession.active.conf.get("spark.sql.lance.search.distributed.enabled", "false"))
+      SparkSession.active.conf.get("spark.sql.lance.search.distributed.enabled", "true"))
 
   /** A performance preference must not change a query's filter or distance-bound semantics. */
   private def distributedFallbackReason(

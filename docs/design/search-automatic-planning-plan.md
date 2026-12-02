@@ -1,6 +1,6 @@
 # 检索自动规划与参数精简路线
 
-状态：路线 A 已获用户批准；本文是 #3361 的设计收口。基线 `dev=0c6e9f7`。截至 2026-12-02，#3359 向量降级与 #3360 FTS 部分覆盖降级仍在独立 worktree 实施，尚未合入本文基线；#3362、#3363 被依赖阻塞。因此本文把“当前事实”“已批准设计”“后续能力”分开写，不把 planned fallback 写成已实现。
+状态：路线 A 已获用户批准。设计基线为 `dev=0c6e9f7`；2026-12-02 第一阶段 #3359/#3360 已完成实现与集成验证，#3361 文档已收口。第二阶段 #3362 待实施，第三阶段 #3363 依赖能力补齐。下文第 2 节保留实施前的问题与代码证据，第 4/5 节描述第一阶段合同，后续能力仍明确标为计划。
 
 用户已否决引擎层 profile/preset。本路线不新增 `spark.sql.lance.search.profile`，不新增 exact 会话开关，也不把 `fts.profile.enabled` 的 profiling/计时诊断能力当作被否决的 preset。
 
@@ -13,23 +13,23 @@
 | 卡片 | 阶段 | 状态（2026-12-02） | 责任 |
 |---|---|---|---|
 | #3358 | 伞卡 | doing | 跟踪“先降级、再补能力、最后收敛参数” |
-| #3359 | 第一阶段：向量降级与索引选择 | doing | postfilter/bounds 等单查询退 namespace；按 metric 唯一匹配；保留显式 index/fast_search 契约 |
-| #3360 | 第一阶段：FTS 部分覆盖降级 | doing | 部分覆盖退回正确非分布式路径；协调 auto deferral 与 snapshot；保留 force 边界 |
-| #3361 | 文档收口 | doing（本文） | 废弃 profile 稿、记录路线、修订 config/search-guide |
-| #3362 | 第二阶段：补齐分布式能力 | todo，blocked by #3359 | Spark 全局 postfilter 与 JNI 距离范围 |
+| #3359 | 第一阶段：向量降级与索引选择 | 已实现并验证 | postfilter/bounds 等单查询退 namespace；按 metric 唯一匹配；保留显式 index/fast_search 契约 |
+| #3360 | 第一阶段：FTS 部分覆盖降级 | 已实现并验证 | 部分覆盖退回正确非分布式路径；协调 auto deferral 与 snapshot；保留 force 边界 |
+| #3361 | 文档收口 | done | 废弃 profile 稿、记录路线、修订 config/search-guide |
+| #3362 | 第二阶段：补齐分布式能力 | todo | Spark 全局 postfilter 与 JNI 距离范围 |
 | #3363 | 第三阶段：参数收敛 | todo，blocked by #3359/#3360/#3362 | 建立参数读取点/资源/语义清单，再兼容弃用 |
 
 #3357 是邻会话的向量 payload 延迟取数优化，不属于本路线管理范围。其判据会从“字节阈值”转向 k/回表形状，因此 #3359、#3360 和后续集成不得把旧的 32 MiB 条件写成永久合同；必须兼容 #3357 最终落地的 deferral 条件，并保留 `off` 回滚与 `force` 的显式失败边界。
 
 本路线不授权 grouping A/B、10M/100M benchmark、镜像构建或长时构件任务；这些仍按用户规则另行请示。未批准的 grouping 实验不运行，也不在文档中预写收益。
 
-## 2. 当前事实与问题
+## 2. 实施前的事实与问题（基线 0c6e9f7）
 
 ### 2.1 向量路径
 
-当前 `dev=0c6e9f7` 的分布式 `VECTOR_SEARCH` 只支持 prefilter；带 filter 未显式 `prefilter=true`、`prefilter=false`、`lower_bound` 或 `upper_bound` 会在规划时失败（`lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LanceSearchTableFunctions.scala:858-892`）。`query_parallelism` 在分布式关闭时也会失败，尽管它本质上是性能提示。
+设计基线 `dev=0c6e9f7` 的分布式 `VECTOR_SEARCH` 只支持 prefilter；带 filter 未显式 `prefilter=true`、`prefilter=false`、`lower_bound` 或 `upper_bound` 会在规划时失败（`lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LanceSearchTableFunctions.scala:858-892`）。`query_parallelism` 在分布式关闭时也会失败，尽管它本质上是性能提示。
 
-索引选择方面，当前 `VectorIndexSelection` 对同列多索引且未命名的情况直接报歧义，避免按 manifest 顺序暗选（`lance-spark-base_2.12/src/main/java/org/lance/spark/search/VectorIndexSelection.java:61-110`）。需要区分两类边界：**显式 index 与显式 metric 冲突**会硬失败，不能用 flat 掩盖用户明确指定的索引合同（同文件 `174-210`）；**未指定 index、显式 metric 无匹配**则由 #3359 走精确 flat 降级。前者是永久语义冲突，后者是待实现的能力降级，不能混为一谈。
+索引选择方面，当前 `VectorIndexSelection` 对同列多索引且未命名的情况直接报歧义，避免按 manifest 顺序暗选（`lance-spark-base_2.12/src/main/java/org/lance/spark/search/VectorIndexSelection.java:61-110`）。需要区分两类边界：**显式 index 与显式 metric 冲突**会硬失败，不能用 flat 掩盖用户明确指定的索引合同（同文件 `174-210`）；**未指定 index、显式 metric 无匹配**则由 #3359 走精确 flat 降级。前者是永久语义冲突，后者已在第一阶段改为能力降级，不能混为一谈。
 
 批量查询必须走分布式，因为 namespace `queryTable` 没有 per-query attribution；显式 `index` 也只能由分布式路径 honor，namespace 无法按名选索引（`lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LanceSearchTableFunctions.scala:506-531`）。这两类不能伪造 fallback。
 
@@ -101,7 +101,7 @@
 
 - `auto`：fallback 后若没有段级计划或 pinned snapshot，应保持 fused/正确路径，不能因缺少 snapshot 再失败。
 - `off`：始终 fused，作为一键回滚。
-- `force`：保留“明确要求延迟计划”的边界，最终行为以 #3360 实现和验收为准。若 fallback 无法满足显式 force（例如 predicate 部分覆盖场景），应清楚失败；不能静默忽略 force，也不能把会话级 `lance_match` 的既有容错边界无意中改写。
+- `force`：保留“明确要求延迟计划”的边界。`SEARCH` 无法满足 force 时清楚失败；`lance_match` 的多数不可改写形状仍保持 fused，但已经进入资格检查后发现部分覆盖或空表时也明确失败，避免留下缺少 snapshot 的 fetch。此边界已同步到使用文档。
 - 版本 pin：fallback 不能把 ranking 与 payload 读到不同 snapshot；#3357 的新 deferral 判据合入后，按最终条件重新验证，不能沿用旧字节阈值假设。
 
 FTS typo 拒绝保持不变：未知 DDL 选项、错误参数名仍要报错，不能因为自动规划而吞掉。
@@ -166,3 +166,9 @@ FTS typo 拒绝保持不变：未知 DDL 选项、错误参数名仍要报错，
 | 文档 | 当前事实与 planned 状态分开；不出现 profile/preset 或新 exact 会话开关 |
 
 性能验收另行授权，使用冻结数据、索引、query/truth、资源和缓存口径。路线 A 的 fallback 可能牺牲性能，不能把“语义正确”描述成“没有成本”；grouping 是否启用必须由真实 A/B 决定。
+
+## 10. 第一阶段验收记录（2026-12-02）
+
+第一阶段未引入 profile/preset，也未执行 benchmark。集成验证：base 61 tests、Spark 3.5 模块 135 tests，全为 0 failures/0 errors/0 skipped；另用全新 JVM 的本地 Spark 应用做 10 个 smoke 回归，覆盖 namespace 后过滤/距离范围、版本与分页、非首个匹配索引、无匹配平扫、同度量歧义、FTS 部分覆盖/空表/资格检查后 append。FTS 同时覆盖两种 SQL 入口及 k=10/100/2000。测试自身关闭 session 并清理其创建的表。
+
+EXPLAIN 的 namespace scan 会直接给出 fallback 原因。分布式 scan 在执行前展示 metric 选择策略，完成元数据规划后展示实际 index 或 exact-flat；日志在规划缓存命中时仍明确记录平扫降级。描述 plan 不额外触发索引 I/O。native 部分覆盖 BM25 的既有评分局限仍然存在；新增覆盖检查有规划成本，未测性能，不声称零开销。#3357 的邻会话改动未混入本阶段。

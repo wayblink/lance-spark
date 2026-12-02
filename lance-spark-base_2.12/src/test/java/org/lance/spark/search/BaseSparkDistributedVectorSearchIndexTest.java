@@ -769,28 +769,38 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
     List<Integer> cosine =
         ids(
             collect(
-                vectorSearchSql(
-                    table,
-                    6,
-                    headingVectorSql(),
-                    ", distance_type => 'cosine'"),
+                vectorSearchSql(table, 6, headingVectorSql(), ", distance_type => 'cosine'"),
                 true));
     assertEquals(6, cosine.size(), "the query must return k rows");
     for (Integer id : cosine) {
-      assertEquals(0, id % 2, "distance_type=cosine must choose a_cos, not the first manifest index");
+      assertEquals(
+          0, id % 2, "distance_type=cosine must choose a_cos, not the first manifest index");
     }
 
     List<Integer> named =
-        ids(
-            collect(
-                vectorSearchSql(table, 6, headingVectorSql(), ", index => 'a_cos'"), true));
+        ids(collect(vectorSearchSql(table, 6, headingVectorSql(), ", index => 'a_cos'"), true));
     assertEquals(named, cosine, "metric selection must agree with explicit a_cos selection");
+
+    String metricSql = vectorSearchSql(table, 6, headingVectorSql(), ", distance_type => 'cosine'");
+    List<Row> namespace = collect(metricSql, false);
+    List<Row> exact =
+        collect(
+            vectorSearchSql(
+                table,
+                6,
+                headingVectorSql(),
+                ", distance_type => 'cosine', bypass_vector_index => true"),
+            false);
+    assertEquals(exact, namespace, "namespace must not search the first L2 index");
+    String namespacePlan = spark.sql(metricSql).queryExecution().executedPlan().toString();
+    assertTrue(namespacePlan.contains("fallback"), namespacePlan);
 
     List<InputPartition> planned =
         Arrays.asList(planPartitions(table, 6, null, null, "cosine", false));
     assertTrue(
         planned.stream()
-            .anyMatch(p -> !((LanceDistributedSearchInputPartition) p).getIndexSegments().isEmpty()),
+            .anyMatch(
+                p -> !((LanceDistributedSearchInputPartition) p).getIndexSegments().isEmpty()),
         "the unique matching index must remain indexed");
   }
 
@@ -816,18 +826,38 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
                 true));
     assertEquals(reference, distributed, "metric mismatch fallback must preserve exact results");
   }
+
   @Test
   void unmatchedMetricWithFastSearchFailsClearly() throws Exception {
     String table = createTable("idx_metric_no_match_fast", 2);
     buildSegmentPerFragment(table, fragmentIds(table), DistanceType.L2);
 
     Exception error =
-        assertThrows(
-            Exception.class,
-            () -> planPartitions(table, 6, true, null, "cosine", false));
+        assertThrows(Exception.class, () -> planPartitions(table, 6, true, null, "cosine", false));
     assertTrue(
-        rootMessage(error).contains("fast_search requires a vector index matching"),
+        rootMessage(error).contains("fast_search cannot use")
+            && rootMessage(error).contains("cosine"),
         rootMessage(error));
+  }
+
+  @Test
+  void twoIndexesWithTheSameMetricRemainAmbiguous() throws Exception {
+    String table = createTable("idx_same_metric", 2);
+    buildSegmentPerFragment(table, fragmentIds(table), DistanceType.L2);
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX other_l2 USING ivf_rq (vector) "
+            + "WITH (metric='l2', num_partitions=2, num_bits=8, num_segments=1)");
+    for (boolean distributed : new boolean[] {true, false}) {
+      Exception error =
+          assertThrows(
+              Exception.class,
+              () -> collect(vectorSearchSql(table, 6, ", distance_type => 'l2'"), distributed));
+      String message = rootMessage(error);
+      assertTrue(message.contains("Multiple vector indexes"), message);
+      assertTrue(message.contains("other_l2") && message.contains(INDEX_NAME), message);
+    }
   }
 
   @Test

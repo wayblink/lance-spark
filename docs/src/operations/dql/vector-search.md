@@ -76,9 +76,9 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `offset` | Integer | No | Number of results to skip. Lance Spark requests `num_results + offset` rows from Lance before applying the offset. Not supported with a batch search. |
 | `version` | Long | No | Lance table version to search. |
 | `nprobes`, `ef` | Integer | No | Vector index search tuning parameters. Raise `nprobes` to probe more IVF partitions, which is what recovers recall lost to an approximate search. |
-| `index` or `index_name` | String | No | Name of the vector index to search. Required when the column has more than one vector index. Distributed execution only; the namespace path rejects it and explains how to enable distributed search. |
+| `index` or `index_name` | String | No | Name of the vector index to search. Required when metric-based implicit selection remains ambiguous. Distributed execution only; the namespace path rejects it and explains how to enable distributed search. |
 | `refine_factor` | Integer | No | Over-fetch `num_results * refine_factor` candidates from the index, then re-score them against the original vectors and keep the best `num_results`. Improves accuracy for quantized indexes such as IVF_PQ, at the cost of reading the vectors back. |
-| `query_parallelism` | Integer | No | Partitions searched in parallel inside one query. `-1` uses the CPU pool size, `0` keeps the automatic policy (a single worker for IVF indexes), and a positive value caps the parallelism. Distributed execution only: enable `spark.sql.lance.search.distributed.enabled`, because the namespace `queryTable` request cannot carry it. |
+| `query_parallelism` | Integer | No | Partitions searched in parallel inside one query. `-1` uses the CPU pool size, `0` keeps the automatic policy (a single worker for IVF indexes), and a positive value caps the parallelism. The namespace `queryTable` request cannot carry this hint, so namespace execution ignores it with a warning. |
 | `lower_bound`, `upper_bound` | Float | No | Distance bounds. |
 | `bypass_vector_index`, `fast_search`, `prefilter`, `with_row_id` | Boolean | No | Lance query options. `with_row_id` adds `_rowid` to the output. `bypass_vector_index` and `fast_search` cannot both be true. |
 
@@ -226,11 +226,11 @@ in task-arrival order, and a batch would stop being repeatable.
 distributed execution: the namespace `queryTable` API has no index field, so with
 `spark.sql.lance.search.distributed.enabled=false` the option fails instead of being ignored.
 
-With an explicit `distance_type`, Spark resolves the metric recorded by each candidate index: a unique matching metric selects that index even when it is not first in the manifest. Multiple matching indexes remain ambiguous. If no index matches, distributed execution warns and uses exact flat search; `fast_search => true` still fails because it requires an index. A query without `distance_type` and multiple indexes remains ambiguous. Namespace execution follows this rule only when its `queryTable` implementation can express it; catalog-only namespaces must report an actionable error because they cannot select an index.
+With an explicit `distance_type`, Spark resolves the metric recorded by each candidate index: a unique matching metric selects that index even when it is not first in the manifest. Multiple matching indexes remain ambiguous. If no index matches, distributed execution warns and uses exact flat search; `fast_search => true` still fails because it requires an index. A query without `distance_type` and multiple indexes remains ambiguous. The namespace request cannot select an index: if its implicit choice cannot be verified to be the matching index, the connector explicitly bypasses indexes for exact search with the requested metric. `fast_search` rejects that fallback. Metadata-based namespace decisions pin the inspected version before execution.
 
-Zero indexes keeps the flat-search behavior; one index is used implicitly; more than one fails during planning and lists the available names. On the namespace path, an index name still fails with an actionable message because `queryTable` cannot select it. A named index decides the search column, so `vector_column` can be omitted; when both are given they must agree, compared as field paths so an unquoted `my-vec` matches the quoted canonical form. An empty name is rejected, and `bypass_vector_index => true` still uses a named index to resolve the column even though it does not search that index.
+Without an explicit metric, zero indexes keeps flat search, one index is used implicitly, and more than one fails with the available names. On the namespace path, an index name still fails with an actionable message because `queryTable` cannot select it. A named index decides the search column, so `vector_column` can be omitted; when both are given they must agree, compared as field paths so an unquoted `my-vec` matches the quoted canonical form. An empty name is rejected, and `bypass_vector_index => true` still uses a named index to resolve the column even though it does not search that index.
 
-An unknown name fails and lists the vector indexes the table has. An explicit `distance_type` must match a named index metric on both execution paths. A mismatch, or a metric that cannot be verified, fails during planning instead of silently replacing a user-selected index with a flat scan; `fast_search => true` fails as well. `bypass_vector_index => true` skips index and metric validation and remains an exact flat search.
+An unknown name fails and lists the vector indexes the table has. An explicit `distance_type` must match a named index metric. A mismatch, or a metric that cannot be verified, fails during planning instead of silently replacing a user-selected index with a flat scan; `fast_search => true` fails as well. `bypass_vector_index => true` skips index and metric validation and remains an exact flat search.
 
 ## Segment-local vector indexes
 
@@ -290,12 +290,16 @@ Each distributed task reports the read-path metrics on its scan node — `numIop
 attributed to storage or to the search itself. Namespace execution reports none of them. See
 [Performance Tuning](../../performance.md#vector-search-metrics) for how to read the numbers.
 
-A filtered distributed search must pass `prefilter=true`, which returns the true filtered top k.
-Namespace execution defaults to `prefilter=false` and applies the filter after choosing the top k,
-which usually returns fewer rows; a distributed plan cannot reproduce that, so omitting `prefilter`
-with a `filter` fails during planning instead of silently changing the result. `lower_bound` and
-`upper_bound` are not supported either. Disable distributed execution to run any of these through
-the namespace.
+The distributed scanner supports prefiltering. A single query that requests post-filtering
+(`filter` without `prefilter=true`, or explicit `prefilter=false`) falls back to namespace
+execution, preserving the filter after the global top-k. Distance bounds (`lower_bound` and
+`upper_bound`) use the same fallback until the distributed Java API supports them. WARN logs and
+`EXPLAIN` state the reason; `query_parallelism` is ignored with a warning on namespace execution.
+
+A namespace fallback must support `queryTable` and preserve every requested feature. Batch queries
+and named-index queries cannot take this route when post-filtering or bounds are also requested,
+because the namespace API cannot carry query attribution or index selection; those combinations
+still fail with an explanation. No filter is silently moved ahead of top-k.
 
 ### Deferring the payload read
 

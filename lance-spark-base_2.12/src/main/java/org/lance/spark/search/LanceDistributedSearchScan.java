@@ -92,6 +92,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   private final String scanId = UUID.randomUUID().toString();
   private transient long driverPlanningTimeNs;
   private transient long driverIndexDiscoveryTimeNs;
+  private transient String resolvedSelection;
 
   /** Tests only: plan against this host list instead of the session's executors. */
   private transient List<String> affinityHostsOverride;
@@ -144,10 +145,24 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
 
   @Override
   public String description() {
+    String selection =
+        query.getDistanceType() == null
+            ? ""
+            : ", distance_type="
+                + query.getDistanceType()
+                + ", selection="
+                + (resolvedSelection == null
+                    ? "unique-metric-index-or-exact-flat"
+                    : resolvedSelection);
     if (batchChunkPlan.isSingleChunk() && !query.isBatch()) {
-      return "LanceDistributedSearchScan [scanId=" + scanId + "]";
+      return "LanceDistributedSearchScan [scanId=" + scanId + selection + "]";
     }
-    return "LanceDistributedSearchScan [scanId=" + scanId + ", " + batchChunkPlan.describe() + "]";
+    return "LanceDistributedSearchScan [scanId="
+        + scanId
+        + selection
+        + ", "
+        + batchChunkPlan.describe()
+        + "]";
   }
 
   @Override
@@ -272,6 +287,19 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
         if (cache != null && !snapshot.discoveryFailed) {
           cache.put(cacheKey, snapshot);
         }
+      }
+      resolvedSelection = snapshot.liveSegments.isEmpty() ? "exact-flat" : snapshot.indexName;
+      if (snapshot.liveSegments.isEmpty()
+          && !snapshot.fragments.isEmpty()
+          && query.getDistanceType() != null
+          && !Boolean.TRUE.equals(query.getBypassVectorIndex())
+          && query.getIndexName() == null) {
+        LOG.warn(
+            "Vector search uses exact flat fallback: no usable index for distance_type '{}'; "
+                + "snapshot={}, metadataCacheHit={}",
+            query.getDistanceType(),
+            pinnedRef,
+            metadataHit);
       }
       if (snapshot.fragments.isEmpty()) {
         LOG.info("Lance distributed vector search: empty dataset, returning empty result");
@@ -922,7 +950,11 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
                 dataset, indices, column, requestedMetric, false);
     if (!selected.isPresent() && fastSearch) {
       throw new IllegalArgumentException(
-          "fast_search requires a vector index matching the requested vector column and distance_type");
+          "fast_search cannot use a vector index on column '"
+              + column
+              + "' with distance_type '"
+              + requestedMetric
+              + "': no matching index exists");
     }
     if (!selected.isPresent()) {
       return Optional.empty();

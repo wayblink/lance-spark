@@ -561,7 +561,8 @@ object LanceSearchTableFunctions {
       }
       val (namespaceQuery, metricFallback) = prepareNamespaceVectorSearch(query)
       val effectiveFallback = metricFallback.orElse(fallbackReason)
-      metricFallback.foreach(reason => logger.warn(s"$functionName uses exact flat fallback: $reason"))
+      metricFallback.foreach(reason =>
+        logger.warn(s"$functionName uses exact flat fallback: $reason"))
       searchRelation(functionName, schema, namespaceQuery, resolved, effectiveFallback)
     }
   }
@@ -596,7 +597,8 @@ object LanceSearchTableFunctions {
         }
         return (
           pinned.toBuilder.bypassVectorIndex(true).build(),
-          Some(s"no vector index matches distance_type '${query.getDistanceType}'; exact flat search"))
+          Some(
+            s"no vector index matches distance_type '${query.getDistanceType}'; exact flat search"))
       }
       if (selected.isPresent && query.getDistanceType != null) {
         val index = selected.get()

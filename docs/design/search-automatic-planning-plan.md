@@ -16,9 +16,9 @@
 | #3359 | 第一阶段：向量降级与索引选择 | 已实现并验证 | postfilter/bounds 等单查询退 namespace；按 metric 唯一匹配；保留显式 index/fast_search 契约 |
 | #3360 | 第一阶段：FTS 部分覆盖降级 | 已实现并验证 | 部分覆盖退回正确非分布式路径；协调 auto deferral 与 snapshot；保留 force 边界 |
 | #3361 | 文档收口 | done | 废弃 profile 稿、记录路线、修订 config/search-guide |
-| #3362 | 第二阶段：补齐分布式能力 | doing：Spark 后过滤已验证，native 仍待运行时验收 | Spark 全局 postfilter 与 JNI 距离范围 |
-| #3364 | Native 子卡 | doing：Linux 构建与回归已获批 | Java Query API、两个 JNI 入口及配套构件验证 |
-| #3363 | 第三阶段：参数收敛 | doing：独立 worktree 并行开发 | 优先分布式的默认决策、bounded merge/cache 兼容别名；保留真实取舍 |
+| #3362 | 第二阶段：补齐分布式能力 | doing：后过滤已合入；bounds 连接器侧就绪，等配套构件正式化 | Spark 全局 postfilter 与 JNI 距离范围 |
+| #3364 | Native 子卡 | review：Linux 构建、真实扫描与旧客户端验证已完成，未发布 | Java Query API、两个 JNI 入口及配套构件验证 |
+| #3363 | 第三阶段：参数收敛 | doing：独立 worktree 并行实现与目标回归已完成 | 优先分布式的默认决策、bounded merge/cache 兼容别名；保留真实取舍 |
 
 #3357 是邻会话的向量 payload 延迟取数优化，不属于本路线管理范围。其判据会从“字节阈值”转向 k/回表形状，因此 #3359、#3360 和后续集成不得把旧的 32 MiB 条件写成永久合同；必须兼容 #3357 最终落地的 deferral 条件，并保留 `off` 回滚与 `force` 的显式失败边界。
 
@@ -181,3 +181,18 @@ Spark 后过滤已用真实 namespace golden 证明顺序：`k=2, offset=1, filt
 验证：base 19 例、Spark 3.5 定向套件先通过 117 例（含 indexed/unindexed、batch、payload deferral 回归），另 6 例全新 JVM 本地 Spark smoke 覆盖分页 golden、NULL 与过滤专用列、命名索引、native 复杂预过滤、版本与 force 边界。随后邻会话 #3357 以 `d5fb37b` 合入，集成保留其 `vectorPlan` 的 k 窗口和回表切片，后过滤仍保持 fused；新组合重新通过 125 例目标测试及 base 19 例，均为 0 failures/errors/skipped。后过滤已合入 `dev=9627b79`。未跑全量或性能基准。
 
 Native 源码补丁为 lance-fork `ebd4bf5`：Java Query 新增可选 Float bounds，真实 `blocking_scanner` 与 FFI Query 转换都透传；只改其中一条入口不能证明 Scanner 生效。纯 Java API 2 例通过，旧 internal.7 native 的四组真实边界回归先失败，证明不能用旧库做新 Java API 的验收。用户已明确批准 shai 独立目录的 Linux 功能构建与回归；macOS 构建和构件发布未获本次授权。新运行时验证及配套 artifact/pin 完成前，连接器仍使用 internal.7，距离边界继续降级；#3362 不提前完成；#3363 已按用户新指示在独立 worktree 并行开发，不能假设尚未验收的 native API 已可用。
+
+## 12. 第三阶段与 native 运行时验收（2026-12-02）
+
+参数收敛按用户指示在独立 worktree 并行开发，收窄为三项可证实的改动，其余 22 个配置不动：
+
+1. **执行路径默认按能力选择**。`spark.sql.lance.search.distributed.enabled` 与 `spark.sql.lance.search.fts.distributed.enabled` 未显式配置时默认走分布式；语义不满足时沿用既有降级（向量单查询退 namespace、FTS 部分覆盖退融合扫描），显式 `false` 保留为逃生口。不新增 `auto` 枚举、profile 或 exact 会话开关。
+2. **批量合并只保留一条实现**。`batch.merge.mode=spark` 的 Spark window 计划被删除；旧值作为兼容别名映射到 `bounded` 并只 WARN 一次，非法值仍在规划期报错，因此候选 materialize 风险不再由配置选择决定。
+3. **缓存关闭收敛到 `entries=0`**。`metadata.cache.enabled=false` 作为兼容别名等价于 `entries=0`，且优先于 `entries`（避免旧配置意外重新开启缓存），同样只 WARN 一次。
+   `dataset.lease.enabled` **不**做同样收敛：`max.entries=0` 只是不保留空闲 entry，并发同 key 仍共享一次 open，而 `enabled=false` 完全绕过 registry，二者不等价。
+
+配套修掉一个真实回归：FTS 默认改分布式后，`LIMIT` 仍要先记录再交还 Spark，否则 namespace fallback 会以 `Integer.MAX_VALUE` 读全量匹配。新增回归覆盖无排序 `LIMIT` 的 namespace k 与旧别名不再产生 window 计划。
+
+Native 运行时验收（获批的 shai Linux 独立构建，未发布）：`cargo build --profile release-no-lto -j2` 退出 0，耗时约 1 小时 16 分；产物 `liblance_jni.so` 306,707,792 字节，SHA256 `708a6dd3…9451f066f`。真实 `VectorSearchTest` 5 例（边界 API + flat/IVF_FLAT × pre/post）0 失败 0 错误 0 跳过；以 internal.7 编译的旧客户端在新候选 jar 上默认查询返回 `[0,1,2]`、带上界返回 `[1]`，两次 `/proc/self/maps` 确认加载的正是上述库。候选 jar `c1fff44e…4721ab78f` 与 POM `f9066887…a65074e407` 仅用于 Linux 验证，`mvn package` 因 ShadeMojo 等待 Central 源码 classifier 被人工终止（退出 143），**不能记为打包通过**。
+
+连接器侧据此加入能力桥接：绑定暴露可选 Float bounds 时把上下界传给 `Query`；旧绑定保持 namespace fallback，批量/命名索引等无法等价降级的组合仍明确失败。反射只用于判断 API 是否存在，不作为 native 正确性证据；混合新旧 Java/原生构件被明确拒绝。macOS 构件与正式发布未获授权，`internal.7` 未被覆盖，因此当前分发的连接器仍走 bounds 降级路径。

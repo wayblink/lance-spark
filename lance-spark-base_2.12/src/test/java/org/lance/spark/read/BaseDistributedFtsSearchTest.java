@@ -1592,6 +1592,30 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   @Test
+  void unsetSwitchPlansTheDistributedFtsScan() {
+    assumeSearchFunction();
+    String table = "fts_tvf_default";
+    createTextTable(table);
+    try {
+      spark.conf().unset(DistributedFtsSettings.ENABLED_CONF);
+      spark.conf().unset(DEFERRAL_MODE_CONF);
+      String byDefault = explain(orderedSearchTableSql(table, 3, "id"));
+      assertTrue(
+          byDefault.contains("LanceDistributedFtsScan"),
+          "an unset switch must prefer the segment-parallel FTS scan:\n" + byDefault);
+
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+      String namespace = explain(orderedSearchTableSql(table, 3, "id"));
+      assertFalse(
+          namespace.contains("LanceDistributedFtsScan"),
+          "an explicit false must keep the namespace path:\n" + namespace);
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(DistributedFtsSettings.ENABLED_CONF);
+    }
+  }
+
+  @Test
   void theSearchFunctionMatchesTheLanceMatchPath() {
     assumeSearchFunction();
     String table = "fts_tvf_equivalent";

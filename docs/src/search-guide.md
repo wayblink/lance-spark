@@ -252,7 +252,7 @@ ORDER BY query_id, _distance;
 
 批量查询的 `k` 是每个查询的结果数，总行数最多为 `查询数 × k`。`query_id` 从 0 开始，按输入顺序编号；`query_table` 中 `NULL` 向量会被跳过且不留编号空洞。若希望跨运行稳定映射，给 `query_id_column` 提供唯一值。查询表当前会在 driver 上读取为本地迭代器，超大查询表应先评估 driver 内存和网络开销。
 
-批量查询必须开启 `spark.sql.lance.search.distributed.enabled=true`，且不支持 `offset`。
+批量查询走分布式路径（默认即开启）；显式设 `spark.sql.lance.search.distributed.enabled=false` 会被拒绝，且不支持 `offset`。
 
 ### 4.5 VECTOR_SEARCH 参数
 
@@ -276,7 +276,7 @@ ORDER BY query_id, _distance;
 | `refine_factor` | Integer | 否 | Lance 决定 | 过取 `k × refine_factor` 个候选，用原始向量重排 |
 | `index` / `index_name` | String | 否 | 未命名时按显式 metric 唯一匹配；未设 metric 的多索引仍报歧义 | 按名选择仅分布式路径支持；没有 metric 匹配索引时允许精确平扫降级 |
 | `query_parallelism` | Integer | 否 | 未设置；取值 `-1`/`0`/正整数 | 单查询内分区并行度：`-1` 使用 CPU 池，`0` 自动策略，正数限制并行度；namespace 路径忽略并 WARN |
-| `lower_bound` / `upper_bound` | Float | 否 | — | 距离边界；可表达的单查询自动退回 namespace，保留范围语义 |
+| `lower_bound` / `upper_bound` | Float | 否 | — | 距离边界（下界含、上界不含）；需要支持该 API 的 Lance Java/JNI 构件，否则单查询退回 namespace 保留范围语义 |
 | `bypass_vector_index` | Boolean | 否 | `false` | 绕过向量索引，走精确 flat KNN |
 | `fast_search` | Boolean | 否 | `false` | 只搜索已索引 fragment；不能与 `bypass_vector_index` 同时为 `true` |
 | `prefilter` | Boolean | 否 | 路径相关 | `true` 在 top-k 前过滤；省略或 `false` 时，受支持的标量过滤在 Spark 全局候选选优之后、offset 之前执行；不补齐被过滤的行 |
@@ -290,19 +290,17 @@ ORDER BY query_id, _distance;
 
 ### 4.7 执行路径与多索引选择
 
-默认情况下，`VECTOR_SEARCH` 通过 namespace 的 `queryTable` 执行，Spark 侧只有一个输入分区。开启下面配置后，改为 executor 分布式执行：
+默认由 executor 分布式执行，为每个向量索引段创建一个搜索单元，并为每个未覆盖 fragment 创建 flat KNN 单元，最后全局归并。需要回到 driver 侧、由 namespace 的 `queryTable` 执行（Spark 侧只有一个输入分区）时，显式关闭：
 
 ```sql
-SET spark.sql.lance.search.distributed.enabled=true;
+SET spark.sql.lance.search.distributed.enabled=false;
 ```
 
-分布式路径为每个向量索引段创建一个搜索单元，并为每个未覆盖 fragment 创建 flat KNN 单元，最后全局归并。`bypass_vector_index=true` 只走 flat 单元；`fast_search=true` 只使用已索引单元，可能漏掉未索引数据。
+`bypass_vector_index=true` 只走 flat 单元；`fast_search=true` 只使用已索引单元，可能漏掉未索引数据。
 
 同一列上存在多个向量索引时，显式 `distance_type` 可以选出唯一的度量匹配索引；多个同度量索引或没有指定度量仍会报歧义并列出名字，不按 manifest 顺序暗选。需要明确控制时，使用：
 
 ```sql
-SET spark.sql.lance.search.distributed.enabled=true;
-
 SELECT id, _distance
 FROM VECTOR_SEARCH(
     table => 'lance.default.docs',
@@ -492,10 +490,10 @@ LIMIT 20;
 
 ### 5.6 分布式 FTS 与延迟取数
 
-支持 `queryTable` 的 namespace 默认把文本查询放在单个 Spark task 中执行；catalog-only namespace 会回退到本地 fragment 扫描。开启下面配置后，简单查询可改为每个 FTS 段一个 task：
+简单文本查询默认每个 FTS 段一个 Spark task；不满足条件时自动退回 namespace 的 `queryTable`（catalog-only namespace 则回退本地 fragment 扫描）。需要让文本查询留在单 task 路径时显式关闭：
 
 ```sql
-SET spark.sql.lance.search.fts.distributed.enabled=true;
+SET spark.sql.lance.search.fts.distributed.enabled=false;
 ```
 
 driver 只计算一次全语料统计，各段用相同统计打分。若索引没有覆盖全部 fragment，查询会退回 namespace 或已有本地 FTS 路径，不漏掉追加后未索引的数据，并以 WARN 说明原因；namespace 路径的 `EXPLAIN` 也会标明降级。`auto` 同时保留融合取数，避免回表拿不到快照。空表在 `off`/`auto` 下返回空结果。降级与关闭分布式的行为一致，但不修复 Lance native 部分覆盖与完整覆盖之间的 BM25 分数差异。
@@ -575,8 +573,8 @@ VACUUM lance.default.docs;
 
 | 参数 | 默认值 | 作用 |
 |---|---|---|
-| `spark.sql.lance.search.distributed.enabled` | `false` | 向量检索改为 Spark executor 分布式执行 |
-| `spark.sql.lance.search.fts.distributed.enabled` | `false` | 简单 FTS 查询改为段级分布式执行 |
+| `spark.sql.lance.search.distributed.enabled` | `true` | 向量检索由 Spark executor 分布式执行；`false` 改回 driver 侧 namespace `queryTable` |
+| `spark.sql.lance.search.fts.distributed.enabled` | `true` | 简单 FTS 查询走段级分布式执行；不满足条件或显式 `false` 时走 namespace/本地融合扫描 |
 | `spark.sql.lance.search.segment.affinity.enabled` | `false` | 向量段优先回到上次执行的 executor，利用本地索引缓存 |
 | `spark.sql.lance.search.segment.grouping.enabled` | `false` | 向量单查询按 host 分组段，每 core 一个 task；依赖 affinity |
 | `spark.sql.lance.search.fts.affinity.enabled` | `true` | FTS 段优先回到上次执行的 executor |
@@ -607,7 +605,7 @@ VACUUM lance.default.docs;
 | `spark.sql.lance.search.batch.chunk.bytes` | `67108864` | 每个 native scan 的估算工作集预算，64 MiB；必须为正数 |
 | `spark.sql.lance.search.batch.chunk.queries` | `0` | 每个 native scan 的查询数硬上限；`0` 表示不设上限，启用时必须不小于 `batch.min.queries` |
 | `spark.sql.lance.search.batch.min.queries` | `1` | 每个 native scan 至少携带的查询数，必须至少为 1；预算不足时允许超预算并告警 |
-| `spark.sql.lance.search.batch.merge.mode` | `bounded` | `bounded` 使用每查询有界 top-k；`spark` 使用 Spark window 计划，主要用于对照 |
+| `spark.sql.lance.search.batch.merge.mode` | `bounded` | `bounded` 使用每查询有界 top-k。`spark` 已弃用，仅作兼容别名映射到 `bounded` 并 WARN 一次；非法值仍报错 |
 
 `chunk.bytes` 是估算值，不是内存分配器；宽 payload 或高维向量接近 executor 内存上限时，应结合实际堆内存调低。
 
@@ -619,7 +617,7 @@ VACUUM lance.default.docs;
 | `spark.sql.lance.search.dataset.lease.max.entries` | `8` | 每个 executor 保留的空闲 dataset 数量 |
 | `spark.sql.lance.search.dataset.lease.max.age.ms` | `60000` | dataset 最大复用年龄，超过后重建 |
 | `spark.sql.lance.search.dataset.lease.idle.timeout.ms` | `60000` | 空闲 dataset 关闭时间 |
-| `spark.sql.lance.search.metadata.cache.enabled` | `true` | driver 复用版本级搜索规划元数据 |
+| `spark.sql.lance.search.metadata.cache.enabled` | 已弃用 | 兼容别名：`false` 等价于 `entries=0`（仍优先于 `entries`）并 WARN 一次；新配置直接用 `entries` |
 | `spark.sql.lance.search.metadata.cache.entries` | `8` | driver 缓存的版本数；`0` 关闭 |
 
 lease 不会跨版本、凭证或 namespace 复用，也不会为 `latest` 缓存一个可能过期的快照。
@@ -689,7 +687,7 @@ lease 不会跨版本、凭证或 namespace 复用，也不会为 `latest` 缓�
 | 向量索引创建失败，提示不是 fixed-size list | 普通 `ARRAY<FLOAT>` 不能后加维度；按示例重建表 |
 | 向量维度报错 | `ivf_rq` 要求维度是 8 的倍数 |
 | 带过滤的分布式向量查询报错 | 基本标量后过滤已支持普通、批量和命名索引查询；复杂表达式仍可能退回 namespace。批量/命名索引无法保持合同的退路会明确报错；后过滤需融合取数，`force` 不能被静默忽略 |
-| 指定 `index` 报错 | 按名选择只在分布式向量路径支持；开启 `spark.sql.lance.search.distributed.enabled` |
+| 指定 `index` 报错 | 按名选择只在分布式向量路径支持；显式设 `spark.sql.lance.search.distributed.enabled=false` 时会报错 |
 | 查询结果与预期索引不一致 | 使用 `index => 'name'` 或显式 `distance_type` 消除歧义；namespace 不能保证选中匹配索引时会转精确平扫 |
 | `distance_type` 与索引度量冲突 | 命名索引仍报错；未命名时先匹配度量，再平扫降级。`fast_search=true` 不允许平扫 |
 | 短语查询失败 | 建索引时没有 `with_position=true`；重建 FTS 索引 |

@@ -150,11 +150,11 @@ If the table has a stored column named `_score`, Spark resolves `_score` to that
 
 ## Distributed execution
 
-A text query answers in one Spark task through the namespace `queryTable` path by default. Set
-`spark.sql.lance.search.fts.distributed.enabled=true` to plan one task per FTS index segment
-instead: the driver reads the segment coverage and computes the corpus statistics once, then each
-task searches only its own fragments and scores them with those statistics, so the merged result
-matches a whole-index scan.
+A text query plans one task per FTS index segment by default: the driver reads the segment coverage
+and computes the corpus statistics once, then each task searches only its own fragments and scores
+them with those statistics, so the merged result matches a whole-index scan. Set
+`spark.sql.lance.search.fts.distributed.enabled=false` to answer through the namespace `queryTable`
+path in one Spark task instead.
 
 The distributed plan applies only when every condition holds; otherwise the query keeps
 the default path:
@@ -231,8 +231,6 @@ the payload columns of the winners are fetched by row id afterwards, reducing th
 `k` rows. Outside the calibrated `k` window they keep the fused plan, which is cheaper there:
 
 ```sql
-SET spark.sql.lance.search.fts.distributed.enabled=true;
-
 -- No deferral setting: k=100 is inside the default window, so SEARCH defers the payload.
 SELECT uniq_id, _score
 FROM SEARCH(table => 'lance.db.documents',
@@ -246,8 +244,6 @@ The predicate form is the shape most SQL clients and the benchmarks use - the `L
 `ORDER BY _score DESC` has to sit directly above the scan - and defers on the same default:
 
 ```sql
-SET spark.sql.lance.search.fts.distributed.enabled=true;
-
 SELECT uniq_id, _score
 FROM lance.db.documents
 WHERE lance_match(content, 'vector database')

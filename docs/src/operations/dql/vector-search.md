@@ -138,9 +138,10 @@ that same scan, instead of paying the open-and-load cost per query. `num_results
 `n` queries return at most `n * num_results` rows; the merge ranks rows inside their query, so one
 query's results cannot crowd out another's.
 
-A batch search requires `spark.sql.lance.search.distributed.enabled=true`: the namespace
-`queryTable` response carries no per-query attribution, so the namespace path rejects a batch rather
-than return rows that cannot be assigned to a query. `offset` and a batch are mutually exclusive.
+A batch search runs on the distributed path, which is the default; an explicit
+`spark.sql.lance.search.distributed.enabled=false` is rejected, because the namespace `queryTable`
+response carries no per-query attribution: the namespace path refuses a batch rather than return
+rows that cannot be assigned to a query. `offset` and a batch are mutually exclusive.
 
 ### Batch size and chunking
 
@@ -191,7 +192,7 @@ never the candidates (`units x queries x num_results` rows).
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `spark.sql.lance.search.batch.merge.mode` | `bounded` | `bounded` merges with `num_results` rows of state per query. `spark` restores the previous plan: `row_number()` partitioned by query, filtered to the first `num_results` rows. |
+| `spark.sql.lance.search.batch.merge.mode` | `bounded` | `bounded` merges with `num_results` rows of state per query. `spark` is deprecated: it is accepted as an alias for `bounded` with one WARN, and a misspelled value still fails. |
 
 The plan names the merge: `EXPLAIN` shows `LanceBatchTopK(...)`, and the node reports `numInputRows`
 (candidates it read), `numRetainedRows` (rows it kept, which is what the node returns) and
@@ -199,12 +200,10 @@ The plan names the merge: `EXPLAIN` shows `LanceBatchTopK(...)`, and the node re
 cannot exceed `queries x num_results`, while `numInputRows` is `units x queries x num_results` for a
 table with enough rows per unit.
 
-`merge.mode=spark` exists for an A/B on a cluster, not as a tuning knob: Spark bounds that plan only
-when `num_results` is below `spark.sql.optimizer.windowGroupLimitThreshold` (Spark 3.5 default
-`1000`). Above it, the sort and the window materialize every candidate, at `num_results = 2000` and
-100 queries of a 10M-row table that is millions of rows on the reduce side. Below the threshold the
-window plan is also bounded, but it adds a sort on the map side that truncates nothing, because each
-unit already returns only `num_results` rows per query.
+The old `merge.mode=spark` window plan is gone: Spark bounded it only below
+`spark.sql.optimizer.windowGroupLimitThreshold` (Spark 3.5 default `1000`); above that, the sort and
+the window materialized every candidate. The value is kept as a deprecated alias so an existing
+session keeps working, and it produces one WARN; the bounded merge is the only plan.
 
 Tie-breaking is the same in both modes, and the same as one search at a time: `_distance` ascending,
 then `_rowid` ascending. Without the row id, tied distances would land on the `num_results` boundary
@@ -248,10 +247,10 @@ for row; narrower candidate sets trade recall for less re-reading.
 
 ## Execution
 
-By default, Spark plans `VECTOR_SEARCH` with one input partition and calls the Lance namespace
-`queryTable` API. When `spark.sql.lance.search.distributed.enabled=true`, Spark instead opens the
-dataset from its executors, searches vector-index segments and uncovered fragments in parallel,
-and globally merges their candidates. The merge ranks by the distance each task reported, so each
+By default Spark opens the dataset from its executors, searches vector-index segments and uncovered
+fragments in parallel, and globally merges their candidates. Setting
+`spark.sql.lance.search.distributed.enabled=false` plans one input partition on the driver and calls
+the Lance namespace `queryTable` API instead. The merge ranks by the distance each task reported, so each
 task returns only its own top `num_results + offset` rows: a row outside a task's local top k
 cannot enter the global top k. `nprobes` and `refine_factor` apply per task. A batch search ranks
 inside each query with a bounded per-query merge before the top-k cut, so every query keeps its own
@@ -299,15 +298,19 @@ removed from the visible result. Basic column comparisons, `AND`/`OR`/`NOT`, `IS
 single queries when available. Native `prefilter=true` expressions keep their existing support.
 
 Postfiltered distributed queries use the fused payload plan under `off`/`auto`; `force` fails
-with an explanation instead of ignoring the requested deferred plan. Distance bounds
-(`lower_bound` and `upper_bound`) still use namespace fallback until the new Java/JNI runtime is
-validated and integrated. WARN logs and `EXPLAIN` state fallback reasons; `query_parallelism` is
-ignored with a warning on namespace execution.
+with an explanation instead of ignoring the requested deferred plan.
+
+Distance bounds (`lower_bound` is inclusive, `upper_bound` exclusive) are forwarded to the native
+query when the Lance Java/JNI binding on the executors exposes them; the connector checks that
+binding at planning time. With an older binding a single query falls back to namespace execution
+and keeps the range, while batch and named-index queries fail with an explanation. Bounds filter
+before the top-k, so they are never applied to the merged winners. WARN logs and `EXPLAIN` state
+fallback reasons; `query_parallelism` is ignored with a warning on namespace execution.
 
 A namespace fallback must support `queryTable` and preserve every requested feature. Batch or
-named-index queries with unsupported filter expressions or distance bounds cannot take this route,
-because the namespace API cannot carry query attribution or index selection; those combinations
-still fail with an explanation. No postfilter is silently moved ahead of top-k.
+named-index queries with unsupported filter expressions cannot take this route, because the
+namespace API cannot carry query attribution or index selection; those combinations still fail
+with an explanation. No postfilter is silently moved ahead of top-k.
 
 ### Deferring the payload read
 

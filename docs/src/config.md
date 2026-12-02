@@ -147,8 +147,10 @@ and namespace-specific options:
 
 ## Distributed Vector Search
 
-Set `spark.sql.lance.search.distributed.enabled=true` to execute `VECTOR_SEARCH` with Spark tasks
-instead of through the namespace server's `queryTable` endpoint. The default is `false`.
+`VECTOR_SEARCH` executes with Spark tasks by default. Set
+`spark.sql.lance.search.distributed.enabled=false` to run it through the namespace server's
+`queryTable` endpoint instead, which keeps the work on the driver and needs no object-store access
+on executors.
 
 Distributed search opens the Lance dataset from executors, so each executor must have network
 access to the backing object store. Storage credentials may come from the configured namespace;
@@ -165,12 +167,14 @@ final limit. This preserves postfilter semantics without refilling rows and work
 and named indexes. Filter-only columns stay internal. Postfiltered queries keep fused payload reads
 under `off`/`auto`; `force` is rejected when this plan cannot provide deferred reads.
 
-Unsupported postfilter expressions and distance bounds still fall back to a namespace implementing
-`queryTable` when it can preserve the request. Batch attribution and named-index selection cannot
-be carried by that API, so incompatible combinations fail with an explanation. Fallback reasons
-are visible in WARN logs and `EXPLAIN`; namespace execution ignores `query_parallelism` with a
-warning because it is a performance hint. Native `prefilter=true` support is unchanged. The planner
-never silently changes filter order, distance bounds, version, or offset.
+Distance bounds need a Lance Java/JNI binding that exposes them: the connector checks the binding
+at planning time, forwards the bounds when it is there, and otherwise falls back to a namespace
+implementing `queryTable`. Unsupported postfilter expressions fall back the same way. Batch
+attribution and named-index selection cannot be carried by that API, so incompatible combinations
+fail with an explanation. Fallback reasons are visible in WARN logs and `EXPLAIN`; namespace
+execution ignores `query_parallelism` with a warning because it is a performance hint. Native
+`prefilter=true` support is unchanged. The planner never silently changes filter order, distance
+bounds, version, or offset.
 
 Search planning is capability-driven: there is no profile or preset entry point. The connector
 uses an optimized path only when it preserves query semantics; otherwise it selects a correct
@@ -230,7 +234,7 @@ the same way vector search segments do:
 | `spark.sql.lance.search.dataset.lease.max.entries` | `8` | Idle datasets one executor keeps open, least recently used evicted first. `0` behaves like the lease being off. |
 | `spark.sql.lance.search.dataset.lease.max.age.ms` | `60000` | Maximum age of a reused dataset. After it, the dataset and the executor-side namespace client behind it are rebuilt, which bounds how long a client may serve before credentials are re-fetched. |
 | `spark.sql.lance.search.dataset.lease.idle.timeout.ms` | `60000` | Idle time after which an unused dataset is closed. |
-| `spark.sql.lance.search.fts.distributed.enabled` | `false` | Run a simple full-text match as one Spark task per FTS index segment instead of the namespace `queryTable` path. The driver computes corpus statistics once, so scores match a whole-index scan. Requires `ORDER BY _score DESC LIMIT k`, `fuzziness` unset or `0`, no pushed or residual filter, no aggregation, no branch/tag read, and an FTS index covering every fragment. Partial coverage keeps a correct namespace/local fused scan instead, with a warning; this preserves distributed-off behavior rather than repairing native partial-coverage BM25 scores. |
+| `spark.sql.lance.search.fts.distributed.enabled` | `true` | Run a simple full-text match as one Spark task per FTS index segment instead of the namespace `queryTable` path. The driver computes corpus statistics once, so scores match a whole-index scan. Requires `ORDER BY _score DESC LIMIT k`, `fuzziness` unset or `0`, no pushed or residual filter, no aggregation, no branch/tag read, and an FTS index covering every fragment. Partial coverage keeps a correct namespace/local fused scan instead, with a warning; this preserves distributed-off behavior rather than repairing native partial-coverage BM25 scores. Set `false` to answer every text query on the namespace/local path. |
 | `spark.sql.lance.search.fts.affinity.enabled` | `true` | Prefer the host that searched the same FTS segment before, so a later query on the same version finds that segment in the host's index cache. The preference is advisory: Spark still moves the task when the host is busy, and results are unchanged. `false` leaves placement to the scheduler. |
 | `spark.sql.lance.search.fts.segment.grouping.enabled` | `false` | Group the FTS index segments by the host each of them prefers and plan at most one task per executor core instead of one task per segment: the driver splits a host's segments into `min(spark.executor.cores, segments on that host)` balanced chunks, and each task searches its chunk in one native scan. The index runs in one scheduling wave instead of one per free slot, all of a host's cores stay busy, and each task reads the segments its own host already has cached. Requires `spark.sql.lance.search.fts.affinity.enabled` and at least one visible executor host; otherwise the segment-per-task plan stays. `spark.executor.cores` is read on the driver and falls back to `4`; off by default, since the best chunking depends on the deployment. |
 | `spark.sql.lance.search.fts.profile.enabled` | `false` | Profile the distributed full-text scan: the driver logs one `FTS_PLAN_METRICS` line (plan/open/segment/statistics time, where the statistics came from, the planned partition count, whether grouping was on and its per-host slot budget), each segment task logs one `FTS_TASK_METRICS` line (open milliseconds, scan milliseconds, returned rows, native index cache hits/misses, partition and the segment uuids it searched, comma separated when grouping) and the scan adds those timings and cache counters to its task metrics. `false` keeps the two segment counters and adds no timing or logging. |
@@ -238,8 +242,8 @@ the same way vector search segments do:
 | `spark.sql.lance.search.fts.stats.vocabulary.enabled` | `true` | Answer distributed full-text queries from the index build-time `corpus_stats.tdf` first, falling back to a one-time driver export under `<dataset-root>/_lance_spark/fts_vocabulary/` for older indexes without a valid table. `false` disables this vocabulary path and uses the older per-query statistics cache or native computation. |
 | `spark.sql.lance.search.segment.affinity.enabled` | `false` | Prefer the same executor host for the same index segment, so a later query on the same version finds the segment in that host's index cache. The preference is advisory: Spark still moves the task when the host is busy, and results are unchanged. `false` leaves placement to the scheduler. |
 | `spark.sql.lance.search.segment.grouping.enabled` | `false` | Group the vector index segments by the host each of them prefers and plan at most one task per executor core instead of one task per segment: the driver splits a host's segments into `min(spark.executor.cores, segments on that host)` contiguous chunks balanced by the bytes each segment reports (unknown sizes count as one unit), and each task searches its chunk through one native scan (several segment uuids per scan). Affinity alone is advisory, so a host with more segments than cores runs part of its index cold on another executor; grouping plans exactly one task per slot, so every task starts on the host whose cache should hold its segments and the index runs in one scheduling wave. Applies to single-query `VECTOR_SEARCH` only; a batch search keeps the segment-per-task shape because it already shares one scan across its queries. Requires `spark.sql.lance.search.segment.affinity.enabled` and at least one visible executor host, otherwise the segment-per-task plan stays. `spark.executor.cores` is read on the driver and falls back to `4`. |
-| `spark.sql.lance.search.metadata.cache.enabled` | `true` | Reuse the driver's planning metadata (fragments, selected index, its segments, column and metric) for a version that was already planned. |
-| `spark.sql.lance.search.metadata.cache.entries` | `8` | Versions whose planning metadata is kept on the driver, least recently used evicted first. `0` disables the cache. |
+| `spark.sql.lance.search.metadata.cache.enabled` | deprecated | Compatibility alias: `false` is equivalent to `entries=0` and still wins over `entries`, with one WARN. Use `entries` instead. |
+| `spark.sql.lance.search.metadata.cache.entries` | `8` | Versions whose planning metadata (fragments, selected index, its segments, column and metric) is kept on the driver, least recently used evicted first. `0` disables the cache. |
 
 The lease key is the catalog, the namespace identity, the table (or dataset URI), the pinned
 version, a digest of the storage options, and the open variant (block and cache sizes). A dataset is

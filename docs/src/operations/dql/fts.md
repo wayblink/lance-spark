@@ -264,9 +264,10 @@ is inside the window set by `spark.sql.lance.search.fts.payload.deferral.auto.mi
 `spark.sql.lance.search.fts.payload.deferral.auto.max.k`, whose defaults are 25 and 200, and keeps
 the fused plan outside it. The same window applies to both text entry points. Set either bound to
 move the window; `force` always defers and `off` always keeps the fused plan. For `VECTOR_SEARCH`
-the same `auto` uses the per-unit payload byte threshold instead - see [deferred payload
-fetch](../../config.md#deferred-payload-fetch) - so `off` is the one-switch rollback for every
-search path.
+the same `auto` decides with its own `k` window (`...vector.payload.deferral.auto.min.k` /
+`...max.k`, default 50..1000), plus the payload byte threshold as a second trigger - see [deferred
+payload fetch](../../config.md#deferred-payload-fetch) - so `off` is the one-switch rollback for
+every search path.
 
 The deferred plan runs on the segment-parallel scan only. A `SEARCH` query that cannot use it - a
 `multi_match` over several columns, a pushed filter, a branch or tag read, or the distributed scan

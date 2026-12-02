@@ -313,15 +313,19 @@ through Spark's sort or exchange.
 | Value | Behaviour |
 | --- | --- |
 | `off` | Fused only: the native search reads payload inside every unit. |
-| `auto` (default) | Defer when one unit's estimated payload volume (`num_results x queries x row width`) reaches `spark.sql.lance.search.payload.deferral.min.bytes` (default 32 MiB). A payload column that cannot be fetched by row id falls back to the fused plan with a warning. |
+| `auto` (default) | Defer when one unit's winner rows (`num_results x queries`) fall inside the window `spark.sql.lance.search.vector.payload.deferral.auto.min.k` (default 50) .. `...auto.max.k` (default 1000), or when their estimated volume (`num_results x queries x row width`) reaches `spark.sql.lance.search.payload.deferral.min.bytes` (default 32 MiB). A payload column that cannot be fetched by row id falls back to the fused plan with a warning. |
 | `force` | Defer whenever the result carries a payload column, and **fail** if one of them cannot be fetched by row id instead of quietly running the fused plan. |
 
-The switch is shared with the text paths and defaults to `auto` everywhere. For `VECTOR_SEARCH` the
-decision uses the byte threshold above, except that a batch with more than one query keeps the fused
-plan under `auto`; use `force` to override. For `SEARCH(...)` and `WHERE lance_match(...)` it uses the
-calibrated `k` window instead. `off` is the one-switch rollback for every search path, and a
-`SEARCH` query's own `deferral` argument wins over the session value. See [deferring the payload
-read](fts.md#deferring-the-payload-read).
+The switch is shared with the text paths and defaults to `auto` everywhere, and both decide by the
+requested `k` inside a measured window. For `VECTOR_SEARCH` the fused plan copies one unit's winners
+in every segment, so the amplified work is `units x k` scattered row ids: on 100M (143 units,
+2026-12-02) `k=50..1000` deferred ran 3-10x faster (6.1 s of fused payload reads at `k=50`, 7.7 s at
+`k=100`, against 0.6-0.7 s), while `k=10` lost ~25% to the fetch's own job cost and `k=2000` lost on
+a table with only 32 units, where the fused copies coalesce into a few contiguous ranges. The
+`min.bytes` threshold stays as a second trigger for payload wide enough to be worth deferring on its
+own. A batch with more than one query keeps the fused plan under `auto`; use `force` to override.
+`off` is the one-switch rollback for every search path, and a `SEARCH` query's own `deferral`
+argument wins over the session value. See [deferring the payload read](fts.md#deferring-the-payload-read).
 
 With deferral, each unit reads only `_distance` and `_rowid` (plus `query_index` for a batch), Spark
 ranks the candidates exactly as before, and the payload for the winners is then read by stable row
@@ -329,7 +333,10 @@ id at the **pinned snapshot** the search ran on. The second phase is chunked:
 `spark.sql.lance.search.payload.deferral.chunk.rows` (default 1024) caps the rows per fetch request,
 and the request is also bounded to about 16 MiB of payload measured from the dataset's **real Arrow
 schema** - a 2560-dimensional vector column costs 10 KiB per row, so a wide payload automatically
-gets fewer rows per request while a narrow one keeps the configured cap.
+gets fewer rows per request while a narrow one keeps the configured cap. A single-query search also
+splits its winners into contiguous rank slices, one fetch task per ~256 winners and at most
+`spark.sql.lance.search.payload.deferral.fetch.tasks` (default 8), so the k-row fetch runs as
+several Spark tasks without changing the returned order; a batch keeps the request-sized split.
 
 A payload column cannot be deferred when `Dataset.takeRows` would not round-trip it: a nested
 `struct`/`map` column (the scan schema may carry widened child fields, so the two Arrow layouts can
@@ -348,9 +355,13 @@ The node does not publish an ordering, so an outer `ORDER BY` still sorts.
 
 #### When it is not faster
 
-- Small `num_results` with a narrow projection: the fused plan already reads very little, and the
-  deferral adds a second dataset open plus a random-access pass.
-- A single searchable unit: nothing is amplified, so the deferral only adds the second read.
+- `num_results` below `spark.sql.lance.search.vector.payload.deferral.auto.min.k`, or above `...auto.max.k`,
+  with a narrow projection: the fused plan copies only a few winners per unit (or reads a large k as
+  a few contiguous ranges), and the deferral adds a second dataset open plus a random-access pass.
+  A table with few search units shifts that upper edge down. `off` or `force` bypasses the window if
+  a workload disagrees.
+- A single searchable unit: nothing is amplified, so the deferral only adds the second read. The
+  plan cannot see the unit count, so this case is not detected; `off` is the rollback.
 - Payload the query does not need but the TVF still declares: the deferred fetch reads the columns
   the TVF declares (`columns => ...`, or the whole table when the argument is omitted), not the
   subset a narrower outer `SELECT` picks. Omitting `columns` therefore makes the fetch read the
@@ -359,9 +370,11 @@ The node does not publish an ordering, so an outer `ORDER BY` still sorts.
 - A table whose rows are scattered over many fragments: `takeRows` has to touch every fragment that
   holds a winner, so random access can cost more than the sequential per-unit reads it replaces.
 
-`auto` is a planning heuristic, not a measurement: it knows the declared projection and
-`num_results` but not how many units the dataset will produce. Keep `off` unless a workload is wide
-and multi-segment, and re-check recall and latency after enabling it.
+`auto` is a planning heuristic, not a measurement: it knows the declared projection, `num_results`
+and the payload width, but not how many units the dataset will produce. The row threshold keeps a
+small `k` on the fused plan, yet a table with few units can still lose a little to the extra fetch
+at a `k` above it. Keep `off` unless a workload is wide and multi-segment, and re-check recall and
+latency after enabling it.
 
 The pinned snapshot is recorded while the search scan plans, once per materialization. Two
 concurrent actions on the *same* `VECTOR_SEARCH` DataFrame in one session can therefore interleave

@@ -590,13 +590,15 @@ VACUUM lance.default.docs;
 | 参数 | 默认值 | 作用 |
 |---|---|---|
 | `spark.sql.lance.search.payload.deferral.mode` | `auto` | `off` 融合读取，`auto` 按成本模型，`force` 强制延迟取数 |
-| `spark.sql.lance.search.payload.deferral.min.bytes` | `33554432` | 向量单查询 `auto` 的每单元 payload 阈值，32 MiB |
+| `spark.sql.lance.search.vector.payload.deferral.auto.min.k` | `50` | 向量单查询 `auto` 延迟取数窗口下界（含该值）；低于它时回表的固定开销占主导 |
+| `spark.sql.lance.search.vector.payload.deferral.auto.max.k` | `1000` | 该窗口上界（含该值）；高于它时融合侧的行号成片、随机回表反而更贵。每查询段数远多于本基准表时可调高 |
+| `spark.sql.lance.search.payload.deferral.min.bytes` | `33554432` | 向量单查询 `auto` 的第二判据：k 在窗口外、但单单元 payload 估算达到该字节数（32 MiB）时仍延迟取数，覆盖极宽的行 |
 | `spark.sql.lance.search.fts.payload.deferral.auto.min.k` | `25` | FTS `auto` 延迟取数窗口下界，包含该值 |
 | `spark.sql.lance.search.fts.payload.deferral.auto.max.k` | `200` | FTS `auto` 延迟取数窗口上界，包含该值 |
 | `spark.sql.lance.search.payload.deferral.chunk.rows` | `1024` | 每次回表请求的行数上限；宽行还会受约 16 MiB payload 预算限制 |
-| `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | 单条 FTS 查询回表任务数；`0` 保持单 task |
+| `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | 单条搜索查询（向量或 FTS）回表任务数上限；每约 256 个赢家切一个连续片段，小 k 仍单 task，`0` 保持单 task。向量批量仍按请求行数切分 |
 
-向量批量查询在 `auto` 下默认不延迟取数，因为每个查询都要单独回表，成本随批量大小增长；需要时用 `force` 显式覆盖。嵌套 `struct`、`map` 等无法安全按 rowid 回表的列会导致 `auto` 回退，`force` 则直接报错。
+向量单查询的 `auto` 先看赢家行数：融合路径让每个搜索单元各读一份本地 top-k，赢家又是稀疏 rowid，成本随「单元数 × k」的随机读增长，而 payload 字节可能很小。100M 校准（143 个单元）里 `k=10` / `k=100` 的融合取数各耗 2.9 s / 4.6 s，引擎本身约 0.4 s；`k=2000` 因 rowid 成片，融合取数低于前两档但仍高于行数阈值。低于行数阈值时固定开销占主导，保持融合；payload 极宽时由字节阈值兜底。向量批量查询在 `auto` 下默认不延迟取数，因为每个查询都要单独回表，成本随批量大小增长；需要时用 `force` 显式覆盖。嵌套 `struct`、`map` 等无法安全按 rowid 回表的列会导致 `auto` 回退，`force` 则直接报错。
 
 ### 8.3 向量批量查询
 
@@ -696,7 +698,7 @@ lease 不会跨版本、凭证或 namespace 复用，也不会为 `latest` 缓�
 | `OPTIMIZE INDEX` 向量被拒绝 | 向量段质心不同不能合并；这是当前设计限制 |
 | `_score` 列冲突 | 表中有同名存储列；先重命名该列 |
 | 批量 `query_id` 每次映射不同 | `query_table` 没有唯一且稳定的 `query_id_column` |
-| 向量延迟取数没有生效 | 单查询检查 `payload.deferral.min.bytes` 和 payload 类型；批量在 `auto` 下始终 fused，需要显式 `force` |
+| 向量延迟取数没有生效 | 单查询检查投影行数是否达到 `payload.deferral.auto.min.k`（默认 10）且 payload 类型可回表；批量在 `auto` 下始终 fused，需要显式 `force` |
 | FTS 延迟取数没有生效 | 检查 `k` 是否在 `[25, 200]`、是否满足段级计划、payload 是否支持 rowid 回表，以及 `SEARCH` 的 `deferral` 覆盖 |
 | 缓存命中但查询仍慢 | 命中计数不等于驻留；检查读取字节、加载 part、缓存预算和 executor 落点 |
 

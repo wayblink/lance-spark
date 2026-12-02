@@ -56,6 +56,14 @@ object LanceSearchTableFunctions {
   private val NamedArgumentExpressionClass =
     "org.apache.spark.sql.catalyst.expressions.NamedArgumentExpression"
 
+  /**
+   * Winners one deferred-fetch task should read before another task is worth its fixed
+   * dataset-open cost. Above it the k winners are split across up to
+   * `spark.sql.lance.search.payload.deferral.fetch.tasks` rank slices; below it a single task
+   * reads them all.
+   */
+  private val PayloadRowsPerFetchTask = 256L
+
   def vectorSearch(args: Seq[Expression]): LogicalPlan = {
     val parsed = parseArgs("VECTOR_SEARCH", args, Seq(TableArg, QueryVectorArg, "k"))
     val tableName = requiredString(parsed, TableArg)
@@ -704,14 +712,28 @@ object LanceSearchTableFunctions {
         narrowColumns.exists(_.equalsIgnoreCase(field.name))
       }.map(_.name)
     val deferral =
-      LancePayloadDeferral.plan(
+      LancePayloadDeferral.vectorPlan(
         SparkSession.active,
         "VECTOR_SEARCH",
         batchSchema,
         payloadFields.map(_.name),
         candidates,
         unsupportedPayload,
-        math.max(scanQuery.getQueryCount().toLong, 1L))
+        math.max(scanQuery.getQueryCount().toLong, 1L)).map { settings =>
+        // A single query's fetch splits its winners into `fetch.tasks` contiguous rank slices.
+        // One task per ~256 winners keeps the fixed dataset-open cost from dominating a small k,
+        // while still parallelizing a large k: 100M k=2000 used to fetch 2000 rows in two serial
+        // request-sized tasks. A batch keeps the request-sized split and its own count.
+        if (scanQuery.isBatch) {
+          settings
+        } else {
+          val slices = math.max(
+            1L,
+            (candidates + PayloadRowsPerFetchTask - 1) /
+              PayloadRowsPerFetchTask)
+          settings.copy(fetchTasks = math.min(settings.fetchTasks.toLong, slices).toInt)
+        }
+      }
 
     // The scan pins the snapshot while it plans; the fetch node reads that pin afterwards so the
     // payload comes from the version the search actually saw.
@@ -761,7 +783,11 @@ object LanceSearchTableFunctions {
             scanQuery.getNamespaceProperties,
             DatasetLeaseSettings.fromActiveSession),
           settings,
-          rangeGrouping = false,
+          // A single query fetches k winners, like the full-text path, so split them into
+          // `fetch.tasks` contiguous rank slices and read them in parallel. A batch can carry
+          // k x queries winners; its natural partition count is the request row cap, not the
+          // small fetch.tasks cap, so it keeps the historical request-sized split.
+          rangeGrouping = !scanQuery.isBatch,
           versionPin)
     }
 

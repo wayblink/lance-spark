@@ -22,25 +22,33 @@ import java.util.Locale
  * Decides whether a distributed search - vector or full text - reads its payload inside the native
  * per-unit scan (the fused plan) or defers it to a row-id fetch after the global ranking.
  *
- * <p>The unit of the cost model is a single search task's payload volume: `k x queries x row
- * width` for a vector search, `k x row width` for a single full-text query. A distributed plan runs one such task per index segment (or per unindexed fragment), and
- * every task reads its own local top-k with payload even though only `k x queries` rows survive the
- * global ranking, so the fused plan reads that volume `units` times. Deferring removes those extra
- * copies but adds one random-access pass over the winners, chunked so a single Arrow IPC buffer
- * stays bounded.
+ * <p>The unit of the cost model is what a single search task copies: `k x queries` winner rows for
+ * a vector search, `k` rows for a single full-text query. A distributed plan runs one such task per
+ * index segment (or per unindexed fragment), and every task reads its own local top-k with payload
+ * even though only `k x queries` rows survive the global ranking, so the fused plan reads those
+ * rows `units` times. Deferring removes the extra copies but adds one random-access pass over the
+ * winners, chunked so a single Arrow IPC buffer stays bounded.
  *
  * <p>The number of units is not known while the logical plan is built (it needs index discovery),
  * so the threshold is stated per unit and the mode is explicit:
  *
  * <ul>
  *   <li>`off` - always fused.
- *   <li>`auto` - the default. Vector search defers when one unit's estimated payload volume
- *       reaches the threshold; full-text search defers when `k` is inside its calibrated window.
- *       A payload column that cannot be fetched by row id makes it fall back to fused with a
- *       warning.
+ *   <li>`auto` - the default. Both paths decide by the requested `k`: vector search defers when
+ *       one unit's winner rows (`k x queries`) fall inside its window, full-text search when `k`
+ *       falls inside its own. A payload wide enough to be worth deferring on its own can still
+ *       override the vector window through the byte threshold. A payload column that cannot be
+ *       fetched by row id makes it fall back to fused with a warning.
  *   <li>`force` - defer whenever the result carries a payload column, and fail if one of them
  *       cannot be fetched by row id instead of silently running the fused plan.
  * </ul>
+ *
+ * <p>Why `k` and not only bytes: a small projection over a wide multi-unit index is the worst case
+ * for the fused plan - each unit still reads `k` winners, and those winners are scattered row ids,
+ * so the cost grows with `units x k` random range reads while the payload bytes stay small. Only
+ * the endpoints are measured, though: at a very small `k` the fetch cannot amortise its own job,
+ * and at a very large one the fused copies coalesce into a few contiguous ranges while the fetch
+ * still pays a random read per row.
  */
 object LancePayloadDeferral {
   private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
@@ -48,6 +56,25 @@ object LancePayloadDeferral {
   val ModeConf = "spark.sql.lance.search.payload.deferral.mode"
   val MinBytesConf = "spark.sql.lance.search.payload.deferral.min.bytes"
   val ChunkRowsConf = "spark.sql.lance.search.payload.deferral.chunk.rows"
+
+  /**
+   * `auto` for a single-query vector search defers inside a `k` window, like the full-text paths:
+   * the fused plan copies one unit's winners in every segment, so the per-unit row count - not the
+   * payload bytes - is what makes it expensive, and both edges of the window are measured.
+   *
+   * <p>Below `min.k` the fetch's fixed job cost (a second dataset open plus its tasks) is larger
+   * than the copies it removes. Above `max.k` the fused copies coalesce: consecutive winners land
+   * in the same fragments, so a large `k` reads them in a handful of contiguous ranges while the
+   * fetch still pays one random read per row.
+   *
+   * <p>Defaults are calibrated on the 2026-12-02 100M/10M runs (143 and 32 search units): on 100M
+   * `k=50..1000` deferred won 3-10x, while `k=10` lost ~25%; on 10M, a table 4x smaller, the fused
+   * plan was already at ~0.5 s and deferring `k>=300` only added the fetch. The window therefore
+   * keeps small `k` and the largest `k` fused, and a deployment whose table has many more segments
+   * can raise `max.k`.
+   */
+  val VectorAutoMinKConf = "spark.sql.lance.search.vector.payload.deferral.auto.min.k"
+  val VectorAutoMaxKConf = "spark.sql.lance.search.vector.payload.deferral.auto.max.k"
 
   /**
    * Number of fetch tasks (Spark partitions) for the deferred payload read. `0` derives it from
@@ -70,6 +97,8 @@ object LancePayloadDeferral {
   val DefaultMinBytes = 32L * 1024 * 1024
   val DefaultChunkRows = 1024
   val DefaultFetchTasks = 8
+  val DefaultVectorAutoMinK = 50
+  val DefaultVectorAutoMaxK = 1000
   val DefaultFtsAutoMinK = 25
   val DefaultFtsAutoMaxK = 200
 
@@ -86,14 +115,22 @@ object LancePayloadDeferral {
       estimatedPayloadBytes: Long)
 
   /**
-   * Returns the deferral settings when the payload should be fetched after ranking, or `None` for
-   * the fused plan.
+   * The vector variant: returns the deferral settings when the payload should be fetched after
+   * ranking, or `None` for the fused plan.
+   *
+   * <p>`auto` defers when one unit's winner rows - `k x queries`, the per-unit payload copies the
+   * fused plan pays - fall inside the window `[VectorAutoMinKConf, VectorAutoMaxKConf]`, or when
+   * their estimated volume reaches [[MinBytesConf]]. The window is the primary criterion because
+   * the fused cost is dominated by the number of scattered rows each unit reads, not by their
+   * width; the byte threshold still catches a few very wide rows the window would keep fused.
    *
    * @param unsupportedPayloadColumns payload columns that cannot be deferred (nested types, or a
    *     name that collides with an internal ranking column). `force` fails on them; `auto` falls
    *     back to fused and says why.
+   * @param batchQueries number of queries in the request; a batch keeps the fused plan under
+   *     `auto` because the deferred fetch walks each query's winners separately.
    */
-  def plan(
+  def vectorPlan(
       spark: SparkSession,
       functionName: String,
       schema: StructType,
@@ -123,10 +160,24 @@ object LancePayloadDeferral {
               s"${unsupportedPayloadColumns.mkString("[", ", ", "]")} cannot be fetched by row id")
           return None
         }
-        val threshold = spark.conf.get(MinBytesConf, DefaultMinBytes.toString).trim.toLong
+        val (minK, maxK) = vectorAutoWindow(spark)
+        val minBytes = spark.conf.get(MinBytesConf, DefaultMinBytes.toString).trim.toLong
         val width = estimatedPayloadWidth(schema, payloadColumns)
         val bytes = estimatedBytes(candidates, width)
-        if (bytes >= threshold) Some(settings(spark, width, bytes)) else None
+        val insideWindow = candidates >= minK && candidates <= maxK
+        if (!insideWindow && bytes < minBytes) {
+          logger.info(
+            s"$functionName keeps the fused payload plan: $candidates winner row(s) per unit are " +
+              s"outside the k window [$minK, $maxK] and the estimated payload ($bytes bytes) is " +
+              s"below $MinBytesConf ($minBytes bytes)")
+          None
+        } else {
+          logger.info(
+            s"$functionName defers the payload: $candidates winner row(s) per unit " +
+              s"(${if (insideWindow) "inside" else "outside"} its k window [$minK, $maxK]), " +
+              s"estimated $bytes bytes against $MinBytesConf ($minBytes bytes)")
+          Some(settings(spark, width, bytes))
+        }
       case "force" | "always" =>
         forcedSettings(spark, schema, payloadColumns, candidates, unsupportedPayloadColumns)
       case other =>
@@ -136,7 +187,27 @@ object LancePayloadDeferral {
   }
 
   /**
-   * The full-text variant of [[plan]]: `auto` defers exactly when `k` is inside the measured
+   * The inclusive `k` window `auto` defers in for a vector search, validated so a typo cannot
+   * silently pin every query to either plan.
+   */
+  def vectorAutoWindow(spark: SparkSession): (Long, Long) = {
+    val minK = spark.conf.get(VectorAutoMinKConf, DefaultVectorAutoMinK.toString).trim.toLong
+    val maxK = spark.conf.get(VectorAutoMaxKConf, DefaultVectorAutoMaxK.toString).trim.toLong
+    if (minK < 1) {
+      throw new IllegalArgumentException(
+        s"$VectorAutoMinKConf ($minK) must be at least 1: auto defers a vector search once one " +
+          s"unit's winner rows reach it. Set $ModeConf=off or force to bypass it.")
+    }
+    if (maxK < minK) {
+      throw new IllegalArgumentException(
+        s"$VectorAutoMaxKConf ($maxK) must not be smaller than $VectorAutoMinKConf ($minK): the " +
+          "window would never defer. Set the bounds in order, or use off/force.")
+    }
+    (minK, maxK)
+  }
+
+  /**
+   * The full-text variant of [[vectorPlan]]: `auto` defers exactly when `k` is inside the measured
    * window `[min.k, max.k]`, and does not consult the byte threshold inside it. `off` and `force`
    * keep their shared meaning, so `force` still defers for any `k` and fails on a payload column
    * that cannot be fetched by row id.
@@ -277,10 +348,12 @@ object LancePayloadDeferral {
   }
 
   /**
-   * Upper bound on the number of fetch tasks a full-text query may split into. `0` (or less) asks
-   * for the single-task behaviour; a positive value is the cap. The actual count is the smaller of
-   * this cap and the number of discontiguous row-id ranges, because a range is the unit of work -
-   * splitting a contiguous range over tasks only adds fixed task cost.
+   * Upper bound on the number of fetch tasks one single-query search - vector or full text - may
+   * split its winners into. `0` (or less) asks for the single-task behaviour; a positive value is
+   * the cap. The actual count is the smaller of this cap and the winner count, because the winners
+   * are cut into contiguous rank slices and concatenating the partitions in order keeps the
+   * ranking order, so a slice is the unit of work. A batch search does not use this cap: `k x
+   * queries` winners partition naturally by the request row cap instead.
    */
   def fetchTaskCap(spark: SparkSession): Int = {
     val configured = spark.conf.get(FetchTasksConf, DefaultFetchTasks.toString).trim.toInt

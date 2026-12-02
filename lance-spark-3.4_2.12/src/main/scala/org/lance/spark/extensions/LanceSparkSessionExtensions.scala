@@ -19,7 +19,7 @@ import org.apache.spark.sql.catalyst.expressions.ExpressionInfo
 import org.apache.spark.sql.catalyst.optimizer.{LanceBlobSourceContextRule, LanceBlobV2CopyThroughRule, LanceFragmentAwareJoinRule, LanceFtsPredicateRule}
 import org.apache.spark.sql.catalyst.parser.extensions.LanceSparkSqlExtensionsParser
 import org.apache.spark.sql.execution.datasources.v2.LanceDataSourceV2Strategy
-import org.lance.spark.search.LanceSearchTableFunctions
+import org.lance.spark.search.{LanceMatchPayloadDeferralRule, LanceSearchTableFunctions}
 
 class LanceSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
 
@@ -35,6 +35,9 @@ class LanceSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
 
     // optimizer rule for FTS predicate pushdown
     extensions.injectOptimizerRule(_ => new LanceFtsPredicateRule())
+
+    // optimizer rule for deferring a lance_match payload until after the global top-k
+    extensions.injectOptimizerRule(_ => new LanceMatchPayloadDeferralRule())
 
     // propagate blob source credentials from read scans to the write side
     extensions.injectOptimizerRule(_ => LanceBlobSourceContextRule())

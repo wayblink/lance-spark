@@ -226,10 +226,32 @@ FROM SEARCH(table => 'lance.db.documents',
             k => 100);
 ```
 
-The deferred plan runs on the segment-parallel scan only. A query that cannot use it - a
+The same switch also defers the payload of the `lance_match` predicate form, which is the shape
+most SQL clients and the benchmarks use - the `LIMIT` over `ORDER BY _score DESC` has to sit
+directly above the scan:
+
+```sql
+SET spark.sql.lance.search.fts.distributed.enabled=true;
+SET spark.sql.lance.search.payload.deferral.mode=auto;
+
+SELECT uniq_id, _score
+FROM lance.db.documents
+WHERE lance_match(content, 'vector database')
+ORDER BY _score DESC
+LIMIT 100;
+```
+
+The deferred plan runs on the segment-parallel scan only. A `SEARCH` query that cannot use it - a
 `multi_match` over several columns, a pushed filter, a branch or tag read, or the distributed scan
 switched off - keeps the fused plan under `auto` and fails under `force` instead of silently
-measuring the fused path.
+measuring the fused path. A `lance_match` query that cannot use it keeps the fused plan in every
+mode, because the switch is session-wide: a `force` that failed every filtered or multi-ordered
+query would be too blunt to turn on. A payload column that cannot be fetched by row id (a struct,
+a map, an array of them, or a connector-computed metadata column) is still rejected under `force`.
+A filter anywhere in the `WHERE` clause - on a payload column or beside the match - keeps the fused
+plan for the `lance_match` form: it has to be applied before the ranking, while the deferred plan
+reads only `_score` and `_rowid` until the top-k is final, so evaluating it afterwards could drop
+winners.
 
 `auto` chooses by the requested `k`, not by the payload volume. The fused plan copies `k` payload
 rows per segment, while the deferred fetch reads the `k` winners by row id: at small `k` the fetch's

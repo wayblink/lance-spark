@@ -19,7 +19,7 @@ import org.apache.spark.sql.catalyst.expressions.ExpressionInfo
 import org.apache.spark.sql.catalyst.optimizer.{LanceBlobSourceContextRule, LanceBlobV2CopyThroughRule, LanceBlobV2RowLevelCopyRule, LanceBlobV2RowLevelResolutionRule, LanceFragmentAwareJoinRule, LanceFtsPredicateRule, LanceInsertOnlyMergeUnwrapRule}
 import org.apache.spark.sql.catalyst.parser.extensions.LanceSparkSqlExtensionsParser
 import org.apache.spark.sql.execution.datasources.v2.LanceDataSourceV2Strategy
-import org.lance.spark.search.LanceSearchTableFunctions
+import org.lance.spark.search.{LanceMatchPayloadDeferralRule, LanceSearchTableFunctions}
 
 class LanceSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
 
@@ -46,6 +46,9 @@ class LanceSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
 
     // FTS predicate pushdown rule
     extensions.injectOptimizerRule(_ => new LanceFtsPredicateRule())
+
+    // defer a lance_match payload until after the global top-k
+    extensions.injectOptimizerRule(_ => new LanceMatchPayloadDeferralRule())
 
     extensions.injectTableFunction(
       (

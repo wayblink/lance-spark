@@ -918,7 +918,12 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     Optional<IndexDescription> selected =
         namedIndex != null
             ? Optional.of(namedIndex)
-            : VectorIndexSelection.requireUnambiguousIndexOnColumn(dataset, indices, column, false);
+            : VectorIndexSelection.selectIndexOnColumn(
+                dataset, indices, column, requestedMetric, false);
+    if (!selected.isPresent() && fastSearch) {
+      throw new IllegalArgumentException(
+          "fast_search requires a vector index matching the requested vector column and distance_type");
+    }
     if (!selected.isPresent()) {
       return Optional.empty();
     }

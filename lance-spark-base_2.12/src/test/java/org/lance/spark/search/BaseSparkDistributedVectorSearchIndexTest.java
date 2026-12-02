@@ -763,6 +763,74 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
   }
 
   @Test
+  void unnamedMetricSelectsUniqueMatchingIndexEvenWhenManifestOrderDiffers() throws Exception {
+    String table = createTwoMetricIndexTable("idx_metric_match");
+
+    List<Integer> cosine =
+        ids(
+            collect(
+                vectorSearchSql(
+                    table,
+                    6,
+                    headingVectorSql(),
+                    ", distance_type => 'cosine'"),
+                true));
+    assertEquals(6, cosine.size(), "the query must return k rows");
+    for (Integer id : cosine) {
+      assertEquals(0, id % 2, "distance_type=cosine must choose a_cos, not the first manifest index");
+    }
+
+    List<Integer> named =
+        ids(
+            collect(
+                vectorSearchSql(table, 6, headingVectorSql(), ", index => 'a_cos'"), true));
+    assertEquals(named, cosine, "metric selection must agree with explicit a_cos selection");
+
+    List<InputPartition> planned =
+        Arrays.asList(planPartitions(table, 6, null, null, "cosine", false));
+    assertTrue(
+        planned.stream()
+            .anyMatch(p -> !((LanceDistributedSearchInputPartition) p).getIndexSegments().isEmpty()),
+        "the unique matching index must remain indexed");
+  }
+
+  @Test
+  void unmatchedMetricFallsBackToExactFlatSearch() throws Exception {
+    String table = createTable("idx_metric_no_match", 3);
+    buildSegmentPerFragment(table, fragmentIds(table), DistanceType.L2);
+
+    InputPartition[] parts = planPartitions(table, 6, null, null, "cosine", false);
+    for (InputPartition part : parts) {
+      assertTrue(
+          ((LanceDistributedSearchInputPartition) part).getIndexSegments().isEmpty(),
+          "no index with the requested metric means exact flat units");
+    }
+
+    List<Integer> distributed =
+        ids(collect(vectorSearchSql(table, 6, ", distance_type => 'cosine'"), true));
+    List<Integer> reference =
+        ids(
+            collect(
+                vectorSearchSql(
+                    table, 6, ", distance_type => 'cosine', bypass_vector_index => true"),
+                true));
+    assertEquals(reference, distributed, "metric mismatch fallback must preserve exact results");
+  }
+  @Test
+  void unmatchedMetricWithFastSearchFailsClearly() throws Exception {
+    String table = createTable("idx_metric_no_match_fast", 2);
+    buildSegmentPerFragment(table, fragmentIds(table), DistanceType.L2);
+
+    Exception error =
+        assertThrows(
+            Exception.class,
+            () -> planPartitions(table, 6, true, null, "cosine", false));
+    assertTrue(
+        rootMessage(error).contains("fast_search requires a vector index matching"),
+        rootMessage(error));
+  }
+
+  @Test
   void twoIndexesOnOneColumnRequireExplicitSelection() throws Exception {
     String table = createTwoMetricIndexTable("idx_two_metrics");
 

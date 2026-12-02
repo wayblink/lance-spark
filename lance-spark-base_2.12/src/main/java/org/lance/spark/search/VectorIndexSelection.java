@@ -59,12 +59,17 @@ final class VectorIndexSelection {
   }
 
   /**
-   * The only index on {@code column}, or an empty result when there is none. More than one is
-   * ambiguous: neither manifest order nor name order is a safe implicit choice because the indexes
-   * can use different metrics and therefore rank the same rows differently.
+   * Selects the only index on {@code column}, optionally narrowing an unnamed selection by metric.
+   * When a requested metric has no matching index, the empty result deliberately means exact flat
+   * search; callers must make that downgrade visible in their plan/logs. Multiple matching indexes
+   * remain ambiguous even when their metrics agree.
    */
-  static Optional<IndexDescription> requireUnambiguousIndexOnColumn(
-      Dataset dataset, List<IndexDescription> indices, String column, boolean namespaceExecution) {
+  static Optional<IndexDescription> selectIndexOnColumn(
+      Dataset dataset,
+      List<IndexDescription> indices,
+      String column,
+      String requestedMetric,
+      boolean namespaceExecution) {
     final int columnFieldId;
     try {
       columnFieldId = FieldPathUtils.resolveField(dataset.getLanceSchema(), column).getId();
@@ -81,6 +86,23 @@ final class VectorIndexSelection {
           && index.getFieldIds().get(0) == columnFieldId) {
         matches.add(index);
       }
+    }
+    if (requestedMetric != null) {
+      String normalized = LanceSearchQuery.canonicalizeDistanceType(requestedMetric);
+      List<IndexDescription> metricMatches = new ArrayList<>();
+      for (IndexDescription index : matches) {
+        if (resolveIndexMetric(dataset, index).filter(normalized::equals).isPresent()) {
+          metricMatches.add(index);
+        }
+      }
+      if (metricMatches.isEmpty()) {
+        LOG.warn(
+            "No vector index on column '{}' matches distance_type '{}'; using exact flat search",
+            column,
+            normalized);
+        return Optional.empty();
+      }
+      matches = metricMatches;
     }
     if (matches.isEmpty()) {
       return Optional.empty();
@@ -104,10 +126,22 @@ final class VectorIndexSelection {
     throw new IllegalArgumentException(
         "Multiple vector indexes exist on column '"
             + column
-            + "': "
+            + "'"
+            + (requestedMetric == null ? "" : " matching distance_type '" + requestedMetric + "'")
+            + ": "
             + String.join(", ", names)
             + ". "
             + selectionHint);
+  }
+
+  /**
+   * The only index on {@code column}, or an empty result when there is none. More than one is
+   * ambiguous: neither manifest order nor name order is a safe implicit choice because the indexes
+   * can use different metrics and therefore rank the same rows differently.
+   */
+  static Optional<IndexDescription> requireUnambiguousIndexOnColumn(
+      Dataset dataset, List<IndexDescription> indices, String column, boolean namespaceExecution) {
+    return selectIndexOnColumn(dataset, indices, column, null, namespaceExecution);
   }
 
   /** Resolves an index metric from details JSON, falling back to vector index statistics. */

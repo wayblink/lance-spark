@@ -226,20 +226,11 @@ in task-arrival order, and a batch would stop being repeatable.
 distributed execution: the namespace `queryTable` API has no index field, so with
 `spark.sql.lance.search.distributed.enabled=false` the option fails instead of being ignored.
 
-Without `index`, the selected column must have at most one vector index. Zero indexes keeps the
-flat-search behavior; one index is used implicitly; more than one fails during planning and lists
-the available names. On the namespace path the error also says to enable
-`spark.sql.lance.search.distributed.enabled` and pass `index => '<name>'`, because `queryTable`
-cannot make that choice. A named index decides the search column, so `vector_column` can be omitted;
-when both are given they must agree, compared as field paths so an unquoted `my-vec` matches the
-quoted canonical form. An empty name is rejected, and `bypass_vector_index => true` still uses a
-named index to resolve the column even though it does not search that index.
+With an explicit `distance_type`, Spark resolves the metric recorded by each candidate index: a unique matching metric selects that index even when it is not first in the manifest. Multiple matching indexes remain ambiguous. If no index matches, distributed execution warns and uses exact flat search; `fast_search => true` still fails because it requires an index. A query without `distance_type` and multiple indexes remains ambiguous. Namespace execution follows this rule only when its `queryTable` implementation can express it; catalog-only namespaces must report an actionable error because they cannot select an index.
 
-An unknown name fails and lists the vector indexes the table has. An explicit `distance_type` must
-match the selected index metric on both execution paths. A mismatch, or a metric that cannot be
-verified, fails during planning instead of silently replacing the index with a flat scan;
-`fast_search => true` fails as well. `bypass_vector_index => true` skips index and metric validation
-and remains an exact flat search.
+Zero indexes keeps the flat-search behavior; one index is used implicitly; more than one fails during planning and lists the available names. On the namespace path, an index name still fails with an actionable message because `queryTable` cannot select it. A named index decides the search column, so `vector_column` can be omitted; when both are given they must agree, compared as field paths so an unquoted `my-vec` matches the quoted canonical form. An empty name is rejected, and `bypass_vector_index => true` still uses a named index to resolve the column even though it does not search that index.
+
+An unknown name fails and lists the vector indexes the table has. An explicit `distance_type` must match a named index metric on both execution paths. A mismatch, or a metric that cannot be verified, fails during planning instead of silently replacing a user-selected index with a flat scan; `fast_search => true` fails as well. `bypass_vector_index => true` skips index and metric validation and remains an exact flat search.
 
 ## Segment-local vector indexes
 

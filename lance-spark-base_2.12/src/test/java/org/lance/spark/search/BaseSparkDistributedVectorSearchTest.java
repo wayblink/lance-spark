@@ -297,6 +297,30 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
+  void postfilterRunsBeforeOffsetOnNamespaceGolden() {
+    assumeNamedArguments();
+    String fullName = createFiveFragmentTable();
+    String sql =
+        "SELECT id FROM VECTOR_SEARCH(table => '"
+            + fullName
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 2, offset => 1, "
+            + "filter => 'id >= 1')";
+
+    // Namespace asks for the three nearest rows [0,1,2], then filters to [1,2], then applies
+    // offset=1 and limit=2: only id=2 remains. Applying offset before filtering would return both.
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+    List<Row> namespace = spark.sql(sql).collectAsList();
+    assertEquals(1, namespace.size(), "namespace golden proves filter-before-offset");
+    assertEquals(2, namespace.get(0).getInt(0));
+
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    assertTrue(
+        spark.sql(sql).queryExecution().executedPlan().toString().contains("LanceDistributed"),
+        "a scalar postfilter should use the distributed global postfilter path");
+    assertEquals(namespace, spark.sql(sql).collectAsList(), "distributed order must match namespace");
+  }
+
+  @Test
   void namespaceFallbackKeepsVersionAndOffsetAcrossAnAppend() {
     assumeNamedArguments();
     String table = createFiveFragmentTable();

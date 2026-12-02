@@ -110,7 +110,17 @@ object LanceSearchTableFunctions {
     val resolved = resolveLanceTable(tableName, version)
     val schemaColumns =
       requestOutputColumns(resolved.table.schema(), outputColumns, DistanceMetricColumn)
-    val requestColumns = namespaceOutputColumns(schemaColumns)
+    val filterColumns =
+      Option(filter)
+        .filter(value => !value.isEmpty)
+        .map(value => filterReferencedColumns(value, resolved.table.schema()))
+        .getOrElse(Seq.empty)
+    val requestColumns =
+      if (schemaColumns.isEmpty) {
+        Seq.empty
+      } else {
+        namespaceOutputColumns((schemaColumns ++ filterColumns).distinct)
+      }
     val baseSchema =
       outputSchema(resolved.table.schema(), schemaColumns, DistanceMetricColumn, withRowId)
     val schema =
@@ -673,10 +683,30 @@ object LanceSearchTableFunctions {
     val relationSchema =
       if (query.isBatch) StructType(schema.fields.filterNot(_.name == QueryIdColumn))
       else schema
+    val filterFields =
+      Option(query.getFilter)
+        .filter(value => !value.isEmpty && isSparkPostfilterable(value))
+        .toSeq
+        .flatMap(value => filterReferencedColumns(value, resolved.table.schema()))
+        .filterNot(column => relationSchema.fields.exists(_.name.equalsIgnoreCase(column)))
+        .map(column => findField(resolved.table.schema(), column))
+    val internalRelationSchema = StructType(relationSchema.fields ++ filterFields)
     val scanSchema =
-      if (wantsRowId) relationSchema
-      else relationSchema.add(StructField(RowIdColumn, DataTypes.LongType, nullable = true))
-    val scanQuery = if (wantsRowId) query else query.toBuilder.withRowId(true).build()
+      if (wantsRowId) internalRelationSchema
+      else internalRelationSchema.add(StructField(RowIdColumn, DataTypes.LongType, nullable = true))
+    val postfilter =
+      Option(query.getFilter)
+        .filter(value => !value.isEmpty && java.lang.Boolean.TRUE != query.getPrefilter)
+    val scanQuery =
+      if (postfilter.isDefined) {
+        query.toBuilder.filter(null).withRowId(true).build()
+      } else if (wantsRowId) {
+        query
+      } else {
+        query.toBuilder.withRowId(true).build()
+      }
+    val postfilterExpression =
+      postfilter.map(value => SparkSession.active.sessionState.sqlParser.parseExpression(value))
 
     val batchSchema =
       if (scanQuery.isBatch) {
@@ -712,26 +742,25 @@ object LanceSearchTableFunctions {
         narrowColumns.exists(_.equalsIgnoreCase(field.name))
       }.map(_.name)
     val deferral =
-      LancePayloadDeferral.vectorPlan(
-        SparkSession.active,
-        "VECTOR_SEARCH",
-        batchSchema,
-        payloadFields.map(_.name),
-        candidates,
-        unsupportedPayload,
-        math.max(scanQuery.getQueryCount().toLong, 1L)).map { settings =>
-        // A single query's fetch splits its winners into `fetch.tasks` contiguous rank slices.
-        // One task per ~256 winners keeps the fixed dataset-open cost from dominating a small k,
-        // while still parallelizing a large k: 100M k=2000 used to fetch 2000 rows in two serial
-        // request-sized tasks. A batch keeps the request-sized split and its own count.
-        if (scanQuery.isBatch) {
-          settings
-        } else {
-          val slices = math.max(
-            1L,
-            (candidates + PayloadRowsPerFetchTask - 1) /
-              PayloadRowsPerFetchTask)
-          settings.copy(fetchTasks = math.min(settings.fetchTasks.toLong, slices).toInt)
+      if (postfilter.isDefined) {
+        None
+      } else {
+        LancePayloadDeferral.vectorPlan(
+          SparkSession.active,
+          "VECTOR_SEARCH",
+          batchSchema,
+          payloadFields.map(_.name),
+          candidates,
+          unsupportedPayload,
+          math.max(scanQuery.getQueryCount().toLong, 1L)).map { settings =>
+          if (scanQuery.isBatch) {
+            settings
+          } else {
+            val slices = math.max(
+              1L,
+              (candidates + PayloadRowsPerFetchTask - 1) / PayloadRowsPerFetchTask)
+            settings.copy(fetchTasks = math.min(settings.fetchTasks.toLong, slices).toInt)
+          }
         }
       }
 
@@ -763,7 +792,7 @@ object LanceSearchTableFunctions {
 
     val ranked = deferral match {
       case None =>
-        rankSearch(relation(batchSchema), scanQuery)
+        rankSearch(relation(batchSchema), scanQuery, postfilterExpression)
       case Some(settings) =>
         val narrowSchema =
           StructType(
@@ -817,11 +846,15 @@ object LanceSearchTableFunctions {
       }
 
   /** The global ranking of a search: sort and limit one query, rank inside each query for a batch. */
-  private def rankSearch(rel: LogicalPlan, query: LanceSearchQuery): LogicalPlan = {
+  private def rankSearch(
+      rel: LogicalPlan,
+      query: LanceSearchQuery,
+      postfilter: Option[Expression] = None): LogicalPlan = {
     if (query.isBatch) {
       // A batch cannot reuse the sort-and-limit below: that keeps the global k, and the rows a
       // query needs can be any distance, so ranking has to happen inside each query first.
-      return batchRanking(rel, query.getK)
+      val ranked = batchRanking(rel, query.getK)
+      return postfilter.map(expr => Filter(expr, ranked)).getOrElse(ranked)
     }
 
     val sortOrder =
@@ -836,12 +869,13 @@ object LanceSearchTableFunctions {
     val userK = math.max(totalCandidates - effectiveOffset, 0)
     val candidateLimited =
       GlobalLimit(Literal(totalCandidates), LocalLimit(Literal(totalCandidates), sorted))
+    val filtered = postfilter.map(expr => Filter(expr, candidateLimited)).getOrElse(candidateLimited)
     if (effectiveOffset > 0) {
       GlobalLimit(
         Literal(userK),
-        LocalLimit(Literal(userK), Offset(Literal(effectiveOffset), candidateLimited)))
+        LocalLimit(Literal(userK), Offset(Literal(effectiveOffset), filtered)))
     } else {
-      candidateLimited
+      filtered
     }
   }
 
@@ -888,10 +922,11 @@ object LanceSearchTableFunctions {
         Alias(source, field.name)(): NamedExpression
       }.toSeq
       Project(projected, plan)
-    } else if (wantsRowId) {
-      plan
     } else {
-      Project(plan.output.filterNot(attr => attr.name == RowIdColumn), plan)
+      val projected = schema.fields.map { field =>
+        Alias(columnOf(plan, field.name), field.name)(): NamedExpression
+      }.toSeq
+      Project(projected, plan)
     }
   }
 
@@ -936,6 +971,21 @@ object LanceSearchTableFunctions {
     Filter(LessThanOrEqual(rankColumn, Literal(k)), ranking)
   }
 
+  /** Returns canonical top-level columns referenced by a Spark filter expression. */
+  private def filterReferencedColumns(filter: String, schema: StructType): Seq[String] = {
+    val expression = SparkSession.active.sessionState.sqlParser.parseExpression(filter)
+    expression.collect { case attribute: UnresolvedAttribute => attribute.nameParts.head }
+      .distinct
+      .map(name => findField(schema, name).name)
+  }
+
+  /** Conservative eligibility gate: only one-column scalar comparisons are supported initially. */
+  private def isSparkPostfilterable(filter: String): Boolean = {
+    filter.matches(
+      "(?i)\\s*[A-Za-z_][A-Za-z0-9_.]*\\s*(=|<>|>=|<=|>|<)\\s*(NULL|[-+]?[0-9]+(\\.[0-9]+)?|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*)\\s*"
+    ) || filter.matches("(?i)\\s*[A-Za-z_][A-Za-z0-9_.]*\\s+IS\\s+(NOT\\s+)?NULL\\s*")
+  }
+
   private def distributedSearchEnabled: Boolean =
     java.lang.Boolean.parseBoolean(
       SparkSession.active.conf.get("spark.sql.lance.search.distributed.enabled", "false"))
@@ -946,9 +996,9 @@ object LanceSearchTableFunctions {
       return None
     }
     val hasFilter = query.getFilter != null && !query.getFilter.isEmpty
-    if (hasFilter && java.lang.Boolean.TRUE != query.getPrefilter) {
-      Some("post-filtering the global top-k is not supported by the distributed scan")
-    } else if (java.lang.Boolean.FALSE == query.getPrefilter) {
+    if (hasFilter && !isSparkPostfilterable(query.getFilter)) {
+      Some("filter expression is not supported by Spark distributed post-filter")
+    } else if (java.lang.Boolean.FALSE == query.getPrefilter && !hasFilter) {
       Some("prefilter=false is not supported by the distributed scan")
     } else if (query.getLowerBound != null || query.getUpperBound != null) {
       Some("lower_bound/upper_bound are not supported by the distributed Java scanner")

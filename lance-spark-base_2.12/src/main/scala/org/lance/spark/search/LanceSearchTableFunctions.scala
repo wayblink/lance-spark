@@ -16,9 +16,9 @@ package org.lance.spark.search
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{CatalystCompat, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedStar}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, CreateArray, CurrentRow, Descending, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, IsNotNull, IsNull, LessThan, LessThanOrEqual, Literal, NamedExpression, Not, Or, RowFrame, RowNumber, SortOrder, SpecifiedWindowFrame, UnboundedPreceding, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, CreateArray, Descending, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, IsNotNull, IsNull, LessThan, LessThanOrEqual, Literal, NamedExpression, Not, Or, SortOrder}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, DataTypes, MapType, StructField, StructType}
@@ -53,7 +53,6 @@ object LanceSearchTableFunctions {
 
   /** The column lance-core appends to a batch result, naming the query each row belongs to. */
   private val QueryIndexColumn = "query_index"
-  private val BatchRankColumn = "_batch_rank"
   private val NamedArgumentExpressionClass =
     "org.apache.spark.sql.catalyst.expressions.NamedArgumentExpression"
 
@@ -935,11 +934,9 @@ object LanceSearchTableFunctions {
    * to keep k per query rather than k overall, so the rows are ranked inside their query first.
    * Row id breaks ties the way lance-core does (by `_distance`, then row id).
    *
-   * <p>The default is [[LanceBatchTopK]], which keeps k rows of state per query and never sorts the
-   * candidates. `spark.sql.lance.search.batch.merge.mode=spark` selects the window plan instead:
-   * `row_number()` over the query, filtered to the first k. Spark bounds that plan with
-   * `WindowGroupLimit` only below `spark.sql.optimizer.windowGroupLimitThreshold`; above it, the
-   * sort and window materialize every candidate.
+   * <p>[[LanceBatchTopK]] keeps k rows of state per query and never sorts the candidates. The old
+   * `batch.merge.mode=spark` window plan is gone; that value is a deprecated alias for the bounded
+   * merge and only produces a warning, while a misspelled value still fails.
    */
   private def batchRanking(rel: LogicalPlan, k: Integer): LogicalPlan = {
     val partitionSpec = Seq(columnOf(rel, QueryIndexColumn))
@@ -947,7 +944,7 @@ object LanceSearchTableFunctions {
       Seq(
         SortOrder(columnOf(rel, DistanceMetricColumn), Ascending),
         SortOrder(columnOf(rel, RowIdColumn), Ascending))
-    LanceBatchTopK.isBounded(SparkSession.active)
+    LanceBatchTopK.validateMergeMode(SparkSession.active)
     LanceBatchTopK(
       rel,
       k.intValue(),

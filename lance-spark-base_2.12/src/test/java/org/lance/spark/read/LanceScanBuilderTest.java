@@ -460,30 +460,30 @@ public class LanceScanBuilderTest {
     try {
       spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "false");
       int k = 10;
-    SortOrder scoreDescending =
-        new TestSortOrder(LanceConstant.SCORE, SortDirection.DESCENDING, NullOrdering.NULLS_LAST);
-    LanceScanBuilder namespaceBuilder = createFtsScoreBuilder("dir");
-    assertTrue(namespaceBuilder.pushTopN(new SortOrder[] {scoreDescending}, k));
-    assertEquals(k, getNamespaceFtsTopK(namespaceBuilder));
+      SortOrder scoreDescending =
+          new TestSortOrder(LanceConstant.SCORE, SortDirection.DESCENDING, NullOrdering.NULLS_LAST);
+      LanceScanBuilder namespaceBuilder = createFtsScoreBuilder("dir");
+      assertTrue(namespaceBuilder.pushTopN(new SortOrder[] {scoreDescending}, k));
+      assertEquals(k, getNamespaceFtsTopK(namespaceBuilder));
 
-    SortOrder scoreAscending =
-        new TestSortOrder(LanceConstant.SCORE, SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
-    LanceScanBuilder ascendingBuilder = createFtsScoreBuilder("dir");
-    assertFalse(ascendingBuilder.pushTopN(new SortOrder[] {scoreAscending}, k));
-    assertEquals(Integer.MAX_VALUE, getNamespaceFtsTopK(ascendingBuilder));
+      SortOrder scoreAscending =
+          new TestSortOrder(LanceConstant.SCORE, SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
+      LanceScanBuilder ascendingBuilder = createFtsScoreBuilder("dir");
+      assertFalse(ascendingBuilder.pushTopN(new SortOrder[] {scoreAscending}, k));
+      assertEquals(Integer.MAX_VALUE, getNamespaceFtsTopK(ascendingBuilder));
 
-    SortOrder otherColumnAscending =
-        new TestSortOrder("x", SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
-    LanceScanBuilder otherColumnBuilder = createFtsScoreBuilder("dir");
-    assertFalse(otherColumnBuilder.pushTopN(new SortOrder[] {otherColumnAscending}, k));
-    assertEquals(Integer.MAX_VALUE, getNamespaceFtsTopK(otherColumnBuilder));
-    LanceScanBuilder multiColumnBuilder = createFtsScoreBuilder("dir");
-    assertFalse(
-        multiColumnBuilder.pushTopN(new SortOrder[] {scoreDescending, otherColumnAscending}, k));
-    assertEquals(Integer.MAX_VALUE, getNamespaceFtsTopK(multiColumnBuilder));
+      SortOrder otherColumnAscending =
+          new TestSortOrder("x", SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
+      LanceScanBuilder otherColumnBuilder = createFtsScoreBuilder("dir");
+      assertFalse(otherColumnBuilder.pushTopN(new SortOrder[] {otherColumnAscending}, k));
+      assertEquals(Integer.MAX_VALUE, getNamespaceFtsTopK(otherColumnBuilder));
+      LanceScanBuilder multiColumnBuilder = createFtsScoreBuilder("dir");
+      assertFalse(
+          multiColumnBuilder.pushTopN(new SortOrder[] {scoreDescending, otherColumnAscending}, k));
+      assertEquals(Integer.MAX_VALUE, getNamespaceFtsTopK(multiColumnBuilder));
 
-    LanceScanBuilder localBuilder = createFtsScoreBuilder(null);
-    assertFalse(localBuilder.pushTopN(new SortOrder[] {scoreDescending}, k));
+      LanceScanBuilder localBuilder = createFtsScoreBuilder(null);
+      assertFalse(localBuilder.pushTopN(new SortOrder[] {scoreDescending}, k));
     } finally {
       spark.close();
     }

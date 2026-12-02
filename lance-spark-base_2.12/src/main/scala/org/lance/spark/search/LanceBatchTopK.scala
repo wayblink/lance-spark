@@ -66,8 +66,8 @@ object LanceBatchTopK {
   private val sparkAliasWarned = new java.util.concurrent.atomic.AtomicBoolean(false)
 
   /**
-   * How a batch search ranks its queries: `bounded` merges with `k` rows of state per query,
-   * `spark` hands the ranking to Spark's window plan (`row_number()` then `rank <= k`).
+   * How a batch search ranks its queries. `bounded` is the only plan: it merges with `k` rows of
+   * state per query. `spark` (the old window plan) is a deprecated alias, accepted with a warning.
    */
   val MergeModeConf = "spark.sql.lance.search.batch.merge.mode"
 
@@ -76,21 +76,17 @@ object LanceBatchTopK {
 
   val DefaultMergeMode: String = Bounded
 
-  /** Whether the bounded merge is selected, and a clear error for a misspelled mode. */
-  def isBounded(session: SparkSession): Boolean = {
+  /** Validates the configured mode, warning once for the deprecated alias, and rejects typos. */
+  def validateMergeMode(session: SparkSession): Unit = {
     val configured =
       session.conf.getOption(MergeModeConf).map(_.trim.toLowerCase(Locale.ROOT)).getOrElse("")
-    if (configured.isEmpty) {
-      return true
-    }
     configured match {
-      case Bounded => true
+      case "" | Bounded => ()
       case Spark =>
         if (sparkAliasWarned.compareAndSet(false, true)) {
           logger.warn(
             s"$MergeModeConf=$Spark is deprecated; using '$Bounded' bounded merge")
         }
-        true
       case other =>
         throw new IllegalArgumentException(
           s"$MergeModeConf must be '$Bounded' (or deprecated alias '$Spark'), but was '$other'")

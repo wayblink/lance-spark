@@ -859,7 +859,8 @@ public abstract class BaseSparkDistributedVectorSearchTest {
       assertTrue(
           windowNodes.contains("LanceBatchTopKExec"),
           "merge.mode=spark must resolve to the bounded merge, plan: " + windowNodes);
-      assertFalse(windowNodes.contains("WindowExec"), "the deprecated alias must not restore a window");
+      assertFalse(
+          windowNodes.contains("WindowExec"), "the deprecated alias must not restore a window");
       assertFalse(
           windowNodes.contains("WindowGroupLimitExec"),
           "the deprecated alias must not restore a window group limit");

@@ -57,9 +57,7 @@ public final class SearchPlanCache<V> {
     if ("false".equalsIgnoreCase(enabled)) {
       if (ENABLED_ALIAS_WARNED.compareAndSet(false, true)) {
         LOG.warn(
-            "{} is deprecated; use {}=0 to disable the metadata cache",
-            ENABLED_CONF,
-            ENTRIES_CONF);
+            "{} is deprecated; use {}=0 to disable the metadata cache", ENABLED_CONF, ENTRIES_CONF);
       }
       return 0;
     }

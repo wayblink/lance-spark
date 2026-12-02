@@ -94,11 +94,7 @@ public final class DistributedFtsSettings {
 
   /** Whether a full-text query should run as one Spark task per FTS index segment. */
   public static boolean enabled() {
-    try {
-      return booleanConf(ENABLED_CONF, DEFAULT_ENABLED);
-    } catch (RuntimeException e) {
-      return false;
-    }
+    return booleanConf(ENABLED_CONF, DEFAULT_ENABLED);
   }
 
   /** Whether the corpus statistics may be persisted and reused through the sidecar. */

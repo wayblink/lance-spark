@@ -512,8 +512,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       entries = SearchPlanCache.effectiveEntries(SparkSession.active());
     } catch (RuntimeException e) {
       LOG.warn(
-          "Lance search metadata cache disabled: invalid cache configuration ({})",
-          e.getMessage());
+          "Lance search metadata cache disabled: invalid cache configuration ({})", e.getMessage());
     }
     METADATA_CACHE.configure(entries);
     return entries > 0 ? METADATA_CACHE : null;

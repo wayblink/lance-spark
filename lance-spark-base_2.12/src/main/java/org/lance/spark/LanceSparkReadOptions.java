@@ -68,6 +68,16 @@ public class LanceSparkReadOptions implements Serializable {
   public static final String CONFIG_FULL_TEXT_QUERY = "fullTextQuery";
 
   /**
+   * Internal marker the {@code lance_match} predicate rule puts on the relation it pushed a
+   * full-text query into. It is not read by the scan: it tells the deferred-payload rewrite that
+   * this query came from a WHERE-clause search predicate - the plan whose per-segment scan copies
+   * the payload - rather than from a relation a table function planned itself. A table function has
+   * already made that decision, and its per-query {@code deferral} argument has to win over the
+   * session-wide mode.
+   */
+  public static final String CONFIG_FTS_PREDICATE_PUSHDOWN = "ftsPredicatePushdown";
+
+  /**
    * Whether executors should rebuild the namespace client and re-fetch storage options via {@code
    * namespace.describeTable()} when opening a dataset for fragment scans.
    *

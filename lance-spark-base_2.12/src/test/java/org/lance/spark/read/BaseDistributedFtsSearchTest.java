@@ -193,6 +193,240 @@ public abstract class BaseDistributedFtsSearchTest {
     }
   }
 
+  /** The switch that selects the deferred payload plan. */
+  private static final String DEFERRAL_CONF = "spark.sql.lance.search.payload.deferral.mode";
+
+  /**
+   * Deferring the payload on the {@code lance_match} path is the point of card #3348: the
+   * distributed scan returns only what the ranking needs, the global top-k runs first, and the
+   * payload is fetched for those winners. The rows must be the fused plan's rows, score included.
+   *
+   * <p>The deferral only applies to the segment-parallel scan, which is the plan whose per-segment
+   * top-k reads the payload columns and the only one that publishes the snapshot the fetch reads.
+   * With that scan off the query runs in a single task, where the payload is read for the winners
+   * alone, so there is nothing to defer - hence the explicit switch below.
+   */
+  @Test
+  void deferredPayloadServesTheLanceMatchPathWithTheSameRows() {
+    String table = "dist_fts_defer";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    String modeConf = DEFERRAL_CONF;
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(modeConf, "off");
+    try {
+      List<Row> fused = spark.sql(query).collectAsList();
+      assertFalse(fused.isEmpty(), "the fused plan should return hits");
+
+      spark.conf().set(modeConf, "force");
+      String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+      assertTrue(
+          plan.contains("LanceFetchPayload"),
+          "a forced deferral must fetch the payload after the ranking:\n" + plan);
+
+      List<Row> deferred = spark.sql(query).collectAsList();
+      assertEquals(fused.size(), deferred.size(), "same number of rows");
+      for (int i = 0; i < fused.size(); i++) {
+        assertEquals(fused.get(i).getInt(0), deferred.get(i).getInt(0), "row " + i);
+        assertEquals(fused.get(i).getFloat(1), deferred.get(i).getFloat(1), 1e-6f, "score " + i);
+      }
+    } finally {
+      spark.conf().set(modeConf, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * The deferral is off by default: a session that did not opt in must keep planning the fused
+   * distributed scan, with no fetch above the ranking, and the same rows.
+   */
+  @Test
+  void deferralOffKeepsTheFusedLanceMatchPlan() {
+    String table = "dist_fts_defer_off";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DEFERRAL_CONF, "off");
+    try {
+      String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+      assertFalse(
+          plan.contains("LanceFetchPayload"), "mode=off must keep the fused plan:\n" + plan);
+      assertTrue(
+          plan.contains("LanceDistributedFtsScan"),
+          "the fused plan is the segment-parallel scan:\n" + plan);
+      List<Row> fused = spark.sql(query).collectAsList();
+      assertFalse(fused.isEmpty(), "the fused plan should return hits");
+
+      spark.conf().set(DEFERRAL_CONF, "force");
+      assertSameIdAndScore(fused, spark.sql(query).collectAsList());
+    } finally {
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * A filter on a payload column cannot be deferred: {@code id >= 2} has to be applied before the
+   * ranking, while the narrow scan does not read {@code id} at all. Evaluating it after the global
+   * top-k would drop winners and answer a different question, so this shape keeps the fused plan -
+   * and, as the switch promises, still returns the fused rows.
+   */
+  @Test
+  void aFilterOnAPayloadColumnKeepsTheFusedPlan() {
+    String table = "dist_fts_defer_filter";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') AND id >= 2"
+            + " ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DEFERRAL_CONF, "off");
+    try {
+      List<Row> fused = spark.sql(query).collectAsList();
+      assertFalse(fused.isEmpty(), "the filtered query should return hits");
+
+      spark.conf().set(DEFERRAL_CONF, "force");
+      String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+      assertFalse(
+          plan.contains("LanceFetchPayload"),
+          "a filter on a payload column keeps the fused plan:\n" + plan);
+      assertSameIdAndScore(fused, spark.sql(query).collectAsList());
+    } finally {
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * The fetch must hand the winners back in rank order: the deferred plan splits the fetch into
+   * row-id ranges (or reorders them on one task), so an order bug would only show as a mis-ordered
+   * result, not as a missing row.
+   */
+  @Test
+  void deferredPayloadKeepsTheRankOrder() {
+    String table = "dist_fts_defer_rank";
+    createTextTable(table);
+    String query =
+        "SELECT id, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 4";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DEFERRAL_CONF, "off");
+    try {
+      List<Row> fused = spark.sql(query).collectAsList();
+      assertEquals(4, fused.size(), "the corpus has at least four hits");
+
+      spark.conf().set(DEFERRAL_CONF, "force");
+      String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+      assertTrue(plan.contains("LanceFetchPayload"), "the deferral must plan:\n" + plan);
+      List<Row> deferred = spark.sql(query).collectAsList();
+
+      assertSameIdAndScore(fused, deferred);
+      for (int i = 1; i < deferred.size(); i++) {
+        assertTrue(
+            deferred.get(i - 1).getFloat(1) >= deferred.get(i).getFloat(1),
+            "row " + i + " is out of rank order: " + deferred);
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * The payload is fetched by row id for the winners only, so every payload column - including the
+   * search column the narrow scan dropped - and the row identity have to come back unchanged.
+   */
+  @Test
+  void deferredPayloadFetchesTheSearchColumnAndTheRowId() {
+    String table = "dist_fts_defer_body";
+    createTextTable(table);
+    String query =
+        "SELECT id, body, `_rowid`, `_score` FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 4";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DEFERRAL_CONF, "off");
+    try {
+      List<Row> fused = spark.sql(query).collectAsList();
+      assertFalse(fused.isEmpty(), "the fused plan should return hits");
+
+      spark.conf().set(DEFERRAL_CONF, "force");
+      String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+      assertTrue(plan.contains("LanceFetchPayload"), "the deferral must plan:\n" + plan);
+      List<Row> deferred = spark.sql(query).collectAsList();
+
+      assertEquals(fused.size(), deferred.size(), "same number of rows");
+      for (int i = 0; i < fused.size(); i++) {
+        assertEquals(fused.get(i).getInt(0), deferred.get(i).getInt(0), "row " + i);
+        assertEquals(fused.get(i).getString(1), deferred.get(i).getString(1), "body " + i);
+        assertEquals(fused.get(i).getLong(2), deferred.get(i).getLong(2), "rowid " + i);
+        assertEquals(fused.get(i).getFloat(3), deferred.get(i).getFloat(3), 1e-6f, "score " + i);
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * The sort key need not be in the result: Spark then keeps a projection above the sort ({@code
+   * SELECT *} plans as {@code Limit} over {@code Project [id, body]} over the sort), and the
+   * payload is whatever the projection exposes. Deferring that shape is the common case - it is
+   * what a dashboard asks for.
+   */
+  @Test
+  void deferredPayloadServesAQueryThatDoesNotSelectTheScore() {
+    String table = "dist_fts_defer_star";
+    createTextTable(table);
+    String query =
+        "SELECT * FROM "
+            + table
+            + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT 3";
+
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DEFERRAL_CONF, "off");
+    try {
+      List<Row> fused = spark.sql(query).collectAsList();
+      assertFalse(fused.isEmpty(), "the fused plan should return hits");
+
+      spark.conf().set(DEFERRAL_CONF, "force");
+      String plan = spark.sql("EXPLAIN " + query).collectAsList().toString();
+      assertTrue(plan.contains("LanceFetchPayload"), "the deferral must plan:\n" + plan);
+      List<Row> deferred = spark.sql(query).collectAsList();
+
+      assertEquals(fused.size(), deferred.size(), "same number of rows");
+      for (int i = 0; i < fused.size(); i++) {
+        assertEquals(fused.get(i).getInt(0), deferred.get(i).getInt(0), "row " + i);
+        assertEquals(fused.get(i).getString(1), deferred.get(i).getString(1), "body " + i);
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /** Row-by-row comparison of an {@code (id, _score)} result. */
+  private static void assertSameIdAndScore(List<Row> expected, List<Row> actual) {
+    assertEquals(expected.size(), actual.size(), "same number of rows");
+    for (int i = 0; i < expected.size(); i++) {
+      assertEquals(expected.get(i).getInt(0), actual.get(i).getInt(0), "row " + i);
+      assertEquals(expected.get(i).getFloat(1), actual.get(i).getFloat(1), 1e-6f, "score " + i);
+    }
+  }
+
   @Test
   void aSecondQueryReusesTheDatasetAnEarlierTaskOpened() {
     String table = "dist_fts_lease";

@@ -86,6 +86,9 @@ class LanceFtsPredicateRule extends Rule[LogicalPlan] {
 
         val newOptionsMap = new HashMap[String, String](rel.options.asCaseSensitiveMap())
         newOptionsMap.put(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY, ftsJson)
+        // Marks the plan as one this rule produces, which is what the deferred-payload rewrite
+        // looks for: a relation a table function planned itself must keep its own decision.
+        newOptionsMap.put(LanceSparkReadOptions.CONFIG_FTS_PREDICATE_PUSHDOWN, "true")
         val newOptions = new CaseInsensitiveStringMap(newOptionsMap)
 
         val newRel = rel.withArg(_.options)(newOptions)

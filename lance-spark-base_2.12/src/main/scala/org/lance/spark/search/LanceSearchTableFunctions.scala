@@ -718,7 +718,12 @@ object LanceSearchTableFunctions {
     }
   }
 
-  /** Adds the payload columns of the declared schema to the narrow result by row id. */
+  /**
+   * Adds the payload columns of the declared schema to the narrow result by row id.
+   *
+   * <p>The shape itself is built by [[LanceFetchPayloadPlan]], which the `lance_match` rewrite
+   * shares, so the two plan paths cannot drift apart.
+   */
   private def fetchPayload(
       winners: LogicalPlan,
       outputSchema: StructType,
@@ -729,38 +734,18 @@ object LanceSearchTableFunctions {
       source: LanceFetchPayloadSource,
       settings: LancePayloadDeferral.Settings,
       rangeGrouping: Boolean,
-      versionPin: LanceSearchVersionPin): LogicalPlan = {
-    // The payload columns have to be attributes of the child, not invented ones: Spark rejects a
-    // plan whose output names attributes its input does not provide. They are null placeholders
-    // here and this node replaces their values with the fetched payload; the scan below never reads
-    // them, because the placeholder references no input column.
-    val childProjection: Seq[NamedExpression] = outputSchema.fields.map { field =>
-      if (payloadNames.contains(field.name)) {
-        Alias(
-          LancePayloadPlaceholder(field.name, field.dataType, field.nullable),
-          field.name)(): NamedExpression
-      } else {
-        columnOf(winners, field.name)
-      }
-    }.toSeq
-    val child = Project(childProjection, winners)
-    // The placeholder carries the declared data type and nullability, so the node's output can
-    // simply mirror the child: a NOT NULL payload column stays NOT NULL.
-    val columns = child.output
-    val fetched = columns.filter(column => payloadNames.contains(column.name))
-    LanceFetchPayload(
-      child,
-      columns,
-      fetched,
+      versionPin: LanceSearchVersionPin): LogicalPlan =
+    LanceFetchPayloadPlan.attach(
+      winners,
+      outputSchema,
+      payloadNames,
       narrowColumns,
       rankingColumn,
       isBatch,
       source,
-      settings.chunkRows,
-      settings.fetchTasks,
+      settings,
       rangeGrouping,
       versionPin)
-  }
 
   /** The caller-visible projection: `query_id` for a batch, `_rowid` only when it was asked for. */
   private def finishSearch(

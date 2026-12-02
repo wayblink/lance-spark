@@ -226,6 +226,33 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
+  void boundedBatchPreservesPerQueryRangesOrExplainsTheOldBinding() {
+    assumeNamedArguments();
+    String table = createFiveFragmentTable();
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    String sql =
+        "SELECT query_id,id,_distance FROM VECTOR_SEARCH(table => '" + table + "', "
+            + "queries => array('0,0,0,0','4,4,4,4'), k => 3, columns => array('id'), "
+            + "lower_bound => 4.0, upper_bound => 16.0) ORDER BY query_id,_distance,id";
+    if (Boolean.getBoolean("lance.test.require.distance.bounds")) {
+      assertTrue(LanceVectorDistanceBounds.available(), "this validation requires the new binding");
+    }
+    if (!LanceVectorDistanceBounds.available()) {
+      Exception error = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+      assertTrue(rootMessage(error).contains("cannot fall back"), rootMessage(error));
+      return;
+    }
+    Dataset<Row> result = spark.sql(sql);
+    List<Row> rows = result.collectAsList();
+    assertEquals(Arrays.asList(1), idsOfQuery(rows, 0));
+    assertEquals(Arrays.asList(3), idsOfQuery(rows, 1));
+    for (Row row : rows) {
+      assertEquals(4.0f, row.getFloat(2), 1e-5f);
+    }
+    assertTrue(result.queryExecution().executedPlan().toString().contains("LanceDistributed"));
+  }
+
+  @Test
   void queryParallelismIsOnlyAHintOnNamespaceExecution() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),

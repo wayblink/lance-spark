@@ -215,9 +215,14 @@ public abstract class BaseSparkDistributedVectorSearchTest {
     assertEquals(4.0f, rows.get(0).getFloat(1), 1e-4f);
 
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
-    Dataset<Row> fallback = spark.sql(sql);
-    assertEquals(rows, fallback.collectAsList(), "bounds fallback must preserve namespace results");
-    assertTrue(fallback.queryExecution().executedPlan().toString().contains("fallback"));
+    Dataset<Row> result = spark.sql(sql);
+    assertEquals(rows, result.collectAsList(), "bounds must preserve namespace results");
+    String plan = result.queryExecution().executedPlan().toString();
+    if (LanceVectorDistanceBounds.available()) {
+      assertTrue(plan.contains("LanceDistributedSearchScan"), plan);
+    } else {
+      assertTrue(plan.contains("fallback"), plan);
+    }
   }
 
   @Test

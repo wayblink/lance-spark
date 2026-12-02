@@ -998,8 +998,9 @@ object LanceSearchTableFunctions {
       Some("filter expression is not supported by Spark distributed post-filter")
     } else if (java.lang.Boolean.FALSE == query.getPrefilter && !hasFilter) {
       Some("prefilter=false is not supported by the distributed scan")
-    } else if (query.getLowerBound != null || query.getUpperBound != null) {
-      Some("lower_bound/upper_bound are not supported by the distributed Java scanner")
+    } else if ((query.getLowerBound != null || query.getUpperBound != null) &&
+      !LanceVectorDistanceBounds.available()) {
+      Some("lower_bound/upper_bound are not supported by this Lance Java/JNI binding")
     } else {
       None
     }

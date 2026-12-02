@@ -178,6 +178,6 @@ EXPLAIN 的 namespace scan 会直接给出 fallback 原因。分布式 scan 在�
 
 Spark 后过滤已用真实 namespace golden 证明顺序：`k=2, offset=1, filter='id>=1'` 先取最近三行 `[0,1,2]`，过滤为 `[1,2]`，再 offset 得到 `[2]`。分布式路径按同样顺序执行，不补齐被过滤的候选；批量在每个 `query_id` 内独立 top-k 后过滤。过滤引用的存储列只在内部读取，最终投影仍按用户声明；普通比较、AND/OR/NOT、IS NULL 和字面量 IN 使用保守 AST 白名单，其他表达式保留正确退路。`prefilter=true` 仍下推 native，不受该后过滤白名单限制。后过滤采用 fused 读取，显式 `force` 和非法 deferral mode 会明确失败。
 
-验证：base 19 例、Spark 3.5 定向套件 117 例（含 indexed/unindexed、batch、payload deferral 回归），均为 0 failures/errors/skipped；另 6 例全新 JVM 本地 Spark smoke 覆盖分页 golden、NULL 与过滤专用列、命名索引、native 复杂预过滤、版本与 force 边界。未跑全量或性能基准。
+验证：base 19 例、Spark 3.5 定向套件先通过 117 例（含 indexed/unindexed、batch、payload deferral 回归），另 6 例全新 JVM 本地 Spark smoke 覆盖分页 golden、NULL 与过滤专用列、命名索引、native 复杂预过滤、版本与 force 边界。随后邻会话 #3357 以 `d5fb37b` 合入，集成保留其 `vectorPlan` 的 k 窗口和回表切片，后过滤仍保持 fused；新组合重新通过 125 例目标测试及 base 19 例，均为 0 failures/errors/skipped。后过滤已合入 `dev=9627b79`。未跑全量或性能基准。
 
 Native 源码补丁为 lance-fork `ebd4bf5`：Java Query 新增可选 Float bounds，真实 `blocking_scanner` 与 FFI Query 转换都透传；只改其中一条入口不能证明 Scanner 生效。纯 Java API 2 例通过，旧 internal.7 native 的四组真实边界回归先失败，证明不能用旧库做新 Java API 的验收。用户已明确批准 shai 独立目录的 Linux 功能构建与回归；macOS 构建和构件发布未获本次授权。新运行时验证及配套 artifact/pin 完成前，连接器仍使用 internal.7，距离边界继续降级；#3362 不提前完成，#3363 不提前实施。

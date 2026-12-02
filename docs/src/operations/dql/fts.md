@@ -209,15 +209,16 @@ persistence entirely.
 ### Deferring the payload read
 
 A segment task returns its own local top-k, so the fused plan reads `segments x k` payload rows per
-query even though only the global `k` survive. Set
-`spark.sql.lance.search.payload.deferral.mode=auto` - or `force` to require it - to read only
-`_score` and `_rowid` in the segment tasks and fetch the payload columns of the global winners by
-row id afterwards, reducing the payload read to `k` rows:
+query even though only the global `k` survive. Both full-text entry points - the `SEARCH(...)` table
+function and the `WHERE lance_match(...) ORDER BY _score DESC LIMIT k` predicate form - defer that
+read by default: their segment tasks return only `_score` and `_rowid`, Spark ranks globally, and
+the payload columns of the winners are fetched by row id afterwards, reducing the payload read to
+`k` rows. Outside the calibrated `k` window they keep the fused plan, which is cheaper there:
 
 ```sql
 SET spark.sql.lance.search.fts.distributed.enabled=true;
-SET spark.sql.lance.search.payload.deferral.mode=auto;
 
+-- No deferral setting: k=100 is inside the default window, so SEARCH defers the payload.
 SELECT uniq_id, _score
 FROM SEARCH(table => 'lance.db.documents',
             query => 'vector database',
@@ -226,13 +227,11 @@ FROM SEARCH(table => 'lance.db.documents',
             k => 100);
 ```
 
-The same switch also defers the payload of the `lance_match` predicate form, which is the shape
-most SQL clients and the benchmarks use - the `LIMIT` over `ORDER BY _score DESC` has to sit
-directly above the scan:
+The predicate form is the shape most SQL clients and the benchmarks use - the `LIMIT` over
+`ORDER BY _score DESC` has to sit directly above the scan - and defers on the same default:
 
 ```sql
 SET spark.sql.lance.search.fts.distributed.enabled=true;
-SET spark.sql.lance.search.payload.deferral.mode=auto;
 
 SELECT uniq_id, _score
 FROM lance.db.documents
@@ -240,6 +239,19 @@ WHERE lance_match(content, 'vector database')
 ORDER BY _score DESC
 LIMIT 100;
 ```
+
+`spark.sql.lance.search.payload.deferral.mode` controls every search path and defaults to `auto`.
+For the text paths, `auto` chooses by the requested `k`, not by the payload volume. The fused plan
+copies `k` payload rows per segment, while the deferred fetch reads the `k` winners by row id: at
+small `k` the fetch's fixed job overhead is larger than the copies it removes, and at large `k` its
+random winner reads grow with `k` and lose to the fused copy. `auto` therefore defers only when `k`
+is inside the window set by `spark.sql.lance.search.fts.payload.deferral.auto.min.k` and
+`spark.sql.lance.search.fts.payload.deferral.auto.max.k`, whose defaults are 25 and 200, and keeps
+the fused plan outside it. The same window applies to both text entry points. Set either bound to
+move the window; `force` always defers and `off` always keeps the fused plan. For `VECTOR_SEARCH`
+the same `auto` uses the per-unit payload byte threshold instead - see [deferred payload
+fetch](../../config.md#deferred-payload-fetch) - so `off` is the one-switch rollback for every
+search path.
 
 The deferred plan runs on the segment-parallel scan only. A `SEARCH` query that cannot use it - a
 `multi_match` over several columns, a pushed filter, a branch or tag read, or the distributed scan
@@ -253,19 +265,14 @@ plan for the `lance_match` form: it has to be applied before the ranking, while 
 reads only `_score` and `_rowid` until the top-k is final, so evaluating it afterwards could drop
 winners.
 
-`auto` chooses by the requested `k`, not by the payload volume. The fused plan copies `k` payload
-rows per segment, while the deferred fetch reads the `k` winners by row id: at small `k` the fetch's
-fixed job overhead is larger than the copies it removes, and at large `k` its random winner reads
-grow with `k` and lose to the fused copy. `auto` therefore defers only when `k` is inside the
-window set by `spark.sql.lance.search.fts.payload.deferral.auto.min.k` and
-`spark.sql.lance.search.fts.payload.deferral.auto.max.k`, whose defaults are 25 and 200, and keeps
-the fused plan outside it. Set either bound to move the window, or use `force` to defer for any
-`k`. The defaults were measured on a 100M corpus with 317 segments; a very different segment count,
-rows per segment, or payload width moves the boundary, so re-measure it on the deployment's own
-shape.
+The window defaults were calibrated on a 10M and a 100M corpus (about 326k rows per FTS index
+segment at either scale): `k=100` was inside the span where the deferred plan won, while `k=10` and
+`k=2000` were outside it. Because the boundary depends on rows per segment and payload width rather
+than on the table size alone, a deployment with a very different segment density should re-measure
+it, and can use an explicit `off` or `force` in the meantime.
 
-The session switch and the window are one layer; a single query can override both with the optional
-`deferral` argument:
+The session switch and the window are one layer; a single `SEARCH` query can override both with the
+optional `deferral` argument:
 
 ```sql
 -- one query: defer even outside the window, or force the fused plan, without touching the session
@@ -281,11 +288,9 @@ FROM SEARCH(table => 'lance.db.documents',
 The argument is case-insensitive and accepts `off`, `auto` and `force`, and it wins over
 `spark.sql.lance.search.payload.deferral.mode` in both directions: `deferral => 'force'` defers for
 any `k`, `deferral => 'off'` keeps the fused plan, and `deferral => 'auto'` applies the k window
-even when the session says `force`. Without the argument the session mode decides, and under
-`auto` the window does. `force` still fails at planning time when the query cannot run the
-segment-parallel scan. The window defaults were calibrated on a 100M corpus with about 326k rows
-per FTS index segment; on a different scale or segment density, prefer an explicit
-`deferral => 'force'` or `deferral => 'off'`, or re-calibrate the two bounds.
+even when the session says `force`. The predicate form has no per-query argument, so it follows the
+session switch and the window. `force` still fails at planning time when a `SEARCH` query cannot
+run the segment-parallel scan.
 
 The fetch runs on up to `spark.sql.lance.search.payload.deferral.fetch.tasks` partitions (default
 8, `0` keeps one task). A single full-text query's winners are split into contiguous rank slices, so

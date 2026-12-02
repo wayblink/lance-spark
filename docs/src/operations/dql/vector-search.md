@@ -313,9 +313,15 @@ through Spark's sort or exchange.
 
 | Value | Behaviour |
 | --- | --- |
-| `off` (default) | Fused only: the native search reads payload inside every unit. |
-| `auto` | Defer when one unit's estimated payload volume (`num_results x queries x row width`) reaches `spark.sql.lance.search.payload.deferral.min.bytes` (default 32 MiB). A payload column that cannot be fetched by row id falls back to the fused plan with a warning. |
+| `off` | Fused only: the native search reads payload inside every unit. |
+| `auto` (default) | Defer when one unit's estimated payload volume (`num_results x queries x row width`) reaches `spark.sql.lance.search.payload.deferral.min.bytes` (default 32 MiB). A payload column that cannot be fetched by row id falls back to the fused plan with a warning. |
 | `force` | Defer whenever the result carries a payload column, and **fail** if one of them cannot be fetched by row id instead of quietly running the fused plan. |
+
+The switch is shared with the text paths and defaults to `auto` everywhere. For `VECTOR_SEARCH` the
+decision uses the byte threshold above; for `SEARCH(...)` and `WHERE lance_match(...)` it uses the
+calibrated `k` window instead. `off` is the one-switch rollback for every search path, and a
+`SEARCH` query's own `deferral` argument wins over the session value. See [deferring the payload
+read](fts.md#deferring-the-payload-read).
 
 With deferral, each unit reads only `_distance` and `_rowid` (plus `query_index` for a batch), Spark
 ranks the candidates exactly as before, and the payload for the winners is then read by stable row

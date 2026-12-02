@@ -186,20 +186,22 @@ estimate's limits.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `spark.sql.lance.search.payload.deferral.mode` | `off` | `off` reads the payload inside each search task (fused). `auto` defers it to a row-id fetch: for `VECTOR_SEARCH` when one unit's estimated payload volume reaches the threshold below, for the text paths (`SEARCH`, and `WHERE lance_match(...) ORDER BY _score DESC LIMIT k`) when the requested `k` is inside the k window below. Both fall back to fused when a payload column cannot be fetched by row id, and a `SEARCH` query can override the mode for itself with `deferral => 'off' | 'auto' | 'force'`. `force` always defers and fails on such a column; a `SEARCH` query that cannot run the segment-parallel scan fails under `force` too, because only that plan publishes the snapshot the fetch needs. A `lance_match` plan whose shape cannot be deferred (a filter, several sort keys, a metadata payload column, the distributed scan off) keeps the fused plan in every mode instead of failing, because the switch is session-wide. See [VECTOR_SEARCH execution](operations/dql/vector-search.md#deferring-the-payload-read) and [full-text search](operations/dql/fts.md#deferring-the-payload-read). |
-| `spark.sql.lance.search.payload.deferral.min.bytes` | `33554432` | `auto` threshold for `VECTOR_SEARCH` on `num_results x queries x estimated row width`, the payload volume a single search task reads. It does not apply to `SEARCH` or `lance_match`, whose `auto` uses the k window below. |
-| `spark.sql.lance.search.fts.payload.deferral.auto.min.k` | `25` | Lower bound of the `k` window that `SEARCH`'s `auto` defers in. At smaller `k` the row-id fetch's fixed job overhead is larger than the per-segment payload copies it removes. |
-| `spark.sql.lance.search.fts.payload.deferral.auto.max.k` | `200` | Upper bound of that window. At larger `k` the fetch's random winner reads grow with `k` and the fused copy wins. |
+| `spark.sql.lance.search.payload.deferral.mode` | `auto` | `auto` defers the payload to a row-id fetch when the measured cost model says it is cheaper: for `VECTOR_SEARCH` when one unit's estimated payload volume reaches the threshold below, for both text paths (`SEARCH`, and `WHERE lance_match(...) ORDER BY _score DESC LIMIT k`) when the requested `k` is inside the k window below. `off` reads the payload inside each search task (fused) on every path, the one-switch rollback. Both fall back to fused when a payload column cannot be fetched by row id, and a `SEARCH` query can override the mode for itself with `deferral => 'off' | 'auto' | 'force'`. `force` always defers and fails on such a column; a `SEARCH` query that cannot run the segment-parallel scan fails under `force` too, because only that plan publishes the snapshot the fetch needs. A `lance_match` plan whose shape cannot be deferred (a filter, several sort keys, a metadata payload column, the distributed scan off) keeps the fused plan in every mode instead of failing, because the switch is session-wide. See [VECTOR_SEARCH execution](operations/dql/vector-search.md#deferring-the-payload-read) and [full-text search](operations/dql/fts.md#deferring-the-payload-read). |
+| `spark.sql.lance.search.payload.deferral.min.bytes` | `33554432` | `auto` threshold for `VECTOR_SEARCH` on `num_results x queries x estimated row width`, the payload volume a single search task reads. It does not apply to the text paths (`SEARCH` and `lance_match`), whose `auto` uses the k window below. |
+| `spark.sql.lance.search.fts.payload.deferral.auto.min.k` | `25` | Lower bound of the `k` window that the text paths' (`SEARCH` and `lance_match`) `auto` defers in. At smaller `k` the row-id fetch's fixed job overhead is larger than the per-segment payload copies it removes. |
+| `spark.sql.lance.search.fts.payload.deferral.auto.max.k` | `200` | Upper bound of that window, for both text paths. At larger `k` the fetch's random winner reads grow with `k` and the fused copy wins. |
 | `spark.sql.lance.search.payload.deferral.chunk.rows` | `1024` | Row cap per deferred payload fetch request. A ~16 MiB payload budget computed from the dataset's real Arrow schema lowers it for wide rows, so a 2560-dimensional vector payload fetches far fewer rows per request. |
 | `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | Number of Spark tasks a single full-text query's deferred payload fetch splits into. The winners are split into contiguous rank slices, so the partitions concatenate back into ranking order; the count is bounded by the winner count. `0` keeps the single-task behaviour. The batch vector path keeps its request-sized split. Each task still issues `chunk.rows`-sized requests, so this changes parallelism without raising the per-request memory bound. |
 
 The deferred shape keeps the ranking contract identical: the same per-unit top-k candidates, the
 same `(distance, rowid)` tie-break, and the same `_distance` values. It only changes where the
 payload columns are read, and it verifies each fetched row id rather than trusting response order.
-`SEARCH` uses the same switch and the same fetch: its candidates are the query's `k`, `_score`
-plays the role of `_distance`, and the fetch reads the payload columns of the global top-k instead
-of `segments x k` copies. It applies only to the segment-parallel plan; see [deferring the payload
-read](operations/dql/fts.md#deferring-the-payload-read).
+The text paths (`SEARCH` and `lance_match`) use the same switch and the same fetch: their
+candidates are the query's `k`, `_score` plays the role of `_distance`, and the fetch reads the
+payload columns of the global top-k instead of `segments x k` copies. They apply only to the
+segment-parallel plan; see [deferring the payload
+read](operations/dql/fts.md#deferring-the-payload-read). The switch defaults to `auto`, which is
+the k window for both text paths and the byte threshold for `VECTOR_SEARCH`.
 Executors refresh namespace credentials for the fetch the same way the search tasks do, and the
 credentials themselves are kept out of the plan text.
 

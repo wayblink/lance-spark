@@ -241,6 +241,51 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   /**
+   * The predicate form has no per-query argument surface, so it reads the same session switch and
+   * the same default as {@code SEARCH}: {@code auto} inside the calibrated window, fused outside
+   * it, and an explicit {@code off} restores the fused plan.
+   */
+  @Test
+  void lanceMatchDefaultsToTheAutoWindow() {
+    String table = "dist_fts_default_auto";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().unset(DEFERRAL_CONF);
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+
+      for (int k : new int[] {10, 2000}) {
+        String plan =
+            spark.sql("EXPLAIN " + lanceMatchTopKSql(table, k)).collectAsList().toString();
+        assertFalse(
+            plan.contains("LanceFetchPayload"),
+            "an unset switch keeps lance_match fused outside the window for k=" + k + ":\n" + plan);
+        assertTrue(
+            plan.contains("LanceDistributedFtsScan"),
+            "the fused plan is still the segment-parallel scan for k=" + k + ":\n" + plan);
+      }
+      String inside =
+          spark.sql("EXPLAIN " + lanceMatchTopKSql(table, 100)).collectAsList().toString();
+      assertTrue(
+          inside.contains("LanceFetchPayload"),
+          "an unset switch must default lance_match to auto inside the window:\n" + inside);
+
+      spark.conf().set(DEFERRAL_CONF, "off");
+      String fused =
+          spark.sql("EXPLAIN " + lanceMatchTopKSql(table, 100)).collectAsList().toString();
+      assertFalse(
+          fused.contains("LanceFetchPayload"),
+          "an explicit mode=off must win over the lance_match default:\n" + fused);
+    } finally {
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
    * The deferral is off by default: a session that did not opt in must keep planning the fused
    * distributed scan, with no fetch above the ranking, and the same rows.
    */
@@ -1365,6 +1410,14 @@ public abstract class BaseDistributedFtsSearchTest {
         + "))";
   }
 
+  /** The predicate form with the top-k directly above the scan, as the deferred rewrite expects. */
+  private static String lanceMatchTopKSql(String table, int k) {
+    return "SELECT id, `_score` FROM "
+        + table
+        + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC LIMIT "
+        + k;
+  }
+
   /** The same top-k answered by the WHERE-clause form of the same query. */
   private static String lanceMatchSql(String table, int k) {
     return "SELECT id, `_score` FROM (SELECT id, `_score` FROM "
@@ -1453,14 +1506,16 @@ public abstract class BaseDistributedFtsSearchTest {
     createTextTable(table);
     try {
       spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().unset(DEFERRAL_MODE_CONF);
       String plan = explain(orderedSearchTableSql(table, 3, "id"));
       assertTrue(
           plan.contains("LanceDistributedFtsScan"),
           "SEARCH must ride the segment-parallel FTS scan:\n" + plan);
       assertFalse(
           plan.contains("LanceFetchPayload"),
-          "with the deferral off the payload is read by the scan itself:\n" + plan);
+          "k=3 is below the default window, so the payload stays fused:\n" + plan);
     } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
       spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
     }
   }
@@ -1763,6 +1818,42 @@ public abstract class BaseDistributedFtsSearchTest {
       assertTrue(
           explain(orderedSearchTableSql(table, 100, "id")).contains("LanceFetchPayload"),
           "the default window defers k=100");
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  /**
+   * With no session setting and no per-query argument, {@code SEARCH} defaults to {@code auto} over
+   * its calibrated window; an explicit {@code off} still restores the fused plan.
+   */
+  @Test
+  void searchDefaultsToTheAutoWindowWithoutAnExplicitMode() {
+    assumeSearchFunction();
+    String table = "fts_tvf_default_auto";
+    createTextTable(table);
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().unset(DEFERRAL_MODE_CONF);
+      spark.conf().unset(FTS_AUTO_MIN_K_CONF);
+      spark.conf().unset(FTS_AUTO_MAX_K_CONF);
+
+      for (int k : new int[] {10, 2000}) {
+        assertFalse(
+            explain(orderedSearchTableSql(table, k, "id")).contains("LanceFetchPayload"),
+            "an unset switch keeps SEARCH fused outside the window for k=" + k);
+      }
+      assertTrue(
+          explain(orderedSearchTableSql(table, 100, "id")).contains("LanceFetchPayload"),
+          "an unset switch must default SEARCH to auto inside the window for k=100");
+
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      assertFalse(
+          explain(orderedSearchTableSql(table, 100, "id")).contains("LanceFetchPayload"),
+          "an explicit mode=off must win over the SEARCH default");
     } finally {
       spark.conf().set(DEFERRAL_MODE_CONF, "off");
       spark.conf().unset(FTS_AUTO_MIN_K_CONF);

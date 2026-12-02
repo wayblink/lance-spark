@@ -64,7 +64,7 @@ object LancePayloadDeferral {
   val FtsAutoMinKConf = "spark.sql.lance.search.fts.payload.deferral.auto.min.k"
   val FtsAutoMaxKConf = "spark.sql.lance.search.fts.payload.deferral.auto.max.k"
 
-  val DefaultMode = "off"
+  val DefaultMode = "auto"
   val DefaultMinBytes = 32L * 1024 * 1024
   val DefaultChunkRows = 1024
   val DefaultFetchTasks = 8

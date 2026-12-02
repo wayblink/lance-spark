@@ -556,7 +556,7 @@ object LanceSearchTableFunctions {
           dataset,
           indices.asJava,
           column,
-          namespaceExecution = true)
+          true)
       if (selected.isPresent && query.getDistanceType != null) {
         val index = selected.get()
         val metric = VectorIndexSelection.resolveIndexMetric(dataset, index)
@@ -564,7 +564,7 @@ object LanceSearchTableFunctions {
           index,
           query.getDistanceType,
           metric,
-          fastSearch = java.lang.Boolean.TRUE.equals(query.getFastSearch))
+          java.lang.Boolean.TRUE.equals(query.getFastSearch))
       }
     } catch {
       case e: IllegalArgumentException => throw e

@@ -559,19 +559,18 @@ object LanceSearchTableFunctions {
         logger.warn(
           "Ignoring query_parallelism on namespace VECTOR_SEARCH; it is a performance hint only")
       }
-      validateNamespaceVectorSearch(query)
-      searchRelation(functionName, schema, query, resolved, fallbackReason)
+      val (namespaceQuery, metricFallback) = prepareNamespaceVectorSearch(query)
+      val effectiveFallback = metricFallback.orElse(fallbackReason)
+      metricFallback.foreach(reason => logger.warn(s"$functionName uses exact flat fallback: $reason"))
+      searchRelation(functionName, schema, namespaceQuery, resolved, effectiveFallback)
     }
   }
 
-  /**
-   * The namespace API exposes neither index selection nor the index metric it chose. Validate the
-   * same single-index/metric contract on the driver before queryTable can silently pick an index or
-   * fall back to flat search. A bypassed search deliberately does not consult vector indexes.
-   */
-  private def validateNamespaceVectorSearch(query: LanceSearchQuery): Unit = {
+  /** Namespace requests cannot name an index; use flat search when implicit selection is unsafe. */
+  private def prepareNamespaceVectorSearch(
+      query: LanceSearchQuery): (LanceSearchQuery, Option[String]) = {
     if (java.lang.Boolean.TRUE.equals(query.getBypassVectorIndex)) {
-      return
+      return (query, None)
     }
     val dataset = Utils
       .openDatasetBuilder(query.getReadOptions)
@@ -581,21 +580,44 @@ object LanceSearchTableFunctions {
     try {
       val indices = dataset.describeIndices(new IndexCriteria.Builder().build()).asScala.toSeq
       val column = Option(query.getVectorColumn).filter(_.nonEmpty).getOrElse("vector")
-      val selected =
-        VectorIndexSelection.requireUnambiguousIndexOnColumn(
-          dataset,
-          indices.asJava,
-          column,
-          true)
+      val selected = VectorIndexSelection.selectIndexOnColumn(
+        dataset,
+        indices.asJava,
+        column,
+        query.getDistanceType,
+        true)
+      val pinned = query.toBuilder.version(dataset.version()).build()
+      val fastSearch = java.lang.Boolean.TRUE.equals(query.getFastSearch)
+      if (!selected.isPresent && query.getDistanceType != null) {
+        if (fastSearch) {
+          throw new IllegalArgumentException(
+            s"fast_search cannot use a vector index with distance_type '${query.getDistanceType}': " +
+              "no matching index exists on the selected column")
+        }
+        return (
+          pinned.toBuilder.bypassVectorIndex(true).build(),
+          Some(s"no vector index matches distance_type '${query.getDistanceType}'; exact flat search"))
+      }
       if (selected.isPresent && query.getDistanceType != null) {
         val index = selected.get()
-        val metric = VectorIndexSelection.resolveIndexMetric(dataset, index)
-        VectorIndexSelection.requireCompatibleMetric(
-          index,
-          query.getDistanceType,
-          metric,
-          java.lang.Boolean.TRUE.equals(query.getFastSearch))
+        val vectorNames = indices.filter(VectorIndexSelection.isVectorIndex).map(_.getName).toSet
+        val fieldId = index.getFieldIds.get(0)
+        val first = dataset.getIndexes.asScala.find(segment =>
+          vectorNames.contains(segment.name()) && !segment.fields().isEmpty &&
+            segment.fields().get(0) == fieldId)
+        if (!first.exists(_.name() == index.getName)) {
+          if (fastSearch) {
+            throw new IllegalArgumentException(
+              "fast_search cannot use the matching index through namespace queryTable; enable " +
+                "spark.sql.lance.search.distributed.enabled and specify index => '<name>'")
+          }
+          return (
+            pinned.toBuilder.bypassVectorIndex(true).build(),
+            Some("namespace queryTable cannot select the matching index; exact flat search " +
+              s"with distance_type '${query.getDistanceType}'"))
+        }
       }
+      (pinned, None)
     } catch {
       case e: IllegalArgumentException => throw e
       case e: Exception =>

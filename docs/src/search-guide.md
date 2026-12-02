@@ -274,12 +274,12 @@ ORDER BY query_id, _distance;
 | `nprobes` | Integer | 否 | Lance 决定 | 每个段探测的 IVF 列表数；提高可增加召回，也增加扫描量 |
 | `ef` | Integer | 否 | Lance 决定 | 图索引搜索参数；当前 SQL 建索引不创建图索引 |
 | `refine_factor` | Integer | 否 | Lance 决定 | 过取 `k × refine_factor` 个候选，用原始向量重排 |
-| `index` / `index_name` | String | 否 | 同列仅一个向量索引时隐式使用；多索引必须指定 | 按名选择索引；仅分布式路径支持，未指定时不会再按 manifest 顺序暗选 |
-| `query_parallelism` | Integer | 否 | 未设置；取值 `-1`/`0`/正整数 | 单查询内分区并行度：`-1` 使用 CPU 池，`0` 自动策略，正数限制并行度；仅分布式路径支持 |
-| `lower_bound` / `upper_bound` | Float | 否 | — | 距离边界；分布式路径不支持 |
+| `index` / `index_name` | String | 否 | 未命名时按显式 metric 唯一匹配；未设 metric 的多索引仍报歧义 | 按名选择仅分布式路径支持；没有 metric 匹配索引时允许精确平扫降级 |
+| `query_parallelism` | Integer | 否 | 未设置；取值 `-1`/`0`/正整数 | 单查询内分区并行度：`-1` 使用 CPU 池，`0` 自动策略，正数限制并行度；namespace 路径忽略并 WARN |
+| `lower_bound` / `upper_bound` | Float | 否 | — | 距离边界；可表达的单查询自动退回 namespace，保留范围语义 |
 | `bypass_vector_index` | Boolean | 否 | `false` | 绕过向量索引，走精确 flat KNN |
 | `fast_search` | Boolean | 否 | `false` | 只搜索已索引 fragment；不能与 `bypass_vector_index` 同时为 `true` |
-| `prefilter` | Boolean | 否 | 路径相关 | 分布式路径不接受 `false`；带过滤查询必须为 `true` |
+| `prefilter` | Boolean | 否 | 路径相关 | `true` 在 top-k 前过滤；省略或 `false` 的后过滤单查询会退回 namespace，不能等价降级的批量/命名索引组合仍报错 |
 | `with_row_id` | Boolean | 否 | `false` | 输出 `_rowid` |
 
 ### 4.6 结果与排序
@@ -298,7 +298,7 @@ SET spark.sql.lance.search.distributed.enabled=true;
 
 分布式路径为每个向量索引段创建一个搜索单元，并为每个未覆盖 fragment 创建 flat KNN 单元，最后全局归并。`bypass_vector_index=true` 只走 flat 单元；`fast_search=true` 只使用已索引单元，可能漏掉未索引数据。
 
-同一列上存在多个向量索引时，未指定 `index` 的查询会在规划期失败并列出可用索引，不会按 manifest 顺序或名字顺序暗选。需要明确控制时，使用：
+同一列上存在多个向量索引时，显式 `distance_type` 可以选出唯一的度量匹配索引；多个同度量索引或没有指定度量仍会报歧义并列出名字，不按 manifest 顺序暗选。需要明确控制时，使用：
 
 ```sql
 SET spark.sql.lance.search.distributed.enabled=true;
@@ -313,7 +313,7 @@ FROM VECTOR_SEARCH(
 ORDER BY _distance;
 ```
 
-`index` 只决定索引，不会静默回退到其他索引。名字不存在、索引度量与 `distance_type` 冲突、或同时给出的 `vector_column` 与索引列不一致，都会在规划期报错。未指定 `index` 时，同列只能有一个向量索引；显式 `distance_type` 与它的度量冲突（或度量无法确认）会硬失败，不再回退 flat，`fast_search=true` 也会失败。`bypass_vector_index=true` 跳过索引选择与度量校验，仍可做精确 flat 扫描。namespace 非分布式路径无法按名选择索引，遇到多索引歧义时会提示开启 `spark.sql.lance.search.distributed.enabled` 并用 `index => '<name>'`。
+指定 `index` 后，名字不存在、索引度量与 `distance_type` 冲突、或同时给出的 `vector_column` 与索引列不一致，仍在规划期报错。未命名索引而显式指定度量时，分布式路径优先使用唯一匹配索引；没有可用匹配索引则按请求度量精确平扫并说明原因，`fast_search=true` 则拒绝这种降级。namespace 不能按名选索引：如果无法保证它会选择这个匹配索引，就显式转为精确平扫，避免查错索引；需要强制使用索引时，应开启分布式并指定 `index`。`bypass_vector_index=true` 始终跳过索引搜索。
 
 ### 4.8 向量索引维护
 
@@ -498,11 +498,11 @@ LIMIT 20;
 SET spark.sql.lance.search.fts.distributed.enabled=true;
 ```
 
-driver 只计算一次全语料统计，各段用相同统计打分，因此结果与整索引扫描一致。若索引没有覆盖全部 fragment，分布式规划会直接失败，而不是静默少搜数据。
+driver 只计算一次全语料统计，各段用相同统计打分。若索引没有覆盖全部 fragment，查询会退回 namespace 或已有本地 FTS 路径，不漏掉追加后未索引的数据，并以 WARN 说明原因；namespace 路径的 `EXPLAIN` 也会标明降级。`auto` 同时保留融合取数，避免回表拿不到快照。空表在 `off`/`auto` 下返回空结果。降级与关闭分布式的行为一致，但不修复 Lance native 部分覆盖与完整覆盖之间的 BM25 分数差异。
 
 分布式 FTS 的段任务原本各自读取本地 top-k 的 payload，全局只需要其中 `k` 行。`spark.sql.lance.search.payload.deferral.mode=auto` 默认开启延迟取数：段任务只返回 `_score` 和 `_rowid`，全局排序后按 rowid 回表。
 
-文本 `auto` 使用 `k` 窗口，默认 `[25, 200]`；窗口外保持 fused 路径。这个窗口是在约 326k 行/段的 10M 和 100M 语料上校准的，段密度或 payload 宽度差异很大的部署应重新测量。单条 `SEARCH` 可以用 `deferral => 'force'` 或 `deferral => 'off'` 覆盖 session 设置；`force` 遇到不能满足段级计划的 `SEARCH` 会报错。`WHERE lance_match(...)` 形式没有单查询覆盖参数，计划不可延迟时即使 `force` 也保持 fused，避免 session 级开关让所有复杂查询失败。
+文本 `auto` 使用 `k` 窗口，默认 `[25, 200]`；窗口外保持 fused 路径。这个窗口是在约 326k 行/段的 10M 和 100M 语料上校准的，段密度或 payload 宽度差异很大的部署应重新测量。单条 `SEARCH` 可以用 `deferral => 'force'` 或 `deferral => 'off'` 覆盖 session 设置；`force` 遇到不能满足段级计划的 `SEARCH` 会报错。`WHERE lance_match(...)` 形式没有单查询覆盖参数。多数不可改写的查询形状在会话 `force` 下仍保持融合；已经进入延迟取数资格判断后发现部分覆盖或空表，则会明确报告不能满足 `force`，不会带着缺失快照继续回表。
 
 ## 6. 混合检索
 
@@ -663,7 +663,7 @@ lease 不会跨版本、凭证或 namespace 复用，也不会为 `latest` 缓�
 
 1. **先保证语义正确.** `lower_case`、`stem`、`remove_stop_words`、`ascii_folding` 会改变命中集合和 BM25 分数；需要短语时一定开 `with_position`。修改这些参数需要重建索引。
 2. **控制段数.** FTS 段数影响构建并行度、查询 task 数、固定开销和缓存压力。与向量不同，FTS 可以 `OPTIMIZE INDEX` 合并段，因此可以后续调整。
-3. **保持完整覆盖.** 分布式 FTS 要求索引覆盖全部 fragment。追加数据后先 `SHOW INDEXES`，再 `REFRESH INDEX`；依赖分数阈值时，先确保 `indexed_percent=100`。
+3. **保持完整覆盖.** 分布式 FTS 要求索引覆盖全部 fragment；部分覆盖会安全退回普通读取，可能更慢。追加数据后先 `SHOW INDEXES`，再 `REFRESH INDEX`；依赖分数阈值时，先确保 `indexed_percent=100`。
 4. **给 top-k 留出下推空间.** `ORDER BY _score DESC LIMIT k` 是最有利的形状。额外过滤、模糊查询、多列 `multi_match`、聚合、branch/tag 或同分稳定排序要求，可能让查询回到默认路径。
 5. **按实际段密度调延迟取数窗口.** 默认 `[25, 200]` 只是校准起点。段密度和 payload 宽度都会改变 fused 与回表之间的成本边界；差异很大时，用 `off`/`force` 做 A/B，而不是全局盲开。
 6. **稳定工作负载再开 grouping.** affinity 默认开启；grouping 默认关闭。先确认缓存确实驻留，再比较一段一 task 与每 core 一组段的 p50/p95 和读取字节。
@@ -686,10 +686,10 @@ lease 不会跨版本、凭证或 namespace 复用，也不会为 `latest` 缓�
 | `SEARCH` 在 Spark 3.4 上报参数错误 | `search_columns` 需要命名参数；改用 `WHERE lance_match(...)` |
 | 向量索引创建失败，提示不是 fixed-size list | 普通 `ARRAY<FLOAT>` 不能后加维度；按示例重建表 |
 | 向量维度报错 | `ivf_rq` 要求维度是 8 的倍数 |
-| 带过滤的分布式向量查询报错 | 分布式只能 prefilter；显式设置 `prefilter=true`，或关闭分布式使用 namespace 后过滤语义 |
+| 带过滤的分布式向量查询报错 | 普通单查询会保持后过滤语义退回 namespace；若还带批量或命名索引，当前退路不能保持合同，会明确解释失败 |
 | 指定 `index` 报错 | 按名选择只在分布式向量路径支持；开启 `spark.sql.lance.search.distributed.enabled` |
-| 查询结果与预期索引不一致 | 同列多索引未指定 `index` 现在会在规划期报错；使用 `index => 'name'`，并确认度量匹配 |
-| `distance_type` 与索引度量冲突 | 两种执行路径都会硬失败；省略 `distance_type`、换用度量匹配的索引，或用 `bypass_vector_index=true` 走精确平扫 |
+| 查询结果与预期索引不一致 | 使用 `index => 'name'` 或显式 `distance_type` 消除歧义；namespace 不能保证选中匹配索引时会转精确平扫 |
+| `distance_type` 与索引度量冲突 | 命名索引仍报错；未命名时先匹配度量，再平扫降级。`fast_search=true` 不允许平扫 |
 | 短语查询失败 | 建索引时没有 `with_position=true`；重建 FTS 索引 |
 | 分布式 FTS 没生效 | 检查是否简单单列 `match`、无模糊/过滤/聚合、非 branch/tag、索引是否全覆盖 |
 | `REFRESH INDEX` 向量参数冲突 | 显式参数与原构建不同；去掉参数或保持一致，改参数请重建索引 |

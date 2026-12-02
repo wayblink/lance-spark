@@ -336,20 +336,19 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
   }
 
   @Test
-  void explicitMetricMismatchFailsInsteadOfFallingBack() throws Exception {
+  void implicitIndexMetricMismatchFallsBackToExactFlat() throws Exception {
     String table = createTable("idx_metric_mismatch", 4);
     List<Integer> fragments = fragmentIds(table);
     buildSegmentPerFragment(table, fragments, DistanceType.Cosine);
-
+    List<Row> exact =
+        collect(
+            vectorSearchSql(table, 10, ", distance_type => 'l2', bypass_vector_index => true"),
+            false);
     for (boolean distributed : new boolean[] {true, false}) {
-      Exception error =
-          assertThrows(
-              Exception.class,
-              () -> collect(vectorSearchSql(table, 10, ", distance_type => 'l2'"), distributed));
-      String message = rootMessage(error);
-      assertTrue(message.contains(INDEX_NAME), "error must name the selected index: " + message);
-      assertTrue(message.contains("cosine"), "error must report the index metric: " + message);
-      assertTrue(message.contains("l2"), "error must report the requested metric: " + message);
+      assertEquals(
+          exact,
+          collect(vectorSearchSql(table, 10, ", distance_type => 'l2'"), distributed),
+          "an incompatible implicit index must fall back using the requested metric");
     }
   }
 

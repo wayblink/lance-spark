@@ -1058,6 +1058,36 @@ public abstract class BaseSparkDistributedVectorSearchTest {
     return null;
   }
 
+  @Test
+  void batchPostfilterKeepsQueryOwnershipAndHidesFilterOnlyColumns() {
+    assumeNamedArguments();
+    String table = CATALOG_NAME + ".default.postfilter_payload";
+    spark.sql(
+        "CREATE TABLE " + table + " (id INT, gate INT, vector ARRAY<FLOAT>) USING lance "
+            + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size'='4')");
+    try {
+      spark.sql(
+          "INSERT INTO " + table + " SELECT CAST(id AS INT), "
+              + "CASE WHEN id IN (1,4) THEN NULL ELSE 1 END, "
+              + "array(CAST(id AS FLOAT),CAST(id AS FLOAT),CAST(id AS FLOAT),CAST(id AS FLOAT)) "
+              + "FROM range(0,6)");
+      spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+      String sql =
+          "SELECT * FROM VECTOR_SEARCH(table => '" + table + "', "
+              + "queries => array('0,0,0,0','5,5,5,5'), k => 3, "
+              + "columns => array('id'), filter => 'gate = 1') "
+              + "ORDER BY query_id, _distance, id";
+      Dataset<Row> result = spark.sql(sql);
+      assertEquals(Arrays.asList("query_id", "id", "_distance"), Arrays.asList(result.columns()));
+      List<Row> rows = result.collectAsList();
+      assertEquals(Arrays.asList(0,2), idsOfQuery(rows, 0));
+      assertEquals(Arrays.asList(5,3), idsOfQuery(rows, 1));
+      assertTrue(result.queryExecution().executedPlan().toString().contains("LanceDistributed"));
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + table);
+    }
+  }
+
   private String constantVector(double value) {
     return "array(" + value + ", " + value + ", " + value + ", " + value + ")";
   }

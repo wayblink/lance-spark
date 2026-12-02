@@ -289,7 +289,7 @@ public abstract class BaseSparkDistributedVectorSearchTest {
     assertTrue(spark.sql(filtered + ")").collectAsList().isEmpty());
     assertTrue(spark.sql(filtered + ", prefilter => false)").collectAsList().isEmpty());
     String fallbackPlan = spark.sql(filtered + ")").queryExecution().executedPlan().toString();
-    assertTrue(fallbackPlan.contains("fallback"), fallbackPlan);
+    assertTrue(fallbackPlan.contains("LanceDistributedSearchScan"), fallbackPlan);
 
     List<Row> prefiltered = spark.sql(filtered + ", prefilter => true)").collectAsList();
     assertEquals(1, prefiltered.size(), "prefilter=true yields the true filtered top k");
@@ -317,7 +317,8 @@ public abstract class BaseSparkDistributedVectorSearchTest {
     assertTrue(
         spark.sql(sql).queryExecution().executedPlan().toString().contains("LanceDistributed"),
         "a scalar postfilter should use the distributed global postfilter path");
-    assertEquals(namespace, spark.sql(sql).collectAsList(), "distributed order must match namespace");
+    assertEquals(
+        namespace, spark.sql(sql).collectAsList(), "distributed order must match namespace");
   }
 
   @Test
@@ -1087,28 +1088,67 @@ public abstract class BaseSparkDistributedVectorSearchTest {
     assumeNamedArguments();
     String table = CATALOG_NAME + ".default.postfilter_payload";
     spark.sql(
-        "CREATE TABLE " + table + " (id INT, gate INT, vector ARRAY<FLOAT>) USING lance "
+        "CREATE TABLE "
+            + table
+            + " (id INT, gate INT, vector ARRAY<FLOAT>) USING lance "
             + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size'='4')");
     try {
       spark.sql(
-          "INSERT INTO " + table + " SELECT CAST(id AS INT), "
+          "INSERT INTO "
+              + table
+              + " SELECT CAST(id AS INT), "
               + "CASE WHEN id IN (1,4) THEN NULL ELSE 1 END, "
               + "array(CAST(id AS FLOAT),CAST(id AS FLOAT),CAST(id AS FLOAT),CAST(id AS FLOAT)) "
               + "FROM range(0,6)");
       spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
       String sql =
-          "SELECT * FROM VECTOR_SEARCH(table => '" + table + "', "
+          "SELECT * FROM VECTOR_SEARCH(table => '"
+              + table
+              + "', "
               + "queries => array('0,0,0,0','5,5,5,5'), k => 3, "
               + "columns => array('id'), filter => 'gate = 1') "
               + "ORDER BY query_id, _distance, id";
       Dataset<Row> result = spark.sql(sql);
       assertEquals(Arrays.asList("query_id", "id", "_distance"), Arrays.asList(result.columns()));
       List<Row> rows = result.collectAsList();
-      assertEquals(Arrays.asList(0,2), idsOfQuery(rows, 0));
-      assertEquals(Arrays.asList(5,3), idsOfQuery(rows, 1));
+      assertEquals(Arrays.asList(0, 2), idsOfQuery(rows, 0));
+      assertEquals(Arrays.asList(5, 3), idsOfQuery(rows, 1));
       assertTrue(result.queryExecution().executedPlan().toString().contains("LanceDistributed"));
+      String compound =
+          sql.replace(
+              "filter => 'gate = 1'",
+              "filter => 'gate IS NOT NULL AND (id IN (0,3) OR id = 5) AND NOT (id = 3)'");
+      Dataset<Row> compoundResult = spark.sql(compound);
+      List<Row> compoundRows = compoundResult.collectAsList();
+      assertEquals(Arrays.asList(0), idsOfQuery(compoundRows, 0));
+      assertEquals(Arrays.asList(5), idsOfQuery(compoundRows, 1));
+      assertTrue(
+          compoundResult.queryExecution().executedPlan().toString().contains("LanceDistributed"));
     } finally {
       spark.sql("DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  @Test
+  void postfilterDoesNotSilentlyIgnoreForcedDeferralOrAnInvalidMode() {
+    assumeNamedArguments();
+    String table = createFiveFragmentTable();
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    String sql =
+        "SELECT id FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', "
+            + "query_vector => array(0,0,0,0), k => 3, "
+            + "columns => array('id'), filter => 'id >= 1')";
+    try {
+      spark.conf().set("spark.sql.lance.search.payload.deferral.mode", "force");
+      Exception forced = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+      assertTrue(rootMessage(forced).contains("Forced payload deferral"), rootMessage(forced));
+      spark.conf().set("spark.sql.lance.search.payload.deferral.mode", "typo");
+      Exception invalid = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+      assertTrue(rootMessage(invalid).contains("must be one of"), rootMessage(invalid));
+    } finally {
+      spark.conf().unset("spark.sql.lance.search.payload.deferral.mode");
     }
   }
 

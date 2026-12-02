@@ -279,7 +279,7 @@ ORDER BY query_id, _distance;
 | `lower_bound` / `upper_bound` | Float | 否 | — | 距离边界；可表达的单查询自动退回 namespace，保留范围语义 |
 | `bypass_vector_index` | Boolean | 否 | `false` | 绕过向量索引，走精确 flat KNN |
 | `fast_search` | Boolean | 否 | `false` | 只搜索已索引 fragment；不能与 `bypass_vector_index` 同时为 `true` |
-| `prefilter` | Boolean | 否 | 路径相关 | `true` 在 top-k 前过滤；省略或 `false` 的后过滤单查询会退回 namespace，不能等价降级的批量/命名索引组合仍报错 |
+| `prefilter` | Boolean | 否 | 路径相关 | `true` 在 top-k 前过滤；省略或 `false` 时，受支持的标量过滤在 Spark 全局候选选优之后、offset 之前执行；不补齐被过滤的行 |
 | `with_row_id` | Boolean | 否 | `false` | 输出 `_rowid` |
 
 ### 4.6 结果与排序
@@ -688,7 +688,7 @@ lease 不会跨版本、凭证或 namespace 复用，也不会为 `latest` 缓�
 | `SEARCH` 在 Spark 3.4 上报参数错误 | `search_columns` 需要命名参数；改用 `WHERE lance_match(...)` |
 | 向量索引创建失败，提示不是 fixed-size list | 普通 `ARRAY<FLOAT>` 不能后加维度；按示例重建表 |
 | 向量维度报错 | `ivf_rq` 要求维度是 8 的倍数 |
-| 带过滤的分布式向量查询报错 | 普通单查询会保持后过滤语义退回 namespace；若还带批量或命名索引，当前退路不能保持合同，会明确解释失败 |
+| 带过滤的分布式向量查询报错 | 基本标量后过滤已支持普通、批量和命名索引查询；复杂表达式仍可能退回 namespace。批量/命名索引无法保持合同的退路会明确报错；后过滤需融合取数，`force` 不能被静默忽略 |
 | 指定 `index` 报错 | 按名选择只在分布式向量路径支持；开启 `spark.sql.lance.search.distributed.enabled` |
 | 查询结果与预期索引不一致 | 使用 `index => 'name'` 或显式 `distance_type` 消除歧义；namespace 不能保证选中匹配索引时会转精确平扫 |
 | `distance_type` 与索引度量冲突 | 命名索引仍报错；未命名时先匹配度量，再平扫降级。`fast_search=true` 不允许平扫 |

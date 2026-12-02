@@ -159,17 +159,18 @@ The planner creates one task for every selected vector-index segment and one fla
 each unindexed fragment. `bypass_vector_index=true` uses only flat-search tasks, while
 `fast_search=true` searches only indexed fragments.
 
-A fragment-restricted scan can only prefilter. A single-query search with a post-filter
-(`filter` without `prefilter=true`, or explicit `prefilter=false`) therefore falls back to namespace
-execution, preserving the filter after the global top-k. The same applies to `lower_bound` and
-`upper_bound`, which the distributed Java scanner cannot carry yet. The fallback is reported in
-WARN logs and `EXPLAIN`; `query_parallelism` is ignored with a warning on that path because it is
-only a performance hint. Explicit `prefilter=true` keeps a supported query distributed.
+A fragment-restricted native scan can only prefilter, but the connector can apply supported scalar
+postfilters in Spark: select global `k + offset` candidates, filter them, then apply offset and the
+final limit. This preserves postfilter semantics without refilling rows and works for batch queries
+and named indexes. Filter-only columns stay internal. Postfiltered queries keep fused payload reads
+under `off`/`auto`; `force` is rejected when this plan cannot provide deferred reads.
 
-A fallback requires a namespace that implements `queryTable`. Batch searches and searches naming
-an `index` cannot use that route without losing query attribution or index selection, so those
-unsupported combinations still fail with an explanation. The planner never silently changes the
-filter order, distance bounds, version, or offset.
+Unsupported postfilter expressions and distance bounds still fall back to a namespace implementing
+`queryTable` when it can preserve the request. Batch attribution and named-index selection cannot
+be carried by that API, so incompatible combinations fail with an explanation. Fallback reasons
+are visible in WARN logs and `EXPLAIN`; namespace execution ignores `query_parallelism` with a
+warning because it is a performance hint. Native `prefilter=true` support is unchanged. The planner
+never silently changes filter order, distance bounds, version, or offset.
 
 Search planning is capability-driven: there is no profile or preset entry point. The connector
 uses an optimized path only when it preserves query semantics; otherwise it selects a correct

@@ -290,16 +290,24 @@ Each distributed task reports the read-path metrics on its scan node — `numIop
 attributed to storage or to the search itself. Namespace execution reports none of them. See
 [Performance Tuning](../../performance.md#vector-search-metrics) for how to read the numbers.
 
-The distributed scanner supports prefiltering. A single query that requests post-filtering
-(`filter` without `prefilter=true`, or explicit `prefilter=false`) falls back to namespace
-execution, preserving the filter after the global top-k. Distance bounds (`lower_bound` and
-`upper_bound`) use the same fallback until the distributed Java API supports them. WARN logs and
-`EXPLAIN` state the reason; `query_parallelism` is ignored with a warning on namespace execution.
+The native segment scan supports prefiltering. Without `prefilter=true`, supported scalar filters
+run in Spark after selecting the global `k + offset` candidates, before applying `offset` and the
+final limit. Filtering does not refill rejected neighbors. This also works for batch queries
+(each query keeps its own top-k) and named indexes. Filter-only columns are read internally and
+removed from the visible result. Basic column comparisons, `AND`/`OR`/`NOT`, `IS NULL` and literal
+`IN` are supported; nested fields and other expressions keep the existing namespace fallback for
+single queries when available. Native `prefilter=true` expressions keep their existing support.
 
-A namespace fallback must support `queryTable` and preserve every requested feature. Batch queries
-and named-index queries cannot take this route when post-filtering or bounds are also requested,
+Postfiltered distributed queries use the fused payload plan under `off`/`auto`; `force` fails
+with an explanation instead of ignoring the requested deferred plan. Distance bounds
+(`lower_bound` and `upper_bound`) still use namespace fallback until the new Java/JNI runtime is
+validated and integrated. WARN logs and `EXPLAIN` state fallback reasons; `query_parallelism` is
+ignored with a warning on namespace execution.
+
+A namespace fallback must support `queryTable` and preserve every requested feature. Batch or
+named-index queries with unsupported filter expressions or distance bounds cannot take this route,
 because the namespace API cannot carry query attribution or index selection; those combinations
-still fail with an explanation. No filter is silently moved ahead of top-k.
+still fail with an explanation. No postfilter is silently moved ahead of top-k.
 
 ### Deferring the payload read
 

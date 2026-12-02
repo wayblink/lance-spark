@@ -1,6 +1,6 @@
 # 检索自动规划与参数精简路线
 
-状态：路线 A 已获用户批准。设计基线为 `dev=0c6e9f7`；2026-12-02 第一阶段 #3359/#3360 已完成实现与集成验证，#3361 文档已收口。第二阶段 #3362 待实施，第三阶段 #3363 依赖能力补齐。下文第 2 节保留实施前的问题与代码证据，第 4/5 节描述第一阶段合同，后续能力仍明确标为计划。
+状态：路线 A 已获用户批准。设计基线为 `dev=0c6e9f7`；2026-12-02 第一阶段 #3359/#3360/#3361 已收口。第二阶段 #3362 的 Spark 全局后过滤已完成针对性与新 JVM 验证，native 距离范围子卡 #3364 正在执行获批的 Linux 构建与回归，尚未发布或启用新构件；第三阶段 #3363 仍等待能力验收。下文保留实施前问题和分阶段合同，不能把 native 源码准备好当作运行时能力已交付。
 
 用户已否决引擎层 profile/preset。本路线不新增 `spark.sql.lance.search.profile`，不新增 exact 会话开关，也不把 `fts.profile.enabled` 的 profiling/计时诊断能力当作被否决的 preset。
 
@@ -16,7 +16,8 @@
 | #3359 | 第一阶段：向量降级与索引选择 | 已实现并验证 | postfilter/bounds 等单查询退 namespace；按 metric 唯一匹配；保留显式 index/fast_search 契约 |
 | #3360 | 第一阶段：FTS 部分覆盖降级 | 已实现并验证 | 部分覆盖退回正确非分布式路径；协调 auto deferral 与 snapshot；保留 force 边界 |
 | #3361 | 文档收口 | done | 废弃 profile 稿、记录路线、修订 config/search-guide |
-| #3362 | 第二阶段：补齐分布式能力 | todo | Spark 全局 postfilter 与 JNI 距离范围 |
+| #3362 | 第二阶段：补齐分布式能力 | doing：Spark 后过滤已验证，native 仍待运行时验收 | Spark 全局 postfilter 与 JNI 距离范围 |
+| #3364 | Native 子卡 | doing：Linux 构建与回归已获批 | Java Query API、两个 JNI 入口及配套构件验证 |
 | #3363 | 第三阶段：参数收敛 | todo，blocked by #3359/#3360/#3362 | 建立参数读取点/资源/语义清单，再兼容弃用 |
 
 #3357 是邻会话的向量 payload 延迟取数优化，不属于本路线管理范围。其判据会从“字节阈值”转向 k/回表形状，因此 #3359、#3360 和后续集成不得把旧的 32 MiB 条件写成永久合同；必须兼容 #3357 最终落地的 deferral 条件，并保留 `off` 回滚与 `force` 的显式失败边界。
@@ -172,3 +173,11 @@ FTS typo 拒绝保持不变：未知 DDL 选项、错误参数名仍要报错，
 第一阶段未引入 profile/preset，也未执行 benchmark。集成验证：base 61 tests、Spark 3.5 模块 135 tests，全为 0 failures/0 errors/0 skipped；另用全新 JVM 的本地 Spark 应用做 10 个 smoke 回归，覆盖 namespace 后过滤/距离范围、版本与分页、非首个匹配索引、无匹配平扫、同度量歧义、FTS 部分覆盖/空表/资格检查后 append。FTS 同时覆盖两种 SQL 入口及 k=10/100/2000。测试自身关闭 session 并清理其创建的表。
 
 EXPLAIN 的 namespace scan 会直接给出 fallback 原因。分布式 scan 在执行前展示 metric 选择策略，完成元数据规划后展示实际 index 或 exact-flat；日志在规划缓存命中时仍明确记录平扫降级。描述 plan 不额外触发索引 I/O。native 部分覆盖 BM25 的既有评分局限仍然存在；新增覆盖检查有规划成本，未测性能，不声称零开销。#3357 的邻会话改动未混入本阶段。
+
+## 11. 第二阶段进展：Spark 后过滤与 native 验证分开验收
+
+Spark 后过滤已用真实 namespace golden 证明顺序：`k=2, offset=1, filter='id>=1'` 先取最近三行 `[0,1,2]`，过滤为 `[1,2]`，再 offset 得到 `[2]`。分布式路径按同样顺序执行，不补齐被过滤的候选；批量在每个 `query_id` 内独立 top-k 后过滤。过滤引用的存储列只在内部读取，最终投影仍按用户声明；普通比较、AND/OR/NOT、IS NULL 和字面量 IN 使用保守 AST 白名单，其他表达式保留正确退路。`prefilter=true` 仍下推 native，不受该后过滤白名单限制。后过滤采用 fused 读取，显式 `force` 和非法 deferral mode 会明确失败。
+
+验证：base 19 例、Spark 3.5 定向套件 117 例（含 indexed/unindexed、batch、payload deferral 回归），均为 0 failures/errors/skipped；另 6 例全新 JVM 本地 Spark smoke 覆盖分页 golden、NULL 与过滤专用列、命名索引、native 复杂预过滤、版本与 force 边界。未跑全量或性能基准。
+
+Native 源码补丁为 lance-fork `ebd4bf5`：Java Query 新增可选 Float bounds，真实 `blocking_scanner` 与 FFI Query 转换都透传；只改其中一条入口不能证明 Scanner 生效。纯 Java API 2 例通过，旧 internal.7 native 的四组真实边界回归先失败，证明不能用旧库做新 Java API 的验收。用户已明确批准 shai 独立目录的 Linux 功能构建与回归；macOS 构建和构件发布未获本次授权。新运行时验证及配套 artifact/pin 完成前，连接器仍使用 internal.7，距离边界继续降级；#3362 不提前完成，#3363 不提前实施。

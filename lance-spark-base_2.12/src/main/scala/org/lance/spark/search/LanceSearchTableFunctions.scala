@@ -16,7 +16,8 @@ package org.lance.spark.search
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{CatalystCompat, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedStar}
-import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, CreateArray, CurrentRow, Descending, Expression, LessThanOrEqual, Literal, NamedExpression, RowFrame, RowNumber, SortOrder, SpecifiedWindowFrame, UnboundedPreceding, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, CreateArray, CurrentRow, Descending, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, IsNotNull, IsNull, LessThan, LessThanOrEqual, Literal, NamedExpression, Not, Or, RowFrame, RowNumber, SortOrder, SpecifiedWindowFrame, UnboundedPreceding, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project, Window}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -110,17 +111,7 @@ object LanceSearchTableFunctions {
     val resolved = resolveLanceTable(tableName, version)
     val schemaColumns =
       requestOutputColumns(resolved.table.schema(), outputColumns, DistanceMetricColumn)
-    val filterColumns =
-      Option(filter)
-        .filter(value => !value.isEmpty)
-        .map(value => filterReferencedColumns(value, resolved.table.schema()))
-        .getOrElse(Seq.empty)
-    val requestColumns =
-      if (schemaColumns.isEmpty) {
-        Seq.empty
-      } else {
-        namespaceOutputColumns((schemaColumns ++ filterColumns).distinct)
-      }
+    val requestColumns = namespaceOutputColumns(schemaColumns)
     val baseSchema =
       outputSchema(resolved.table.schema(), schemaColumns, DistanceMetricColumn, withRowId)
     val schema =
@@ -538,7 +529,7 @@ object LanceSearchTableFunctions {
       schema: StructType,
       query: LanceSearchQuery,
       resolved: ResolvedLanceTable): LogicalPlan = {
-    val fallbackReason = distributedFallbackReason(query)
+    val fallbackReason = distributedFallbackReason(query, resolved.table.schema())
     if (distributedSearchEnabled && fallbackReason.isEmpty) {
       distributedRelation(functionName, schema, query, resolved)
     } else {
@@ -683,28 +674,26 @@ object LanceSearchTableFunctions {
     val relationSchema =
       if (query.isBatch) StructType(schema.fields.filterNot(_.name == QueryIdColumn))
       else schema
-    val filterFields =
+    val postfilter =
       Option(query.getFilter)
-        .filter(value => !value.isEmpty && isSparkPostfilterable(value))
-        .toSeq
-        .flatMap(value => filterReferencedColumns(value, resolved.table.schema()))
-        .filterNot(column => relationSchema.fields.exists(_.name.equalsIgnoreCase(column)))
-        .map(column => findField(resolved.table.schema(), column))
+        .filter(value => !value.isEmpty && java.lang.Boolean.TRUE != query.getPrefilter)
+    val filterColumns = postfilter.toSeq.flatMap(value =>
+      filterReferencedColumns(value, resolved.table.schema())).distinct
+    val filterFields = filterColumns
+      .filterNot(column => relationSchema.fields.exists(_.name.equalsIgnoreCase(column)))
+      .map(column => findField(resolved.table.schema(), column))
     val internalRelationSchema = StructType(relationSchema.fields ++ filterFields)
     val scanSchema =
       if (wantsRowId) internalRelationSchema
       else internalRelationSchema.add(StructField(RowIdColumn, DataTypes.LongType, nullable = true))
-    val postfilter =
-      Option(query.getFilter)
-        .filter(value => !value.isEmpty && java.lang.Boolean.TRUE != query.getPrefilter)
-    val scanQuery =
-      if (postfilter.isDefined) {
-        query.toBuilder.filter(null).withRowId(true).build()
-      } else if (wantsRowId) {
-        query
-      } else {
-        query.toBuilder.withRowId(true).build()
-      }
+    val scanColumns =
+      if (query.getOutputColumns.isEmpty) Seq.empty
+      else (query.getOutputColumns.asScala.toSeq ++ filterColumns).distinct
+    val scanQuery = query.toBuilder
+      .filter(if (postfilter.isDefined) null else query.getFilter)
+      .outputColumns(scanColumns.asJava)
+      .withRowId(true)
+      .build()
     val postfilterExpression =
       postfilter.map(value => SparkSession.active.sessionState.sqlParser.parseExpression(value))
 
@@ -743,6 +732,16 @@ object LanceSearchTableFunctions {
       }.map(_.name)
     val deferral =
       if (postfilter.isDefined) {
+        val mode = LancePayloadDeferral.mode(SparkSession.active)
+        if (!Set("off", "false", "auto", "true", "force", "always").contains(mode)) {
+          throw new IllegalArgumentException(
+            s"${LancePayloadDeferral.ModeConf} must be one of off, auto or force, but was '$mode'")
+        }
+        if (mode == "force" || mode == "always") {
+          throw new IllegalArgumentException(
+            "Forced payload deferral cannot evaluate a postfilter before offset with a " +
+              "ranking-only scan. Use auto or off for the fused distributed postfilter plan.")
+        }
         None
       } else {
         LancePayloadDeferral.vectorPlan(
@@ -869,7 +868,8 @@ object LanceSearchTableFunctions {
     val userK = math.max(totalCandidates - effectiveOffset, 0)
     val candidateLimited =
       GlobalLimit(Literal(totalCandidates), LocalLimit(Literal(totalCandidates), sorted))
-    val filtered = postfilter.map(expr => Filter(expr, candidateLimited)).getOrElse(candidateLimited)
+    val filtered =
+      postfilter.map(expr => Filter(expr, candidateLimited)).getOrElse(candidateLimited)
     if (effectiveOffset > 0) {
       GlobalLimit(
         Literal(userK),
@@ -979,11 +979,24 @@ object LanceSearchTableFunctions {
       .map(name => findField(schema, name).name)
   }
 
-  /** Conservative eligibility gate: only one-column scalar comparisons are supported initially. */
-  private def isSparkPostfilterable(filter: String): Boolean = {
-    filter.matches(
-      "(?i)\\s*[A-Za-z_][A-Za-z0-9_.]*\\s*(=|<>|>=|<=|>|<)\\s*(NULL|[-+]?[0-9]+(\\.[0-9]+)?|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*)\\s*"
-    ) || filter.matches("(?i)\\s*[A-Za-z_][A-Za-z0-9_.]*\\s+IS\\s+(NOT\\s+)?NULL\\s*")
+  /** Only expressions with a known scalar Spark/native contract use the Spark postfilter. */
+  private def isSparkPostfilterable(filter: String, schema: StructType): Boolean = {
+    val expression =
+      try {
+        SparkSession.active.sessionState.sqlParser.parseExpression(filter)
+      } catch {
+        case _: ParseException => return false
+      }
+    !expression.exists {
+      case attribute: UnresolvedAttribute =>
+        attribute.nameParts.size != 1 ||
+        !schema.fields.exists(_.name.equalsIgnoreCase(attribute.nameParts.head))
+      case in: In => !in.list.forall(_.isInstanceOf[Literal])
+      case _: Literal | _: EqualTo | _: GreaterThan | _: GreaterThanOrEqual |
+          _: LessThan | _: LessThanOrEqual | _: And | _: Or | _: Not |
+          _: IsNull | _: IsNotNull => false
+      case _ => true
+    }
   }
 
   private def distributedSearchEnabled: Boolean =
@@ -991,12 +1004,15 @@ object LanceSearchTableFunctions {
       SparkSession.active.conf.get("spark.sql.lance.search.distributed.enabled", "false"))
 
   /** A performance preference must not change a query's filter or distance-bound semantics. */
-  private def distributedFallbackReason(query: LanceSearchQuery): Option[String] = {
+  private def distributedFallbackReason(
+      query: LanceSearchQuery,
+      schema: StructType): Option[String] = {
     if (!distributedSearchEnabled) {
       return None
     }
     val hasFilter = query.getFilter != null && !query.getFilter.isEmpty
-    if (hasFilter && !isSparkPostfilterable(query.getFilter)) {
+    if (hasFilter && java.lang.Boolean.TRUE != query.getPrefilter &&
+      !isSparkPostfilterable(query.getFilter, schema)) {
       Some("filter expression is not supported by Spark distributed post-filter")
     } else if (java.lang.Boolean.FALSE == query.getPrefilter && !hasFilter) {
       Some("prefilter=false is not supported by the distributed scan")

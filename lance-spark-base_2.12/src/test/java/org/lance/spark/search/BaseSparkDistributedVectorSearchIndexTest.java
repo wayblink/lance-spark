@@ -626,6 +626,20 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
     assertEquals(
         java.util.Arrays.asList(0, 2, 4, 6, 8), distributed, "prefilter must yield the true top-k");
     assertEquals(reference, distributed, "prefilter results must match the reference path");
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    String plan = spark.sql(sql).queryExecution().executedPlan().toString();
+    assertTrue(plan.contains("LanceDistributedSearchScan"), plan);
+  }
+
+  @Test
+  void namedIndexSupportsGlobalPostfilterWithoutRefillingTopK() throws Exception {
+    String table = createTable("idx_named_postfilter", 4);
+    buildSegmentPerFragment(table, fragmentIds(table));
+    String sql = vectorSearchSql(table, 6, ", index => '" + INDEX_NAME + "', filter => 'id >= 1'");
+    List<Integer> rows = ids(collect(sql, true));
+    assertEquals(java.util.Arrays.asList(1, 2, 3, 4, 5), rows);
+    String plan = spark.sql(sql).queryExecution().executedPlan().toString();
+    assertTrue(plan.contains("LanceDistributedSearchScan"), plan);
   }
 
   @Test

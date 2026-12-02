@@ -297,6 +297,24 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
+  void namespaceFallbackKeepsVersionAndOffsetAcrossAnAppend() {
+    assumeNamedArguments();
+    String table = createFiveFragmentTable();
+    // CREATE plus the five INSERTs produce version 6. A later exact match must stay invisible.
+    String sql =
+        "SELECT id, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 2, offset => 1, "
+            + "version => 6, filter => 'id >= 0') ORDER BY _distance, id";
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+    List<Row> expected = spark.sql(sql).collectAsList();
+    assertEquals(2, expected.size());
+    spark.sql("INSERT INTO " + table + " VALUES (99, array(0.0, 0.0, 0.0, 0.0))");
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    assertEquals(expected, spark.sql(sql).collectAsList(), "fallback must keep version and offset");
+  }
+
+  @Test
   void tiedDistancesPaginateTheSameWayEveryRun() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),

@@ -630,27 +630,17 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
   }
 
   @Test
-  void explicitPrefilterFalseIsRejectedByDistributedSearch() throws Exception {
+  void explicitPrefilterFalseFallsBackToNamespace() throws Exception {
     String table = createTable("idx_postfilter", 4);
     buildSegmentPerFragment(table, fragmentIds(table));
 
     String sql = vectorSearchSql(table, 5, ", filter => 'id % 2 = 0', prefilter => false");
     List<Integer> reference = ids(collect(sql, false));
     assertFalse(reference.isEmpty(), "prefilter=false remains supported by namespace execution");
+    assertEquals(reference, ids(collect(sql, true)), "fallback must not silently prefilter");
 
-    // With a filter present the "pick your semantics" check fires first and names both options,
-    // which is the more useful message of the two.
-    Exception error = assertThrows(Exception.class, () -> collect(sql, true));
-    assertTrue(rootMessage(error).contains("requires prefilter=true"), rootMessage(error));
-
-    // Without a filter, prefilter=false has nothing to act on, but it is still rejected rather
-    // than quietly ignored.
     String unfiltered = vectorSearchSql(table, 5, ", prefilter => false");
-    Exception unfilteredError = assertThrows(Exception.class, () -> collect(unfiltered, true));
-    assertTrue(
-        rootMessage(unfilteredError)
-            .contains("Distributed VECTOR_SEARCH does not support prefilter=false"),
-        rootMessage(unfilteredError));
+    assertEquals(ids(collect(unfiltered, false)), ids(collect(unfiltered, true)));
   }
 
   @Test

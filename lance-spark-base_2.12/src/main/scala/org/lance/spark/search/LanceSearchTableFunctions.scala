@@ -387,7 +387,6 @@ object LanceSearchTableFunctions {
       source,
       settings,
       rangeGrouping = true,
-      reorderByRank = LancePayloadDeferral.reorderByRank(SparkSession.active, settings),
       versionPin)
   }
 
@@ -662,7 +661,6 @@ object LanceSearchTableFunctions {
             DatasetLeaseSettings.fromActiveSession),
           settings,
           rangeGrouping = false,
-          reorderByRank = false,
           versionPin)
     }
 
@@ -731,7 +729,6 @@ object LanceSearchTableFunctions {
       source: LanceFetchPayloadSource,
       settings: LancePayloadDeferral.Settings,
       rangeGrouping: Boolean,
-      reorderByRank: Boolean,
       versionPin: LanceSearchVersionPin): LogicalPlan = {
     // The payload columns have to be attributes of the child, not invented ones: Spark rejects a
     // plan whose output names attributes its input does not provide. They are null placeholders
@@ -762,7 +759,6 @@ object LanceSearchTableFunctions {
       settings.chunkRows,
       settings.fetchTasks,
       rangeGrouping,
-      reorderByRank,
       versionPin)
   }
 

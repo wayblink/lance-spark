@@ -156,18 +156,30 @@ instead: the driver reads the segment coverage and computes the corpus statistic
 task searches only its own fragments and scores them with those statistics, so the merged result
 matches a whole-index scan.
 
-The distributed plan applies only when every condition holds; otherwise the query silently keeps
+The distributed plan applies only when every condition holds; otherwise the query keeps
 the default path:
 
 - the predicate is `lance_match` with an explicit column and `fuzziness` unset or `0`
 - the query has `ORDER BY _score DESC LIMIT k`, which bounds each task's local top-k
-- the FTS index covers every fragment of the table; a partial index fails planning instead of
-  ranking fewer rows
+- the FTS index covers every fragment of the selected snapshot
 - no pushed or residual filter is present, no aggregation is requested, and the read is not on a
   branch or tag
 
-Scores and ordering are the same as the default path when scores do not tie. The distributed merge
-orders tied scores on `_score` alone, so which tied row survives the global limit is not defined.
+When coverage is partial (for example, after an append), `SEARCH` and `lance_match` automatically
+keep the non-distributed fused scan, using namespace `queryTable` when available or the existing
+local FTS path otherwise. They search the unindexed fragments too; they do not silently rank only
+the indexed rows. A WARN reports the coverage reason, and the namespace fallback's `EXPLAIN`
+contains `FTS fallback: ... covered N of M`. Coverage and the selected scan use a fixed snapshot;
+an append after planning does not change that query. Empty tables return no rows without requiring
+an index. Storage, authentication and damaged-index errors still fail normally.
+
+This fallback preserves the behavior of disabling distributed FTS on that snapshot. It does not
+correct native partial-coverage BM25: scores and rankings can still change after `OPTIMIZE INDEX`
+or a rebuild, as described above. Use a fully indexed snapshot for corpus-relative ranking.
+
+Scores and ordering are the same as the default path for fully covered snapshots when scores do
+not tie. The distributed merge orders tied scores on `_score` alone, so which tied row survives
+the global limit is not defined.
 Use `ORDER BY _score DESC, _rowid ASC` when a stable total order is required; that multi-key sort
 opts out of distributed top-k pushdown. Otherwise treat the tied boundary as unspecified.
 
@@ -259,7 +271,9 @@ search path.
 The deferred plan runs on the segment-parallel scan only. A `SEARCH` query that cannot use it - a
 `multi_match` over several columns, a pushed filter, a branch or tag read, or the distributed scan
 switched off - keeps the fused plan under `auto` and fails under `force` instead of silently
-measuring the fused path. A `lance_match` query that cannot use it keeps the fused plan in every
+measuring the fused path. Partial coverage or an empty table also keeps both entry points fused
+under `auto`; `force` fails with the coverage/empty-table reason before building a deferred fetch.
+A `lance_match` query with another unsupported shape keeps the fused plan in every
 mode, because the switch is session-wide: a `force` that failed every filtered or multi-ordered
 query would be too blunt to turn on. A payload column that cannot be fetched by row id (a struct,
 a map, an array of them, or a connector-computed metadata column) is still rejected under `force`.

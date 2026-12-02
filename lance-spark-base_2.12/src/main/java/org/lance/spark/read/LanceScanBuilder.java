@@ -95,7 +95,7 @@ public class LanceScanBuilder
         SupportsPushDownAggregates {
   private static final Logger LOG = LoggerFactory.getLogger(LanceScanBuilder.class);
 
-  private final LanceSparkReadOptions readOptions;
+  private LanceSparkReadOptions readOptions;
 
   /** Full table schema before column pruning; used to widen nested structs for vectorized reads. */
   private final StructType fullSchema;
@@ -180,7 +180,10 @@ public class LanceScanBuilder
    */
   private Dataset getOrOpenDataset() {
     if (lazyDataset == null) {
-      lazyDataset = Utils.openDatasetBuilder(readOptions).build();
+      lazyDataset =
+          Utils.openDatasetBuilder(readOptions)
+              .initialStorageOptions(initialStorageOptions)
+              .build();
     }
     return lazyDataset;
   }
@@ -224,18 +227,34 @@ public class LanceScanBuilder
       // partition). A full-text query without a namespace, or against a catalog-only namespace such
       // as Glue that does not implement queryTable, falls through to the local per-fragment scan
       // below. COUNT(*) is excluded because countTableRows has no full-text field.
+      // Empty FTS tables need no index or native query. This also works with distributed off.
+      if (readOptions.getFullTextQuery() != null && getOrOpenDataset().getFragments().isEmpty()) {
+        return new LanceLocalScan(schema, new InternalRow[0], readOptions.getDatasetUri());
+      }
       if (isDistributedFtsCandidate() && distributedFtsLimit.isPresent()) {
-        int searchLimit = distributedFtsLimit.get() + (offset.isPresent() ? offset.get() : 0);
-        return new LanceDistributedFtsScan(
-            schema,
-            readOptions,
-            initialStorageOptions,
-            (FullTextQuery.MatchQuery) readOptions.getFullTextQuery(),
-            searchLimit);
+        FullTextQuery.MatchQuery match = (FullTextQuery.MatchQuery) readOptions.getFullTextQuery();
+        LanceDistributedFtsScan.Coverage coverage =
+            LanceDistributedFtsScan.coverage(getOrOpenDataset(), readOptions, match.getColumn());
+        readOptions = coverage.readOptions();
+        if (!coverage.unavailableReason().isPresent()) {
+          int searchLimit = distributedFtsLimit.get() + (offset.isPresent() ? offset.get() : 0);
+          return new LanceDistributedFtsScan(
+              schema, coverage.readOptions(), initialStorageOptions, match, searchLimit);
+        }
+        LOG.warn(
+            "FTS keeps the non-distributed fused scan: {}; snapshot={}",
+            coverage.unavailableReason().get(),
+            coverage.readOptions().getRef());
+        if (coverage.isEmpty()) {
+          return new LanceLocalScan(schema, new InternalRow[0], readOptions.getDatasetUri());
+        }
+        if (shouldNamespaceFtsScan()) {
+          return buildNamespaceFtsScan(coverage.readOptions(), coverage.unavailableReason().get());
+        }
       }
 
       if (shouldNamespaceFtsScan()) {
-        return buildNamespaceFtsScan();
+        return buildNamespaceFtsScan(readOptions, null);
       }
 
       // Get statistics from manifest summary before closing dataset
@@ -665,7 +684,7 @@ public class LanceScanBuilder
    * {@code queryTable} endpoint. Reuses the search-package namespace scan/reader, driven from the
    * shared scan spec rather than a bespoke table function.
    */
-  private Scan buildNamespaceFtsScan() {
+  private Scan buildNamespaceFtsScan(LanceSparkReadOptions ftsOptions, String fallbackReason) {
     // Request every projected field except the row-id metadata column (fetched via withRowId).
     // _score stays in the request columns because queryTable returns it as a named column.
     List<String> requestColumns = new ArrayList<>();
@@ -681,8 +700,12 @@ public class LanceScanBuilder
     // Push the real k/offset only when no residual predicate sits above the scan. Otherwise request
     // all matches and let Spark apply the residual filter and limit globally. queryTable requires a
     // non-null k, so "all" is Integer.MAX_VALUE rather than an omitted k.
-    boolean pushLimit = limit.isPresent() && !hasResidualPredicates;
-    Integer k = pushLimit ? limit.get() : Integer.MAX_VALUE;
+    boolean pushLimit =
+        (limit.isPresent() || distributedFtsLimit.isPresent()) && !hasResidualPredicates;
+    Integer k =
+        pushLimit
+            ? (limit.isPresent() ? limit.get() : distributedFtsLimit.get())
+            : Integer.MAX_VALUE;
     Integer pushedOffset = (offset.isPresent() && !hasResidualPredicates) ? offset.get() : null;
 
     Optional<String> whereCondition =
@@ -701,12 +724,28 @@ public class LanceScanBuilder
             .filter(whereCondition.isPresent() ? whereCondition.get() : null)
             .prefilter(true)
             .version(
-                readOptions.getRef() == null || readOptions.getRef().getVersionNumber().isEmpty()
+                ftsOptions.getRef() == null || ftsOptions.getRef().getVersionNumber().isEmpty()
                     ? null
-                    : readOptions.getRef().getVersionNumber().get())
+                    : ftsOptions.getRef().getVersionNumber().get())
             .withRowId(withRowId ? Boolean.TRUE : null)
             .build();
-    return new LanceSearchScan(schema, query);
+    return fallbackReason == null
+        ? new LanceSearchScan(schema, query)
+        : new FtsFallbackScan(schema, query, fallbackReason);
+  }
+
+  private static final class FtsFallbackScan extends LanceSearchScan {
+    private final String reason;
+
+    private FtsFallbackScan(StructType schema, LanceSearchQuery query, String reason) {
+      super(schema, query);
+      this.reason = reason;
+    }
+
+    @Override
+    public String description() {
+      return "LanceSearchScan(FTS fallback: " + reason + ")";
+    }
   }
 
   @Override

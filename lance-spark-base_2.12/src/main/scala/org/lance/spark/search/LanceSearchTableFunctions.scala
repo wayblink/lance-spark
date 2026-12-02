@@ -277,7 +277,7 @@ object LanceSearchTableFunctions {
     if (payloadFields.isEmpty) {
       return None
     }
-    ftsDeferralUnavailableReason(searchColumns, filter, resolved) match {
+    ftsDeferralUnavailableReason(searchColumns, filter, resolved, options) match {
       case Some(reason) =>
         if (mode == "force") {
           throw new IllegalArgumentException(
@@ -327,7 +327,8 @@ object LanceSearchTableFunctions {
   private def ftsDeferralUnavailableReason(
       searchColumns: Seq[String],
       filter: Option[String],
-      resolved: ResolvedLanceTable): Option[String] = {
+      resolved: ResolvedLanceTable,
+      options: java.util.HashMap[String, String]): Option[String] = {
     if (!DistributedFtsSettings.enabled()) {
       return Some(
         s"the segment-parallel full-text scan is off (${DistributedFtsSettings.ENABLED_CONF}=false)")
@@ -346,7 +347,17 @@ object LanceSearchTableFunctions {
     if (ref != null && ref.isBranchOrTag) {
       return Some("the segment-parallel full-text scan cannot read a branch or a tag")
     }
-    None
+    val coverage = LanceDistributedFtsScan.coverage(
+      resolved.table.readOptions(),
+      resolved.table.getInitialStorageOptions,
+      searchColumns.head)
+    // The eligibility decision and the later scan/fetch must read the same snapshot, including
+    // when the check keeps the fused plan. Never reopen a second "latest" after this decision.
+    options.put(
+      LanceSparkReadOptions.CONFIG_VERSION,
+      coverage.readOptions().getRef.getVersionNumber.get.toString)
+    if (coverage.unavailableReason().isPresent) Some(coverage.unavailableReason().get())
+    else None
   }
 
   /** The narrow ranking plus the row-id fetch, both on the snapshot the scan publishes. */

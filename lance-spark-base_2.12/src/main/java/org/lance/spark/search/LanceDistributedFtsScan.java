@@ -119,6 +119,81 @@ public class LanceDistributedFtsScan implements Scan, Batch {
     this.profileEnabled = DistributedFtsSettings.profileEnabled();
   }
 
+  /**
+   * Resolves coverage and the version together, before choosing a distributed or deferred plan.
+   * Storage, authentication and corrupt-index failures propagate; only reported partial coverage is
+   * an eligibility decision.
+   */
+  public static Coverage coverage(
+      LanceSparkReadOptions options, Map<String, String> storageOptions, String column) {
+    try (Dataset dataset =
+        Utils.openDatasetBuilder(options).initialStorageOptions(storageOptions).build()) {
+      return coverage(dataset, options, column);
+    }
+  }
+
+  /** Reuses the scan builder's open handle; the caller owns it. */
+  public static Coverage coverage(Dataset dataset, LanceSparkReadOptions options, String column) {
+    try {
+      LanceSparkReadOptions pinned = options.withRef(Utils.pinOpenedRef(dataset, options.getRef()));
+      if (dataset.getFragments().isEmpty()) {
+        return new Coverage(pinned, true, "the table is empty (no fragments to cover)");
+      }
+      long version = dataset.getVersion().getId();
+      String json =
+          FtsPlanCache.segments(
+              pinned.getDatasetUri(), version, column, () -> dataset.ftsIndexSegments(column));
+      JsonNode root = MAPPER.readTree(json);
+      if (root == null
+          || !root.path("totalFragments").isIntegralNumber()
+          || !root.path("coveredFragments").isIntegralNumber()
+          || !root.path("segments").isArray()) {
+        throw new IllegalStateException("Invalid FTS segment coverage description for " + column);
+      }
+      int total = root.path("totalFragments").asInt();
+      int covered = root.path("coveredFragments").asInt();
+      if (total <= 0 || covered < 0 || covered > total) {
+        throw new IllegalStateException("Invalid FTS fragment coverage counts for " + column);
+      }
+      String reason =
+          covered == total && total > 0 && !root.path("segments").isEmpty()
+              ? null
+              : "the FTS index does not cover every fragment (covered "
+                  + covered
+                  + " of "
+                  + total
+                  + ")";
+      return new Coverage(pinned, false, reason);
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to parse the FTS index description", e);
+    }
+  }
+
+  /** The pinned snapshot and its segment-parallel eligibility. */
+  public static final class Coverage {
+    private final LanceSparkReadOptions readOptions;
+    private final boolean empty;
+    private final String unavailableReason;
+
+    private Coverage(LanceSparkReadOptions readOptions, boolean empty, String unavailableReason) {
+      this.readOptions = readOptions;
+      this.empty = empty;
+      this.unavailableReason = unavailableReason;
+    }
+
+    public LanceSparkReadOptions readOptions() {
+      return readOptions;
+    }
+
+    public boolean isEmpty() {
+      return empty;
+    }
+
+    public Optional<String> unavailableReason() {
+      return Optional.ofNullable(unavailableReason);
+    }
+  }
+
   @Override
   public StructType readSchema() {
     return schema;

@@ -66,6 +66,15 @@ The result includes the requested table columns and a nullable `_score` float co
 
 Spark plans `SEARCH` as a batch read carrying the full-text query as a scan option, wrapped in an optional filter, a projection, `ORDER BY _score DESC`, and `LIMIT k`. The scan then runs either as a single-partition server-side read through the Lance namespace `queryTable` API, or - with `spark.sql.lance.search.fts.distributed.enabled=true` on a simple single-column match with no filter and an index covering every fragment - as the segment-parallel scan that plans one task per FTS index segment. The server-side route requires a namespace that implements `queryTable`, a read that does not target a branch or tag, and no pushed-down aggregation. A segment-parallel `SEARCH` can also defer its payload read: see [distributed execution](fts.md#distributed-execution) and [deferring the payload read](fts.md#deferring-the-payload-read).
 
+If the index covers only part of the selected snapshot, `SEARCH` keeps the fused namespace (or
+existing local FTS) path and includes matches from unindexed fragments. WARN and the namespace
+scan's `EXPLAIN` report the coverage reason. `deferral => 'auto'` makes this decision before
+building the narrow search/fetch plan; `deferral => 'force'` fails clearly because partial coverage
+cannot run that deferred plan. Coverage checking, ranking and a deferred fetch use the same pinned
+snapshot. Empty tables return no rows with `off`/`auto`; `force` with a payload fails before the
+fetch. Native partial-coverage scores can differ from a fully indexed snapshot; see
+[index coverage and relevance scores](fts.md#relevance-score-_score).
+
 ## Validation
 
 The `Spark Search Docker` workflow covers `SEARCH`, [`VECTOR_SEARCH`](vector-search.md) and [`HYBRID_SEARCH`](hybrid-search.md) against directory and REST-directory namespaces.

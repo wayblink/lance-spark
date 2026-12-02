@@ -18,8 +18,10 @@ import org.apache.spark.sql.catalyst.CatalystCompat
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Descending, Expression, Literal, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{GlobalLimit, Limit, LocalLimit, LogicalPlan, Project, Sort}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.lance.ipc.FullTextQuery
 import org.lance.spark.{LanceConstant, LanceDataset, LanceSparkReadOptions}
 import org.lance.spark.internal.DatasetLeaseSettings
@@ -54,6 +56,7 @@ import java.util.Locale
 class LanceMatchPayloadDeferralRule extends Rule[LogicalPlan] {
 
   private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
+  private val coverageTag = TreeNodeTag[LanceDistributedFtsScan.Coverage]("lance.fts.coverage")
 
   override def apply(plan: LogicalPlan): LogicalPlan = activeSession match {
     // Auto is the default, so the rule walks the plan unless the session explicitly disabled
@@ -108,6 +111,38 @@ class LanceMatchPayloadDeferralRule extends Rule[LogicalPlan] {
       !isDeferrablePayload(attribute.dataType) || !isStoredColumn(dataset, attribute.name)
     }.map(_.name)
 
+    // Check coverage before narrowing the relation. A fallback scan cannot publish the snapshot
+    // the fetch needs. Pin a successful check onto the relation too: an append between this rule
+    // and scan planning must not invalidate the coverage decision.
+    val query = FullTextQueryUtils.stringToFullTextQuery(
+      relation.options.get(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY))
+      .asInstanceOf[FullTextQuery.MatchQuery]
+    val coverage = relation.getTagValue(coverageTag).getOrElse {
+      val checked = LanceDistributedFtsScan.coverage(
+        dataset.readOptions(),
+        dataset.getInitialStorageOptions,
+        query.getColumn)
+      relation.setTagValue(coverageTag, checked)
+      if (checked.unavailableReason().isPresent && LancePayloadDeferral.mode(spark) != "force") {
+        logger.warn(
+          "lance_match keeps the fused payload plan: {}",
+          checked.unavailableReason().get())
+      }
+      checked
+    }
+    if (coverage.unavailableReason().isPresent) {
+      val reason = coverage.unavailableReason().get()
+      if (LancePayloadDeferral.mode(spark) == "force") {
+        throw new IllegalArgumentException(
+          s"force cannot defer the lance_match payload: $reason. " +
+            s"Set ${LancePayloadDeferral.ModeConf}=auto or off to keep the fused scan.")
+      }
+      return None
+    }
+    val pinnedOptions = new java.util.HashMap[String, String](relation.options.asCaseSensitiveMap())
+    pinnedOptions.put(
+      LanceSparkReadOptions.CONFIG_VERSION,
+      coverage.readOptions().getRef.getVersionNumber.get.toString)
     val versionPin = new LanceSearchVersionPin()
     // Same table, same options, plus the place where the scan publishes its snapshot: the fetch
     // has to read the version the ranking saw, not "latest" a second time.
@@ -115,7 +150,7 @@ class LanceMatchPayloadDeferralRule extends Rule[LogicalPlan] {
       new LancePinnedFtsSearchTable(dataset, versionPin),
       relation.catalog,
       relation.identifier,
-      relation.options)
+      new CaseInsensitiveStringMap(pinnedOptions))
     // `_score` and `_rowid` are metadata columns: they only become attributes of a relation once
     // the analyzer adds them, and this relation is created after that point, so add them here.
     val withMetadata = pinned.withMetadataColumns()

@@ -4,6 +4,8 @@
 
 状态：历史设计稿，未实现；原基线 `dev=f5c94f1`（card/3356 worktree）。当前代码没有 `spark.sql.lance.search.profile`，本文给出的 profile 名称、映射和校验规则均已被否决。本文不声称任何性能收益；其中涉及映射和收益的论述不能作为路线 A 的事实依据。
 
+**清单基线提醒**：下文「25 个配置」是 `f5c94f1` 时的口径。`#3357`（`d5fb37b`）之后，向量单查询的延迟取数判据由估算字节改为 k 窗口，新增 `spark.sql.lance.search.vector.payload.deferral.auto.min.k`（默认 50）与 `...auto.max.k`（默认 1000），`min.bytes` 降为窗口外的第二触发，单查询回表也改为按排位切片并行；因此当前代码共有 27 个 `spark.sql.lance.search.*` 配置。本节清单只作历史对照，不应据此推导现行默认值，现行参数以 [配置参考](../src/config.md) 与 [检索使用指南](../src/search-guide.md) 为准。
+
 ## 1. 结论与推荐
 
 推荐新增一个会话级配置 `spark.sql.lance.search.profile`，取值为 `default | latency | throughput | exact`。它是现有 25 个 `spark.sql.lance.search.*` 细粒度配置之上的“缺省配置层”，不是新的执行引擎，也不改变 `VECTOR_SEARCH`、`SEARCH`、`lance_match` 的返回契约。
@@ -18,7 +20,7 @@
 
 ## 2. 现状配置清单
 
-以下清单覆盖 `dev=f5c94f1` 中 `spark.sql.lance.search.*` 的全部 25 个配置。默认值以代码为准，文档只作为交叉核对。
+以下清单覆盖 `dev=f5c94f1` 中 `spark.sql.lance.search.*` 的全部 25 个配置（当时的基线，非现行清单，见文首提醒）。默认值以当时的代码为准，文档只作为交叉核对。
 
 ### 2.1 执行、调度与可观测性
 
@@ -40,8 +42,10 @@
 | `spark.sql.lance.search.payload.deferral.min.bytes` | `33554432` | 向量单查询 `auto` 的每单元 payload 估算阈值 | `lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LancePayloadDeferral.scala:49,70,126-129` |
 | `spark.sql.lance.search.fts.payload.deferral.auto.min.k` | `25` | FTS `auto` 延迟取数窗口下界，包含该值 | `lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LancePayloadDeferral.scala:66,73,184-193` |
 | `spark.sql.lance.search.fts.payload.deferral.auto.max.k` | `200` | FTS `auto` 延迟取数窗口上界，包含该值 | `lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LancePayloadDeferral.scala:67,74,184-193` |
+| `spark.sql.lance.search.vector.payload.deferral.auto.min.k` | `50` | （#3357 之后新增）向量单查询 `auto` 延迟取数窗口下界 | `lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LancePayloadDeferral.scala` |
+| `spark.sql.lance.search.vector.payload.deferral.auto.max.k` | `1000` | （#3357 之后新增）该窗口上界 | `lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LancePayloadDeferral.scala` |
 | `spark.sql.lance.search.payload.deferral.chunk.rows` | `1024` | 每次延迟回表请求的行数上限；真实 Arrow 宽度还会进一步降低 | `lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LancePayloadDeferral.scala:50,71,272-277` |
-| `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | 单条 FTS 延迟回表的 task 数上限；`0` 走单 task | `lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LancePayloadDeferral.scala:52-58,72,279-288` |
+| `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | 单条搜索查询延迟回表的 task 数上限（#3357 之后含向量单查询）；`0` 走单 task | `lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LancePayloadDeferral.scala:52-58,72,279-288` |
 
 `SEARCH` 的 `deferral => 'off' | 'auto' | 'force'` 是单查询参数，优先级高于会话配置，见 `lance-spark-base_2.12/src/main/scala/org/lance/spark/search/LanceSearchTableFunctions.scala:198-204,263-300`。
 
@@ -127,6 +131,8 @@
 | `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | `8` | `8` | `8` |
 
 `exact` 只在 `mode=off` 时让其余延迟参数不生效；用户显式覆盖为 `auto/force` 后，这些参数重新生效，exact 候选契约不变。
+
+表中参数是 `f5c94f1` 时的历史映射。#3357 新增的 `vector.payload.deferral.auto.min.k` / `auto.max.k` 只在向量单查询的 `auto` 分支参与决策，历史提案若仍然实施会与 `mode` 同向映射（`default/latency/throughput` 保持 auto，`exact` 随 `mode=off` 失效），本文不再展开。
 
 ### 4.3 向量批量
 

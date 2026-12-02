@@ -73,6 +73,8 @@ public abstract class BaseFtsScoreColumnTest {
             .config("spark.sql.catalog." + catalogName + ".root", rootPath.toString())
             .config("spark.sql.catalog." + catalogName + ".single_level_ns", "true")
             .config("spark.sql.defaultCatalog", catalogName)
+            // These cases are about the namespace queryTable path, which is no longer the default.
+            .config("spark.sql.lance.search.fts.distributed.enabled", "false")
             .getOrCreate();
   }
 

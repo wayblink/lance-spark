@@ -28,10 +28,12 @@ import org.lance.spark.internal.DatasetLeaseSettings
 import org.lance.spark.search.LanceSearchQuery.SearchType
 import org.lance.spark.utils.{FullTextQueryUtils, Utils}
 
+import java.math.{BigDecimal, BigInteger}
 import java.util.Locale
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
+import scala.util.control.NonFatal
 
 object LanceSearchTableFunctions {
   private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
@@ -95,9 +97,7 @@ object LanceSearchTableFunctions {
         "offset is not supported with a batch search: every query has its own k rows")
     }
     val version = optionalLong(parsed, "version")
-    val requestK = offset
-      .map(value => Integer.valueOf(Math.addExact(k.intValue(), value.intValue())))
-      .getOrElse(k)
+    val requestK = offset.map(value => resultWindow(k, value)).getOrElse(k)
     val resolved = resolveLanceTable(tableName, version)
     val schemaColumns =
       requestOutputColumns(resolved.table.schema(), outputColumns, DistanceMetricColumn)
@@ -426,11 +426,12 @@ object LanceSearchTableFunctions {
       .orElse(optionalInt(parsed, "k"))
       .getOrElse(DefaultK)
     val offset = optionalInt(parsed, "offset").getOrElse(Integer.valueOf(0))
+    val window = resultWindow(k, offset)
     val candidateK = optionalInt(parsed, "candidates")
       .orElse(optionalInt(parsed, "num_candidates"))
       .orElse(optionalInt(parsed, "candidate_count"))
-      .map(value => Integer.valueOf(math.max(value.intValue(), k.intValue() + offset.intValue())))
-      .getOrElse(Integer.valueOf(k.intValue() + offset.intValue()))
+      .map(value => Integer.valueOf(math.max(value.intValue(), window.intValue())))
+      .getOrElse(window)
     val outputColumns = optionalStringArray(parsed, ColumnsArg).getOrElse(Seq.empty)
     val filter = optionalString(parsed, "filter").orNull
     val withRowId = effectiveWithRowId(parsed, outputColumns)
@@ -933,17 +934,82 @@ object LanceSearchTableFunctions {
     queries.toSeq
   }
 
+  private val CommonArguments =
+    Set(TableArg, "k", "limit", "num_results", ColumnsArg, "filter", "version", "with_row_id")
+  private val VectorArguments = Set(
+    QueryVectorArg,
+    "vector_column",
+    "distance_type",
+    "nprobes",
+    "ef",
+    "refine_factor",
+    "lower_bound",
+    "upper_bound",
+    "bypass_vector_index",
+    "fast_search",
+    "prefilter")
+  private val IntegerArguments = Set(
+    "k",
+    "limit",
+    "num_results",
+    "offset",
+    "nprobes",
+    "ef",
+    "refine_factor",
+    "query_parallelism",
+    "candidates",
+    "num_candidates",
+    "candidate_count")
+  private val ArgumentAliases = Seq(
+    Seq("k", "limit", "num_results"),
+    Seq("index", "index_name"),
+    Seq(QueryArg, SearchQueryArg),
+    Seq("candidates", "num_candidates", "candidate_count"))
+
+  private def allowedArguments(functionName: String): Set[String] = functionName match {
+    case "VECTOR_SEARCH" =>
+      CommonArguments ++ VectorArguments ++ Set(
+        "queries",
+        "query_table",
+        "query_vector_column",
+        "query_id_column",
+        "query_parallelism",
+        "index",
+        "index_name",
+        "offset")
+    case "SEARCH" =>
+      CommonArguments ++ Set(QueryArg, SearchQueryArg, SearchColumnsArg, "deferral")
+    case "HYBRID_SEARCH" =>
+      CommonArguments ++ VectorArguments ++ Set(
+        QueryArg,
+        SearchQueryArg,
+        SearchColumnsArg,
+        "offset",
+        "candidates",
+        "num_candidates",
+        "candidate_count",
+        "rrf_k")
+  }
+
   private def parseArgs(
       functionName: String,
       args: Seq[Expression],
       positionalNames: Seq[String]): ParsedArgs = {
     val named = scala.collection.mutable.LinkedHashMap.empty[String, Expression]
     val positional = ArrayBuffer.empty[Expression]
+    val allowed = allowedArguments(functionName)
 
     args.foreach { expr =>
       namedArgument(expr) match {
         case Some((key, value)) =>
-          named.put(normalizeName(key), value)
+          val name = normalizeName(key)
+          if (!allowed.contains(name)) {
+            throw new IllegalArgumentException(s"$functionName has unknown argument '$name'")
+          }
+          if (named.contains(name)) {
+            throw new IllegalArgumentException(s"$functionName has duplicate argument '$name'")
+          }
+          named.put(name, value)
         case None =>
           positional += expr
       }
@@ -953,13 +1019,33 @@ object LanceSearchTableFunctions {
       throw new IllegalArgumentException(
         s"$functionName does not support mixing named and positional arguments")
     }
-    if (named.nonEmpty) {
+    val parsed = if (named.nonEmpty) {
+      ArgumentAliases.foreach { aliases =>
+        val supplied = aliases.filter(named.contains)
+        if (supplied.size > 1) {
+          throw new IllegalArgumentException(
+            s"$functionName arguments ${supplied.mkString(", ")} are mutually exclusive aliases")
+        }
+      }
       ParsedArgs(named.toMap)
     } else {
       if (positional.size > positionalNames.size) {
         throw new IllegalArgumentException(s"$functionName received too many positional arguments")
       }
       ParsedArgs(positionalNames.zip(positional).map { case (name, expr) => name -> expr }.toMap)
+    }
+    // Validate all integer options before table resolution or query-table execution.
+    IntegerArguments.foreach(name => optionalInt(parsed, name))
+    optionalLong(parsed, "version")
+    parsed
+  }
+
+  private def resultWindow(k: Integer, offset: Integer): Integer = {
+    try {
+      Integer.valueOf(Math.addExact(k.intValue(), offset.intValue()))
+    } catch {
+      case _: ArithmeticException =>
+        throw new IllegalArgumentException("k + offset must fit in a signed 32-bit integer")
     }
   }
 
@@ -993,10 +1079,47 @@ object LanceSearchTableFunctions {
     parsed.get(name).map(expr => literalArray(expr).map(toFloat))
 
   private def optionalInt(parsed: ParsedArgs, name: String): Option[Integer] =
-    parsed.get(name).map(value => Integer.valueOf(toNumber(literalValue(value)).intValue()))
+    parsed.get(name).map { expression =>
+      val minimum = if (name == "query_parallelism") -1 else if (name == "offset") 0 else 1
+      try {
+        val value = exactInteger(expression).intValueExact()
+        if (value < minimum) {
+          throw new IllegalArgumentException(s"$name must be at least $minimum")
+        }
+        Integer.valueOf(value)
+      } catch {
+        case NonFatal(error) =>
+          throw new IllegalArgumentException(
+            s"$name must be an exact integer between $minimum and ${Int.MaxValue}",
+            error)
+      }
+    }
 
   private def optionalLong(parsed: ParsedArgs, name: String): Option[java.lang.Long] =
-    parsed.get(name).map(value => java.lang.Long.valueOf(toNumber(literalValue(value)).longValue()))
+    parsed.get(name).map { expression =>
+      try {
+        val value = exactInteger(expression).longValueExact()
+        if (value <= 0) {
+          throw new IllegalArgumentException(s"$name must be positive")
+        }
+        java.lang.Long.valueOf(value)
+      } catch {
+        case NonFatal(error) =>
+          throw new IllegalArgumentException(
+            s"$name must be an exact integer between 1 and ${Long.MaxValue}",
+            error)
+      }
+    }
+
+  private def exactInteger(expression: Expression): BigInteger = {
+    val number = toNumber(literalValue(expression))
+    val decimal = number match {
+      case value: java.lang.Float => new BigDecimal(value.doubleValue())
+      case value: java.lang.Double => new BigDecimal(value.doubleValue())
+      case value => new BigDecimal(value.toString)
+    }
+    decimal.toBigIntegerExact
+  }
 
   private def optionalFloat(parsed: ParsedArgs, name: String): Option[java.lang.Float] =
     parsed.get(name).map(value => toFloat(literalValue(value)))

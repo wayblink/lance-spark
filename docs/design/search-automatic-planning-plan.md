@@ -198,3 +198,13 @@ Native 运行时验收（获批的 shai Linux 独立构建，未发布）：`car
 连接器侧据此加入能力桥接：绑定暴露可选 Float bounds 时把上下界传给 `Query`；旧绑定保持 namespace fallback，批量/命名索引等无法等价降级的组合仍明确失败。反射只用于判断 API 是否存在，不作为 native 正确性证据；混合新旧 Java/原生构件被明确拒绝。Java 侧另有可离线复现的正向证据：用候选 jar（sha256 `c1fff44e…4721ab78f`）替换 classpath 后，在不加载任何原生库的情况下调用桥接，`available()` 为真，上下界分别写入 `Optional[1.0]` / `Optional[25.0]`，单边边界不会污染另一侧，未请求时保持为空；旧绑定路径由 `LanceVectorDistanceBoundsTest` 覆盖，请求边界时抛出可读的 `UnsupportedOperationException` 而不是静默丢弃。原生提交 `ebd4bf5` 已 fast-forward 合入 lance-fork 的 `internal/14.0.3`（本地分支，未推送）；构件发布仍未进行。
 
 集成后另跑 base 模块全量 1001 例，0 失败 0 错误 0 跳过。发布与 macOS 构件仍未授权，因此"发布版本上 bounds 可用"这一条不能声称已完成。macOS 构件与正式发布未获授权，`internal.7` 未被覆盖，因此当前分发的连接器仍走 bounds 降级路径。
+
+## 13. 构件收口：internal.8 发布与 pin 升级（2026-12-03）
+
+用户确认继续收口后，把距离边界的 native 补丁做成可分发构件并升级连接器 pin，而不是让 dev 继续 pin 在不含 bounds 的 internal.7：
+
+- lance-fork 在 `ebd4bf5` 上把版本升到 `14.0.3-internal.8`（`53f72db`），按既有内部流程打包双平台库，发布到 fork 的 GitHub Packages；`internal.7` 未覆盖。jar 209,365,334 B sha256 `4ea372a6…f51ad5`，内嵌 linux-x86-64 `.so`（306,707,792 B，`708a6dd3…`）与 darwin-aarch64 `.dylib`（260,860,176 B，`0fd28e77…`）；空仓库解析与嵌入库 sha 校验均通过。
+- `lance-spark` 的 `dev` 把 `<lance.version>` 从 `14.0.3-internal.7` 升到 `14.0.3-internal.8`。这是行为分界：internal.7 没有 bounds native，默认构建下边界静默降级；internal.8 下 `[lower, upper)` 在 native 搜索内生效，批量与命名索引不再失败。旧客户端（internal.7 编译）在新 jar 上运行通过。
+- 验收：Linux 侧同 commit 的两 fragment 测试 5/0/0/0、旧客户端兼容与正式 jar 的 JNI 加载均通过；macOS 侧 bounds 测试 2/0/0/0；连接器 base 全量 1001 例、3.5 目标集 283 例（2 例 SEARCH structuredQuery 能力跳过），0 失败 0 错误。
+
+剩余限制：macOS 库是 release-no-lto（非 fat LTO），性能数字不可与 release 构件对比；GitHub Packages 仍需 token；SEARCH structuredQuery 跳过项需 `lance-core` 后续补能力。详见 `docs/design/internal-core-internal8.md`。

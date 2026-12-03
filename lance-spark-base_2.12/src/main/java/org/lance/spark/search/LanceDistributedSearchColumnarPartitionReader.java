@@ -440,6 +440,7 @@ public class LanceDistributedSearchColumnarPartitionReader
       q.setQueryParallelism(base.getQueryParallelism());
     }
 
+    LanceVectorDistanceBounds.apply(q, base.getLowerBound(), base.getUpperBound());
     ScanOptions.Builder b = new ScanOptions.Builder().nearest(q.build());
     // The counters behind the SQL metrics come from the scanner, and lance only records them when
     // asked. The read path sets this too (LanceFragmentScanner); without it every counter reads

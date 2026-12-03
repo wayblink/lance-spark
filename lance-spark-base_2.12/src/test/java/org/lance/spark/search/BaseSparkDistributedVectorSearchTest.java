@@ -111,6 +111,49 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
+  void unsetDistributedSwitchPrefersTheDistributedPlan() {
+    assumeNamedArguments();
+    String fullName = createFiveFragmentTable();
+    String sql =
+        "SELECT id FROM VECTOR_SEARCH(table => '"
+            + fullName
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 3)";
+    try {
+      spark.conf().unset("spark.sql.lance.search.distributed.enabled");
+      Dataset<Row> byDefault = spark.sql(sql);
+      List<Integer> defaultIds = new ArrayList<>();
+      for (Row row : byDefault.collectAsList()) {
+        defaultIds.add(row.getInt(0));
+      }
+      assertEquals(Arrays.asList(0, 1, 2), defaultIds, "the default must return the same top-k");
+      assertTrue(
+          byDefault
+              .queryExecution()
+              .executedPlan()
+              .toString()
+              .contains("LanceDistributedSearchScan"),
+          "an unset switch must prefer distributed execution");
+
+      spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+      Dataset<Row> namespace = spark.sql(sql);
+      List<Integer> namespaceIds = new ArrayList<>();
+      for (Row row : namespace.collectAsList()) {
+        namespaceIds.add(row.getInt(0));
+      }
+      assertEquals(Arrays.asList(0, 1, 2), namespaceIds, "false must keep the namespace answer");
+      assertFalse(
+          namespace
+              .queryExecution()
+              .executedPlan()
+              .toString()
+              .contains("LanceDistributedSearchScan"),
+          "an explicit false must stay on the namespace path");
+    } finally {
+      spark.conf().unset("spark.sql.lance.search.distributed.enabled");
+    }
+  }
+
+  @Test
   void distributedAndSinglePartitionAgreeOnTopK() {
     String fullName = createFiveFragmentTable();
     String sql =
@@ -197,7 +240,7 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
-  void distanceBoundsAreRejectedByDistributedSearch() {
+  void distanceBoundsFallbackToNamespaceWhenDistributed() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),
         "Spark 3.4 table-valued functions do not support named arguments");
@@ -215,15 +258,47 @@ public abstract class BaseSparkDistributedVectorSearchTest {
     assertEquals(4.0f, rows.get(0).getFloat(1), 1e-4f);
 
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
-    Exception error = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
-    assertTrue(
-        rootMessage(error)
-            .contains("Distributed VECTOR_SEARCH does not support lower_bound or upper_bound"),
-        rootMessage(error));
+    Dataset<Row> result = spark.sql(sql);
+    assertEquals(rows, result.collectAsList(), "bounds must preserve namespace results");
+    String plan = result.queryExecution().executedPlan().toString();
+    if (LanceVectorDistanceBounds.available()) {
+      assertTrue(plan.contains("LanceDistributedSearchScan"), plan);
+    } else {
+      assertTrue(plan.contains("fallback"), plan);
+    }
   }
 
   @Test
-  void queryParallelismRequiresDistributedExecution() {
+  void boundedBatchPreservesPerQueryRangesOrExplainsTheOldBinding() {
+    assumeNamedArguments();
+    String table = createFiveFragmentTable();
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    String sql =
+        "SELECT query_id,id,_distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', "
+            + "queries => array('0,0,0,0','4,4,4,4'), k => 3, columns => array('id'), "
+            + "lower_bound => 4.0, upper_bound => 16.0) ORDER BY query_id,_distance,id";
+    if (Boolean.getBoolean("lance.test.require.distance.bounds")) {
+      assertTrue(LanceVectorDistanceBounds.available(), "this validation requires the new binding");
+    }
+    if (!LanceVectorDistanceBounds.available()) {
+      Exception error = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+      assertTrue(rootMessage(error).contains("cannot fall back"), rootMessage(error));
+      return;
+    }
+    Dataset<Row> result = spark.sql(sql);
+    List<Row> rows = result.collectAsList();
+    assertEquals(Arrays.asList(1), idsOfQuery(rows, 0));
+    assertEquals(Arrays.asList(3), idsOfQuery(rows, 1));
+    for (Row row : rows) {
+      assertEquals(4.0f, row.getFloat(2), 1e-5f);
+    }
+    assertTrue(result.queryExecution().executedPlan().toString().contains("LanceDistributed"));
+  }
+
+  @Test
+  void queryParallelismIsOnlyAHintOnNamespaceExecution() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),
         "Spark 3.4 table-valued functions do not support named arguments");
@@ -234,14 +309,11 @@ public abstract class BaseSparkDistributedVectorSearchTest {
             + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 5, query_parallelism => 2)";
 
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
-    Exception namespaceError = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
-    assertTrue(
-        rootMessage(namespaceError)
-            .contains("query_parallelism is only supported by distributed VECTOR_SEARCH"),
-        rootMessage(namespaceError));
+    List<Row> namespaceRows = spark.sql(sql).collectAsList();
+    assertEquals(5, namespaceRows.size(), "a performance hint must not prevent a namespace query");
 
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
-    assertEquals(5, spark.sql(sql).collectAsList().size());
+    assertEquals(namespaceRows, spark.sql(sql).collectAsList());
   }
 
   @Test
@@ -270,7 +342,7 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
-  void aFilterRequiresAnExplicitPrefilterChoice() {
+  void aPostfilterFallsBackWithoutChangingItsMeaning() {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),
         "Spark 3.4 table-valued functions do not support named arguments");
@@ -289,16 +361,59 @@ public abstract class BaseSparkDistributedVectorSearchTest {
         spark.sql(filtered + ")").collectAsList().size(),
         "namespace execution post-filters the top k");
 
-    // Silently prefiltering instead would return id 4 here, so the query is rejected until the
-    // user says which semantics they want.
+    // A prefilter would return id 4. Keep the namespace postfilter contract instead.
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
-    Exception error =
-        assertThrows(Exception.class, () -> spark.sql(filtered + ")").collectAsList());
-    assertTrue(rootMessage(error).contains("requires prefilter=true"), rootMessage(error));
+    assertTrue(spark.sql(filtered + ")").collectAsList().isEmpty());
+    assertTrue(spark.sql(filtered + ", prefilter => false)").collectAsList().isEmpty());
+    String fallbackPlan = spark.sql(filtered + ")").queryExecution().executedPlan().toString();
+    assertTrue(fallbackPlan.contains("LanceDistributedSearchScan"), fallbackPlan);
 
     List<Row> prefiltered = spark.sql(filtered + ", prefilter => true)").collectAsList();
     assertEquals(1, prefiltered.size(), "prefilter=true yields the true filtered top k");
     assertEquals(4, prefiltered.get(0).getInt(0));
+  }
+
+  @Test
+  void postfilterRunsBeforeOffsetOnNamespaceGolden() {
+    assumeNamedArguments();
+    String fullName = createFiveFragmentTable();
+    String sql =
+        "SELECT id FROM VECTOR_SEARCH(table => '"
+            + fullName
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 2, offset => 1, "
+            + "filter => 'id >= 1')";
+
+    // Namespace asks for the three nearest rows [0,1,2], then filters to [1,2], then applies
+    // offset=1 and limit=2: only id=2 remains. Applying offset before filtering would return both.
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+    List<Row> namespace = spark.sql(sql).collectAsList();
+    assertEquals(1, namespace.size(), "namespace golden proves filter-before-offset");
+    assertEquals(2, namespace.get(0).getInt(0));
+
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    assertTrue(
+        spark.sql(sql).queryExecution().executedPlan().toString().contains("LanceDistributed"),
+        "a scalar postfilter should use the distributed global postfilter path");
+    assertEquals(
+        namespace, spark.sql(sql).collectAsList(), "distributed order must match namespace");
+  }
+
+  @Test
+  void namespaceFallbackKeepsVersionAndOffsetAcrossAnAppend() {
+    assumeNamedArguments();
+    String table = createFiveFragmentTable();
+    // CREATE plus the five INSERTs produce version 6. A later exact match must stay invisible.
+    String sql =
+        "SELECT id, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 2, offset => 1, "
+            + "version => 6, filter => 'id >= 0') ORDER BY _distance, id";
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+    List<Row> expected = spark.sql(sql).collectAsList();
+    assertEquals(2, expected.size());
+    spark.sql("INSERT INTO " + table + " VALUES (99, array(0.0, 0.0, 0.0, 0.0))");
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    assertEquals(expected, spark.sql(sql).collectAsList(), "fallback must keep version and offset");
   }
 
   @Test
@@ -816,14 +931,17 @@ public abstract class BaseSparkDistributedVectorSearchTest {
 
       spark.conf().set("spark.sql.lance.search.batch.merge.mode", "spark");
       Dataset<Row> window = spark.sql(sql);
-      assertEquals(4, window.collectAsList().size(), "the switch must not change the answer");
+      assertEquals(4, window.collectAsList().size(), "the deprecated alias must keep the answer");
       List<String> windowNodes = operatorNamesOf(window.queryExecution().executedPlan());
       assertTrue(
-          windowNodes.contains("WindowExec"),
-          "merge.mode=spark must restore the window plan, plan: " + windowNodes);
-      assertFalse(
           windowNodes.contains("LanceBatchTopKExec"),
-          "merge.mode=spark must not merge, plan: " + windowNodes);
+          "merge.mode=spark must resolve to the bounded merge, plan: " + windowNodes);
+      assertFalse(
+          windowNodes.contains("WindowExec"), "the deprecated alias must not restore a window");
+      assertFalse(
+          windowNodes.contains("WindowGroupLimitExec"),
+          "the deprecated alias must not restore a window group limit");
+      assertFalse(windowNodes.contains("SortExec"), "the bounded merge must not sort");
     } finally {
       spark.conf().set("spark.sql.lance.search.batch.merge.mode", "bounded");
     }
@@ -1043,6 +1161,75 @@ public abstract class BaseSparkDistributedVectorSearchTest {
       }
     }
     return null;
+  }
+
+  @Test
+  void batchPostfilterKeepsQueryOwnershipAndHidesFilterOnlyColumns() {
+    assumeNamedArguments();
+    String table = CATALOG_NAME + ".default.postfilter_payload";
+    spark.sql(
+        "CREATE TABLE "
+            + table
+            + " (id INT, gate INT, vector ARRAY<FLOAT>) USING lance "
+            + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size'='4')");
+    try {
+      spark.sql(
+          "INSERT INTO "
+              + table
+              + " SELECT CAST(id AS INT), "
+              + "CASE WHEN id IN (1,4) THEN NULL ELSE 1 END, "
+              + "array(CAST(id AS FLOAT),CAST(id AS FLOAT),CAST(id AS FLOAT),CAST(id AS FLOAT)) "
+              + "FROM range(0,6)");
+      spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+      String sql =
+          "SELECT * FROM VECTOR_SEARCH(table => '"
+              + table
+              + "', "
+              + "queries => array('0,0,0,0','5,5,5,5'), k => 3, "
+              + "columns => array('id'), filter => 'gate = 1') "
+              + "ORDER BY query_id, _distance, id";
+      Dataset<Row> result = spark.sql(sql);
+      assertEquals(Arrays.asList("query_id", "id", "_distance"), Arrays.asList(result.columns()));
+      List<Row> rows = result.collectAsList();
+      assertEquals(Arrays.asList(0, 2), idsOfQuery(rows, 0));
+      assertEquals(Arrays.asList(5, 3), idsOfQuery(rows, 1));
+      assertTrue(result.queryExecution().executedPlan().toString().contains("LanceDistributed"));
+      String compound =
+          sql.replace(
+              "filter => 'gate = 1'",
+              "filter => 'gate IS NOT NULL AND (id IN (0,3) OR id = 5) AND NOT (id = 3)'");
+      Dataset<Row> compoundResult = spark.sql(compound);
+      List<Row> compoundRows = compoundResult.collectAsList();
+      assertEquals(Arrays.asList(0), idsOfQuery(compoundRows, 0));
+      assertEquals(Arrays.asList(5), idsOfQuery(compoundRows, 1));
+      assertTrue(
+          compoundResult.queryExecution().executedPlan().toString().contains("LanceDistributed"));
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  @Test
+  void postfilterDoesNotSilentlyIgnoreForcedDeferralOrAnInvalidMode() {
+    assumeNamedArguments();
+    String table = createFiveFragmentTable();
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    String sql =
+        "SELECT id FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', "
+            + "query_vector => array(0,0,0,0), k => 3, "
+            + "columns => array('id'), filter => 'id >= 1')";
+    try {
+      spark.conf().set("spark.sql.lance.search.payload.deferral.mode", "force");
+      Exception forced = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+      assertTrue(rootMessage(forced).contains("Forced payload deferral"), rootMessage(forced));
+      spark.conf().set("spark.sql.lance.search.payload.deferral.mode", "typo");
+      Exception invalid = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+      assertTrue(rootMessage(invalid).contains("must be one of"), rootMessage(invalid));
+    } finally {
+      spark.conf().unset("spark.sql.lance.search.payload.deferral.mode");
+    }
   }
 
   private String constantVector(double value) {

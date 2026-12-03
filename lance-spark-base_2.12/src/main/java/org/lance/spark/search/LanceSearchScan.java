@@ -26,10 +26,16 @@ public class LanceSearchScan implements Scan, Batch, Serializable {
 
   private final StructType schema;
   private final LanceSearchQuery query;
+  private final String fallbackReason;
 
   public LanceSearchScan(StructType schema, LanceSearchQuery query) {
+    this(schema, query, null);
+  }
+
+  public LanceSearchScan(StructType schema, LanceSearchQuery query, String fallbackReason) {
     this.schema = schema;
     this.query = query;
+    this.fallbackReason = fallbackReason;
   }
 
   @Override
@@ -39,7 +45,9 @@ public class LanceSearchScan implements Scan, Batch, Serializable {
 
   @Override
   public String description() {
-    return "LanceSearchScan";
+    return fallbackReason == null
+        ? "LanceSearchScan"
+        : "LanceSearchScan(namespace fallback: " + fallbackReason + ")";
   }
 
   @Override

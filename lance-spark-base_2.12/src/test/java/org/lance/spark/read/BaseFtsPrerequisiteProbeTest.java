@@ -137,6 +137,8 @@ public abstract class BaseFtsPrerequisiteProbeTest {
                 CatalogOnlyNamespace.class.getName())
             .config("spark.sql.catalog." + LOCAL_CATALOG + ".root", namespaceRoot.toString())
             .config("spark.sql.catalog." + LOCAL_CATALOG + ".single_level_ns", "true")
+            // The probes measure the namespace queryTable path, which is no longer the default.
+            .config("spark.sql.lance.search.fts.distributed.enabled", "false")
             .getOrCreate();
     spark.sparkContext().setLogLevel("WARN");
   }

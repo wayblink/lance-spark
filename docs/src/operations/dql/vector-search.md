@@ -76,9 +76,9 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `offset` | Integer | No | Number of results to skip. Lance Spark requests `num_results + offset` rows from Lance before applying the offset. Not supported with a batch search. |
 | `version` | Long | No | Positive Lance table version to search. |
 | `nprobes`, `ef` | Integer | No | Vector index search tuning parameters. Raise `nprobes` to probe more IVF partitions, which is what recovers recall lost to an approximate search. |
-| `index` or `index_name` | String | No | Name of the vector index to search. Distributed execution only; without it the first index on the column in manifest order is used. |
+| `index` or `index_name` | String | No | Name of the vector index to search. Required when metric-based implicit selection remains ambiguous. Distributed execution only; the namespace path rejects it and explains how to enable distributed search. |
 | `refine_factor` | Integer | No | Over-fetch `num_results * refine_factor` candidates from the index, then re-score them against the original vectors and keep the best `num_results`. Improves accuracy for quantized indexes such as IVF_PQ, at the cost of reading the vectors back. |
-| `query_parallelism` | Integer | No | Partitions searched in parallel inside one query. `-1` uses the CPU pool size, `0` keeps the automatic policy (a single worker for IVF indexes), and a positive value caps the parallelism. Distributed execution only: enable `spark.sql.lance.search.distributed.enabled`, because the namespace `queryTable` request cannot carry it. |
+| `query_parallelism` | Integer | No | Partitions searched in parallel inside one query. `-1` uses the CPU pool size, `0` keeps the automatic policy (a single worker for IVF indexes), and a positive value caps the parallelism. The namespace `queryTable` request cannot carry this hint, so namespace execution ignores it with a warning. |
 | `lower_bound`, `upper_bound` | Float | No | Distance bounds. |
 | `bypass_vector_index`, `fast_search`, `prefilter`, `with_row_id` | Boolean | No | Lance query options. `with_row_id` adds `_rowid` to the output. `bypass_vector_index` and `fast_search` cannot both be true. |
 
@@ -149,9 +149,10 @@ that same scan, instead of paying the open-and-load cost per query. `num_results
 `n` queries return at most `n * num_results` rows; the merge ranks rows inside their query, so one
 query's results cannot crowd out another's.
 
-A batch search requires `spark.sql.lance.search.distributed.enabled=true`: the namespace
-`queryTable` response carries no per-query attribution, so the namespace path rejects a batch rather
-than return rows that cannot be assigned to a query. `offset` and a batch are mutually exclusive.
+A batch search runs on the distributed path, which is the default; an explicit
+`spark.sql.lance.search.distributed.enabled=false` is rejected, because the namespace `queryTable`
+response carries no per-query attribution: the namespace path refuses a batch rather than return
+rows that cannot be assigned to a query. `offset` and a batch are mutually exclusive.
 
 ### Batch size and chunking
 
@@ -202,7 +203,7 @@ never the candidates (`units x queries x num_results` rows).
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `spark.sql.lance.search.batch.merge.mode` | `bounded` | `bounded` merges with `num_results` rows of state per query. `spark` restores the previous plan: `row_number()` partitioned by query, filtered to the first `num_results` rows. |
+| `spark.sql.lance.search.batch.merge.mode` | `bounded` | `bounded` merges with `num_results` rows of state per query. `spark` is deprecated: it is accepted as an alias for `bounded` with one WARN, and a misspelled value still fails. |
 
 The plan names the merge: `EXPLAIN` shows `LanceBatchTopK(...)`, and the node reports `numInputRows`
 (candidates it read), `numRetainedRows` (rows it kept, which is what the node returns) and
@@ -210,12 +211,10 @@ The plan names the merge: `EXPLAIN` shows `LanceBatchTopK(...)`, and the node re
 cannot exceed `queries x num_results`, while `numInputRows` is `units x queries x num_results` for a
 table with enough rows per unit.
 
-`merge.mode=spark` exists for an A/B on a cluster, not as a tuning knob: Spark bounds that plan only
-when `num_results` is below `spark.sql.optimizer.windowGroupLimitThreshold` (Spark 3.5 default
-`1000`). Above it, the sort and the window materialize every candidate, at `num_results = 2000` and
-100 queries of a 10M-row table that is millions of rows on the reduce side. Below the threshold the
-window plan is also bounded, but it adds a sort on the map side that truncates nothing, because each
-unit already returns only `num_results` rows per query.
+The old `merge.mode=spark` window plan is gone: Spark bounded it only below
+`spark.sql.optimizer.windowGroupLimitThreshold` (Spark 3.5 default `1000`); above that, the sort and
+the window materialized every candidate. The value is kept as a deprecated alias so an existing
+session keeps working, and it produces one WARN; the bounded merge is the only plan.
 
 Tie-breaking is the same in both modes, and the same as one search at a time: `_distance` ascending,
 then `_rowid` ascending. Without the row id, tied distances would land on the `num_results` boundary
@@ -237,16 +236,11 @@ in task-arrival order, and a batch would stop being repeatable.
 distributed execution: the namespace `queryTable` API has no index field, so with
 `spark.sql.lance.search.distributed.enabled=false` the option fails instead of being ignored.
 
-Without `index`, the connector keeps its previous behaviour: the first index on the vector column in
-manifest (creation) order, which is what lance-core itself searches. A named index also decides the
-search column, so `vector_column` can be omitted; when both are given they must agree, compared as
-field paths so an unquoted `my-vec` matches the quoted canonical form. An empty name is rejected, and
-`bypass_vector_index => true` still uses the named index to resolve the column even though it does
-not search that index.
+With an explicit `distance_type`, Spark resolves the metric recorded by each candidate index: a unique matching metric selects that index even when it is not first in the manifest. Multiple matching indexes remain ambiguous. If no index matches, distributed execution warns and uses exact flat search; `fast_search => true` still fails because it requires an index. A query without `distance_type` and multiple indexes remains ambiguous. The namespace request cannot select an index: if its implicit choice cannot be verified to be the matching index, the connector explicitly bypasses indexes for exact search with the requested metric. `fast_search` rejects that fallback. Metadata-based namespace decisions pin the inspected version before execution.
 
-An unknown name fails and lists the vector indexes the table has. A `distance_type` that contradicts
-the index metric also fails - a named index is never silently replaced by a flat scan, because that
-is how a query ends up measuring an index it did not ask for.
+Without an explicit metric, zero indexes keeps flat search, one index is used implicitly, and more than one fails with the available names. On the namespace path, an index name still fails with an actionable message because `queryTable` cannot select it. A named index decides the search column, so `vector_column` can be omitted; when both are given they must agree, compared as field paths so an unquoted `my-vec` matches the quoted canonical form. An empty name is rejected, and `bypass_vector_index => true` still uses a named index to resolve the column even though it does not search that index.
+
+An unknown name fails and lists the vector indexes the table has. An explicit `distance_type` must match a named index metric. A mismatch, or a metric that cannot be verified, fails during planning instead of silently replacing a user-selected index with a flat scan; `fast_search => true` fails as well. `bypass_vector_index => true` skips index and metric validation and remains an exact flat search.
 
 ## Segment-local vector indexes
 
@@ -264,10 +258,10 @@ for row; narrower candidate sets trade recall for less re-reading.
 
 ## Execution
 
-By default, Spark plans `VECTOR_SEARCH` with one input partition and calls the Lance namespace
-`queryTable` API. When `spark.sql.lance.search.distributed.enabled=true`, Spark instead opens the
-dataset from its executors, searches vector-index segments and uncovered fragments in parallel,
-and globally merges their candidates. The merge ranks by the distance each task reported, so each
+By default Spark opens the dataset from its executors, searches vector-index segments and uncovered
+fragments in parallel, and globally merges their candidates. Setting
+`spark.sql.lance.search.distributed.enabled=false` plans one input partition on the driver and calls
+the Lance namespace `queryTable` API instead. The merge ranks by the distance each task reported, so each
 task returns only its own top `num_results + offset` rows: a row outside a task's local top k
 cannot enter the global top k. `nprobes` and `refine_factor` apply per task. A batch search ranks
 inside each query with a bounded per-query merge before the top-k cut, so every query keeps its own
@@ -306,12 +300,28 @@ Each distributed task reports the read-path metrics on its scan node — `numIop
 attributed to storage or to the search itself. Namespace execution reports none of them. See
 [Performance Tuning](../../performance.md#vector-search-metrics) for how to read the numbers.
 
-A filtered distributed search must pass `prefilter=true`, which returns the true filtered top k.
-Namespace execution defaults to `prefilter=false` and applies the filter after choosing the top k,
-which usually returns fewer rows; a distributed plan cannot reproduce that, so omitting `prefilter`
-with a `filter` fails during planning instead of silently changing the result. `lower_bound` and
-`upper_bound` are not supported either. Disable distributed execution to run any of these through
-the namespace.
+The native segment scan supports prefiltering. Without `prefilter=true`, supported scalar filters
+run in Spark after selecting the global `k + offset` candidates, before applying `offset` and the
+final limit. Filtering does not refill rejected neighbors. This also works for batch queries
+(each query keeps its own top-k) and named indexes. Filter-only columns are read internally and
+removed from the visible result. Basic column comparisons, `AND`/`OR`/`NOT`, `IS NULL` and literal
+`IN` are supported; nested fields and other expressions keep the existing namespace fallback for
+single queries when available. Native `prefilter=true` expressions keep their existing support.
+
+Postfiltered distributed queries use the fused payload plan under `off`/`auto`; `force` fails
+with an explanation instead of ignoring the requested deferred plan.
+
+Distance bounds (`lower_bound` is inclusive, `upper_bound` exclusive) are forwarded to the native
+query when the Lance Java/JNI binding on the executors exposes them; the connector checks that
+binding at planning time. With an older binding a single query falls back to namespace execution
+and keeps the range, while batch and named-index queries fail with an explanation. Bounds filter
+before the top-k, so they are never applied to the merged winners. WARN logs and `EXPLAIN` state
+fallback reasons; `query_parallelism` is ignored with a warning on namespace execution.
+
+A namespace fallback must support `queryTable` and preserve every requested feature. Batch or
+named-index queries with unsupported filter expressions cannot take this route, because the
+namespace API cannot carry query attribution or index selection; those combinations still fail
+with an explanation. No postfilter is silently moved ahead of top-k.
 
 ### Deferring the payload read
 
@@ -325,14 +335,19 @@ through Spark's sort or exchange.
 | Value | Behaviour |
 | --- | --- |
 | `off` | Fused only: the native search reads payload inside every unit. |
-| `auto` (default) | Defer when one unit's estimated payload volume (`num_results x queries x row width`) reaches `spark.sql.lance.search.payload.deferral.min.bytes` (default 32 MiB). A payload column that cannot be fetched by row id falls back to the fused plan with a warning. |
+| `auto` (default) | Defer when one unit's winner rows (`num_results x queries`) fall inside the window `spark.sql.lance.search.vector.payload.deferral.auto.min.k` (default 50) .. `...auto.max.k` (default 1000), or when their estimated volume (`num_results x queries x row width`) reaches `spark.sql.lance.search.payload.deferral.min.bytes` (default 32 MiB). A payload column that cannot be fetched by row id falls back to the fused plan with a warning. |
 | `force` | Defer whenever the result carries a payload column, and **fail** if one of them cannot be fetched by row id instead of quietly running the fused plan. |
 
-The switch is shared with the text paths and defaults to `auto` everywhere. For `VECTOR_SEARCH` the
-decision uses the byte threshold above; for `SEARCH(...)` and `WHERE lance_match(...)` it uses the
-calibrated `k` window instead. `off` is the one-switch rollback for every search path, and a
-`SEARCH` query's own `deferral` argument wins over the session value. See [deferring the payload
-read](fts.md#deferring-the-payload-read).
+The switch is shared with the text paths and defaults to `auto` everywhere, and both decide by the
+requested `k` inside a measured window. For `VECTOR_SEARCH` the fused plan copies one unit's winners
+in every segment, so the amplified work is `units x k` scattered row ids: on 100M (143 units,
+2026-12-02) `k=50..1000` deferred ran 3-10x faster (6.1 s of fused payload reads at `k=50`, 7.7 s at
+`k=100`, against 0.6-0.7 s), while `k=10` lost ~25% to the fetch's own job cost and `k=2000` lost on
+a table with only 32 units, where the fused copies coalesce into a few contiguous ranges. The
+`min.bytes` threshold stays as a second trigger for payload wide enough to be worth deferring on its
+own. A batch with more than one query keeps the fused plan under `auto`; use `force` to override.
+`off` is the one-switch rollback for every search path, and a `SEARCH` query's own `deferral`
+argument wins over the session value. See [deferring the payload read](fts.md#deferring-the-payload-read).
 
 With deferral, each unit reads only `_distance` and `_rowid` (plus `query_index` for a batch), Spark
 ranks the candidates exactly as before, and the payload for the winners is then read by stable row
@@ -340,7 +355,10 @@ id at the **pinned snapshot** the search ran on. The second phase is chunked:
 `spark.sql.lance.search.payload.deferral.chunk.rows` (default 1024) caps the rows per fetch request,
 and the request is also bounded to about 16 MiB of payload measured from the dataset's **real Arrow
 schema** - a 2560-dimensional vector column costs 10 KiB per row, so a wide payload automatically
-gets fewer rows per request while a narrow one keeps the configured cap.
+gets fewer rows per request while a narrow one keeps the configured cap. A single-query search also
+splits its winners into contiguous rank slices, one fetch task per ~256 winners and at most
+`spark.sql.lance.search.payload.deferral.fetch.tasks` (default 8), so the k-row fetch runs as
+several Spark tasks without changing the returned order; a batch keeps the request-sized split.
 
 A payload column cannot be deferred when `Dataset.takeRows` would not round-trip it: a nested
 `struct`/`map` column (the scan schema may carry widened child fields, so the two Arrow layouts can
@@ -359,9 +377,13 @@ The node does not publish an ordering, so an outer `ORDER BY` still sorts.
 
 #### When it is not faster
 
-- Small `num_results` with a narrow projection: the fused plan already reads very little, and the
-  deferral adds a second dataset open plus a random-access pass.
-- A single searchable unit: nothing is amplified, so the deferral only adds the second read.
+- `num_results` below `spark.sql.lance.search.vector.payload.deferral.auto.min.k`, or above `...auto.max.k`,
+  with a narrow projection: the fused plan copies only a few winners per unit (or reads a large k as
+  a few contiguous ranges), and the deferral adds a second dataset open plus a random-access pass.
+  A table with few search units shifts that upper edge down. `off` or `force` bypasses the window if
+  a workload disagrees.
+- A single searchable unit: nothing is amplified, so the deferral only adds the second read. The
+  plan cannot see the unit count, so this case is not detected; `off` is the rollback.
 - Payload the query does not need but the TVF still declares: the deferred fetch reads the columns
   the TVF declares (`columns => ...`, or the whole table when the argument is omitted), not the
   subset a narrower outer `SELECT` picks. Omitting `columns` therefore makes the fetch read the
@@ -370,9 +392,11 @@ The node does not publish an ordering, so an outer `ORDER BY` still sorts.
 - A table whose rows are scattered over many fragments: `takeRows` has to touch every fragment that
   holds a winner, so random access can cost more than the sequential per-unit reads it replaces.
 
-`auto` is a planning heuristic, not a measurement: it knows the declared projection and
-`num_results` but not how many units the dataset will produce. Keep `off` unless a workload is wide
-and multi-segment, and re-check recall and latency after enabling it.
+`auto` is a planning heuristic, not a measurement: it knows the declared projection, `num_results`
+and the payload width, but not how many units the dataset will produce. The row threshold keeps a
+small `k` on the fused plan, yet a table with few units can still lose a little to the extra fetch
+at a `k` above it. Keep `off` unless a workload is wide and multi-segment, and re-check recall and
+latency after enabling it.
 
 The pinned snapshot is recorded while the search scan plans, once per materialization. Two
 concurrent actions on the *same* `VECTOR_SEARCH` DataFrame in one session can therefore interleave

@@ -16,14 +16,16 @@ package org.lance.spark.search
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{CatalystCompat, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedStar}
-import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, CreateArray, CurrentRow, Descending, Expression, LessThanOrEqual, Literal, NamedExpression, RowFrame, RowNumber, SortOrder, SpecifiedWindowFrame, UnboundedPreceding, WindowExpression, WindowSpecDefinition}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project, Window}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, CreateArray, Descending, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, IsNotNull, IsNull, LessThan, LessThanOrEqual, Literal, NamedExpression, Not, Or, SortOrder}
+import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, DataTypes, MapType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.lance.index.IndexCriteria
 import org.lance.ipc.FullTextQuery
-import org.lance.spark.{LanceDataset, LanceSparkReadOptions}
+import org.lance.spark.{LanceDataset, LanceRuntime, LanceSparkReadOptions}
 import org.lance.spark.internal.DatasetLeaseSettings
 import org.lance.spark.search.LanceSearchQuery.SearchType
 import org.lance.spark.utils.{FullTextQueryUtils, Utils}
@@ -53,9 +55,16 @@ object LanceSearchTableFunctions {
 
   /** The column lance-core appends to a batch result, naming the query each row belongs to. */
   private val QueryIndexColumn = "query_index"
-  private val BatchRankColumn = "_batch_rank"
   private val NamedArgumentExpressionClass =
     "org.apache.spark.sql.catalyst.expressions.NamedArgumentExpression"
+
+  /**
+   * Winners one deferred-fetch task should read before another task is worth its fixed
+   * dataset-open cost. Above it the k winners are split across up to
+   * `spark.sql.lance.search.payload.deferral.fetch.tasks` rank slices; below it a single task
+   * reads them all.
+   */
+  private val PayloadRowsPerFetchTask = 256L
 
   def vectorSearch(args: Seq[Expression]): LogicalPlan = {
     val parsed = parseArgs("VECTOR_SEARCH", args, Seq(TableArg, QueryVectorArg, "k"))
@@ -276,7 +285,7 @@ object LanceSearchTableFunctions {
     if (payloadFields.isEmpty) {
       return None
     }
-    ftsDeferralUnavailableReason(searchColumns, filter, resolved) match {
+    ftsDeferralUnavailableReason(searchColumns, filter, resolved, options) match {
       case Some(reason) =>
         if (mode == "force") {
           throw new IllegalArgumentException(
@@ -326,7 +335,8 @@ object LanceSearchTableFunctions {
   private def ftsDeferralUnavailableReason(
       searchColumns: Seq[String],
       filter: Option[String],
-      resolved: ResolvedLanceTable): Option[String] = {
+      resolved: ResolvedLanceTable,
+      options: java.util.HashMap[String, String]): Option[String] = {
     if (!DistributedFtsSettings.enabled()) {
       return Some(
         s"the segment-parallel full-text scan is off (${DistributedFtsSettings.ENABLED_CONF}=false)")
@@ -345,7 +355,17 @@ object LanceSearchTableFunctions {
     if (ref != null && ref.isBranchOrTag) {
       return Some("the segment-parallel full-text scan cannot read a branch or a tag")
     }
-    None
+    val coverage = LanceDistributedFtsScan.coverage(
+      resolved.table.readOptions(),
+      resolved.table.getInitialStorageOptions,
+      searchColumns.head)
+    // The eligibility decision and the later scan/fetch must read the same snapshot, including
+    // when the check keeps the fused plan. Never reopen a second "latest" after this decision.
+    options.put(
+      LanceSparkReadOptions.CONFIG_VERSION,
+      coverage.readOptions().getRef.getVersionNumber.get.toString)
+    if (coverage.unavailableReason().isPresent) Some(coverage.unavailableReason().get())
+    else None
   }
 
   /** The narrow ranking plus the row-id fetch, both on the snapshot the scan publishes. */
@@ -509,9 +529,22 @@ object LanceSearchTableFunctions {
       schema: StructType,
       query: LanceSearchQuery,
       resolved: ResolvedLanceTable): LogicalPlan = {
-    if (shouldUseDistributed(query)) {
+    val fallbackReason = distributedFallbackReason(query, resolved.table.schema())
+    if (distributedSearchEnabled && fallbackReason.isEmpty) {
       distributedRelation(functionName, schema, query, resolved)
     } else {
+      if (fallbackReason.isDefined &&
+        (query.isBatch || Option(query.getIndexName).exists(_.nonEmpty))) {
+        throw new IllegalArgumentException(
+          s"$functionName cannot fall back to namespace execution: ${fallbackReason.get}. " +
+            "The namespace API cannot preserve a batch's query_id or a named index. " +
+            "This query needs distributed post-filter/distance-bound support.")
+      }
+      if (fallbackReason.isDefined && !LanceRuntime.supportsQueryTable(query.getNamespaceImpl)) {
+        throw new IllegalArgumentException(
+          s"$functionName cannot preserve this query through the namespace: ${fallbackReason.get}. " +
+            "The configured namespace does not implement queryTable.")
+      }
       if (query.isBatch) {
         throw new IllegalArgumentException(
           s"$functionName with a batch of queries requires distributed search: the namespace " +
@@ -529,7 +562,82 @@ object LanceSearchTableFunctions {
             "queryTable API cannot choose an index, so the server would pick it. Set " +
             "spark.sql.lance.search.distributed.enabled=true to search a named index.")
       }
-      searchRelation(functionName, schema, query, resolved)
+      fallbackReason.foreach(reason =>
+        logger.warn(s"$functionName uses namespace fallback: $reason"))
+      if (query.getQueryParallelism != null) {
+        logger.warn(
+          "Ignoring query_parallelism on namespace VECTOR_SEARCH; it is a performance hint only")
+      }
+      val (namespaceQuery, metricFallback) = prepareNamespaceVectorSearch(query)
+      val effectiveFallback = metricFallback.orElse(fallbackReason)
+      metricFallback.foreach(reason =>
+        logger.warn(s"$functionName uses exact flat fallback: $reason"))
+      searchRelation(functionName, schema, namespaceQuery, resolved, effectiveFallback)
+    }
+  }
+
+  /** Namespace requests cannot name an index; use flat search when implicit selection is unsafe. */
+  private def prepareNamespaceVectorSearch(
+      query: LanceSearchQuery): (LanceSearchQuery, Option[String]) = {
+    if (java.lang.Boolean.TRUE.equals(query.getBypassVectorIndex)) {
+      return (query, None)
+    }
+    val dataset = Utils
+      .openDatasetBuilder(query.getReadOptions)
+      .initialStorageOptions(query.getInitialStorageOptions)
+      .runtimeNamespace(query.getNamespaceImpl, query.getNamespaceProperties, query.getTableId)
+      .build()
+    try {
+      val indices = dataset.describeIndices(new IndexCriteria.Builder().build()).asScala.toSeq
+      val column = Option(query.getVectorColumn).filter(_.nonEmpty).getOrElse("vector")
+      val selected = VectorIndexSelection.selectIndexOnColumn(
+        dataset,
+        indices.asJava,
+        column,
+        query.getDistanceType,
+        true)
+      val pinned = query.toBuilder.version(dataset.version()).build()
+      val fastSearch = java.lang.Boolean.TRUE.equals(query.getFastSearch)
+      if (!selected.isPresent && query.getDistanceType != null) {
+        if (fastSearch) {
+          throw new IllegalArgumentException(
+            s"fast_search cannot use a vector index with distance_type '${query.getDistanceType}': " +
+              "no matching index exists on the selected column")
+        }
+        return (
+          pinned.toBuilder.bypassVectorIndex(true).build(),
+          Some(
+            s"no vector index matches distance_type '${query.getDistanceType}'; exact flat search"))
+      }
+      if (selected.isPresent && query.getDistanceType != null) {
+        val index = selected.get()
+        val vectorNames = indices.filter(VectorIndexSelection.isVectorIndex).map(_.getName).toSet
+        val fieldId = index.getFieldIds.get(0)
+        val first = dataset.getIndexes.asScala.find(segment =>
+          vectorNames.contains(segment.name()) && !segment.fields().isEmpty &&
+            segment.fields().get(0) == fieldId)
+        if (!first.exists(_.name() == index.getName)) {
+          if (fastSearch) {
+            throw new IllegalArgumentException(
+              "fast_search cannot use the matching index through namespace queryTable; enable " +
+                "spark.sql.lance.search.distributed.enabled and specify index => '<name>'")
+          }
+          return (
+            pinned.toBuilder.bypassVectorIndex(true).build(),
+            Some("namespace queryTable cannot select the matching index; exact flat search " +
+              s"with distance_type '${query.getDistanceType}'"))
+        }
+      }
+      (pinned, None)
+    } catch {
+      case e: IllegalArgumentException => throw e
+      case e: Exception =>
+        throw new IllegalStateException(
+          "Cannot validate vector index selection before namespace queryTable: " +
+            "index discovery failed",
+          e)
+    } finally {
+      dataset.close()
     }
   }
 
@@ -538,9 +646,10 @@ object LanceSearchTableFunctions {
       functionName: String,
       schema: StructType,
       query: LanceSearchQuery,
-      resolved: ResolvedLanceTable): LogicalPlan =
+      resolved: ResolvedLanceTable,
+      fallbackReason: Option[String] = None): LogicalPlan =
     DataSourceV2Relation.create(
-      new LanceSearchTable(functionName, schema, query),
+      new LanceSearchTable(functionName, schema, query, fallbackReason.orNull),
       Some(resolved.catalog),
       Some(resolved.identifier),
       CaseInsensitiveStringMap.empty())
@@ -565,10 +674,28 @@ object LanceSearchTableFunctions {
     val relationSchema =
       if (query.isBatch) StructType(schema.fields.filterNot(_.name == QueryIdColumn))
       else schema
+    val postfilter =
+      Option(query.getFilter)
+        .filter(value => !value.isEmpty && java.lang.Boolean.TRUE != query.getPrefilter)
+    val filterColumns = postfilter.toSeq.flatMap(value =>
+      filterReferencedColumns(value, resolved.table.schema())).distinct
+    val filterFields = filterColumns
+      .filterNot(column => relationSchema.fields.exists(_.name.equalsIgnoreCase(column)))
+      .map(column => findField(resolved.table.schema(), column))
+    val internalRelationSchema = StructType(relationSchema.fields ++ filterFields)
     val scanSchema =
-      if (wantsRowId) relationSchema
-      else relationSchema.add(StructField(RowIdColumn, DataTypes.LongType, nullable = true))
-    val scanQuery = if (wantsRowId) query else query.toBuilder.withRowId(true).build()
+      if (wantsRowId) internalRelationSchema
+      else internalRelationSchema.add(StructField(RowIdColumn, DataTypes.LongType, nullable = true))
+    val scanColumns =
+      if (query.getOutputColumns.isEmpty) Seq.empty
+      else (query.getOutputColumns.asScala.toSeq ++ filterColumns).distinct
+    val scanQuery = query.toBuilder
+      .filter(if (postfilter.isDefined) null else query.getFilter)
+      .outputColumns(scanColumns.asJava)
+      .withRowId(true)
+      .build()
+    val postfilterExpression =
+      postfilter.map(value => SparkSession.active.sessionState.sqlParser.parseExpression(value))
 
     val batchSchema =
       if (scanQuery.isBatch) {
@@ -604,14 +731,37 @@ object LanceSearchTableFunctions {
         narrowColumns.exists(_.equalsIgnoreCase(field.name))
       }.map(_.name)
     val deferral =
-      LancePayloadDeferral.plan(
-        SparkSession.active,
-        "VECTOR_SEARCH",
-        batchSchema,
-        payloadFields.map(_.name),
-        candidates,
-        unsupportedPayload,
-        math.max(scanQuery.getQueryCount().toLong, 1L))
+      if (postfilter.isDefined) {
+        val mode = LancePayloadDeferral.mode(SparkSession.active)
+        if (!Set("off", "false", "auto", "true", "force", "always").contains(mode)) {
+          throw new IllegalArgumentException(
+            s"${LancePayloadDeferral.ModeConf} must be one of off, auto or force, but was '$mode'")
+        }
+        if (mode == "force" || mode == "always") {
+          throw new IllegalArgumentException(
+            "Forced payload deferral cannot evaluate a postfilter before offset with a " +
+              "ranking-only scan. Use auto or off for the fused distributed postfilter plan.")
+        }
+        None
+      } else {
+        LancePayloadDeferral.vectorPlan(
+          SparkSession.active,
+          "VECTOR_SEARCH",
+          batchSchema,
+          payloadFields.map(_.name),
+          candidates,
+          unsupportedPayload,
+          math.max(scanQuery.getQueryCount().toLong, 1L)).map { settings =>
+          if (scanQuery.isBatch) {
+            settings
+          } else {
+            val slices = math.max(
+              1L,
+              (candidates + PayloadRowsPerFetchTask - 1) / PayloadRowsPerFetchTask)
+            settings.copy(fetchTasks = math.min(settings.fetchTasks.toLong, slices).toInt)
+          }
+        }
+      }
 
     // The scan pins the snapshot while it plans; the fetch node reads that pin afterwards so the
     // payload comes from the version the search actually saw.
@@ -641,7 +791,7 @@ object LanceSearchTableFunctions {
 
     val ranked = deferral match {
       case None =>
-        rankSearch(relation(batchSchema), scanQuery)
+        rankSearch(relation(batchSchema), scanQuery, postfilterExpression)
       case Some(settings) =>
         val narrowSchema =
           StructType(
@@ -661,7 +811,11 @@ object LanceSearchTableFunctions {
             scanQuery.getNamespaceProperties,
             DatasetLeaseSettings.fromActiveSession),
           settings,
-          rangeGrouping = false,
+          // A single query fetches k winners, like the full-text path, so split them into
+          // `fetch.tasks` contiguous rank slices and read them in parallel. A batch can carry
+          // k x queries winners; its natural partition count is the request row cap, not the
+          // small fetch.tasks cap, so it keeps the historical request-sized split.
+          rangeGrouping = !scanQuery.isBatch,
           versionPin)
     }
 
@@ -691,11 +845,15 @@ object LanceSearchTableFunctions {
       }
 
   /** The global ranking of a search: sort and limit one query, rank inside each query for a batch. */
-  private def rankSearch(rel: LogicalPlan, query: LanceSearchQuery): LogicalPlan = {
+  private def rankSearch(
+      rel: LogicalPlan,
+      query: LanceSearchQuery,
+      postfilter: Option[Expression] = None): LogicalPlan = {
     if (query.isBatch) {
       // A batch cannot reuse the sort-and-limit below: that keeps the global k, and the rows a
       // query needs can be any distance, so ranking has to happen inside each query first.
-      return batchRanking(rel, query.getK)
+      val ranked = batchRanking(rel, query.getK)
+      return postfilter.map(expr => Filter(expr, ranked)).getOrElse(ranked)
     }
 
     val sortOrder =
@@ -710,12 +868,14 @@ object LanceSearchTableFunctions {
     val userK = math.max(totalCandidates - effectiveOffset, 0)
     val candidateLimited =
       GlobalLimit(Literal(totalCandidates), LocalLimit(Literal(totalCandidates), sorted))
+    val filtered =
+      postfilter.map(expr => Filter(expr, candidateLimited)).getOrElse(candidateLimited)
     if (effectiveOffset > 0) {
       GlobalLimit(
         Literal(userK),
-        LocalLimit(Literal(userK), Offset(Literal(effectiveOffset), candidateLimited)))
+        LocalLimit(Literal(userK), Offset(Literal(effectiveOffset), filtered)))
     } else {
-      candidateLimited
+      filtered
     }
   }
 
@@ -762,10 +922,11 @@ object LanceSearchTableFunctions {
         Alias(source, field.name)(): NamedExpression
       }.toSeq
       Project(projected, plan)
-    } else if (wantsRowId) {
-      plan
     } else {
-      Project(plan.output.filterNot(attr => attr.name == RowIdColumn), plan)
+      val projected = schema.fields.map { field =>
+        Alias(columnOf(plan, field.name), field.name)(): NamedExpression
+      }.toSeq
+      Project(projected, plan)
     }
   }
 
@@ -774,11 +935,9 @@ object LanceSearchTableFunctions {
    * to keep k per query rather than k overall, so the rows are ranked inside their query first.
    * Row id breaks ties the way lance-core does (by `_distance`, then row id).
    *
-   * <p>The default is [[LanceBatchTopK]], which keeps k rows of state per query and never sorts the
-   * candidates. `spark.sql.lance.search.batch.merge.mode=spark` selects the window plan instead:
-   * `row_number()` over the query, filtered to the first k. Spark bounds that plan with
-   * `WindowGroupLimit` only below `spark.sql.optimizer.windowGroupLimitThreshold`; above it, the
-   * sort and window materialize every candidate.
+   * <p>[[LanceBatchTopK]] keeps k rows of state per query and never sorts the candidates. The old
+   * `batch.merge.mode=spark` window plan is gone; that value is a deprecated alias for the bounded
+   * merge and only produces a warning, while a misspelled value still fails.
    */
   private def batchRanking(rel: LogicalPlan, k: Integer): LogicalPlan = {
     val partitionSpec = Seq(columnOf(rel, QueryIndexColumn))
@@ -786,65 +945,66 @@ object LanceSearchTableFunctions {
       Seq(
         SortOrder(columnOf(rel, DistanceMetricColumn), Ascending),
         SortOrder(columnOf(rel, RowIdColumn), Ascending))
-    if (LanceBatchTopK.isBounded(SparkSession.active)) {
-      return LanceBatchTopK(rel, k.intValue(), partitionSpec, orderSpec)
-    }
-    // A bare RowNumber inside Window is rejected by the analyzer; the window function has to carry
-    // its OVER clause the way the parser builds it.
-    val ranking =
-      Window(
-        Seq(
-          Alias(
-            WindowExpression(
-              RowNumber(),
-              WindowSpecDefinition(
-                partitionSpec,
-                orderSpec,
-                SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow))),
-            BatchRankColumn)()),
-        partitionSpec,
-        orderSpec,
-        rel)
+    LanceBatchTopK.validateMergeMode(SparkSession.active)
+    LanceBatchTopK(
+      rel,
+      k.intValue(),
+      partitionSpec,
+      orderSpec)
 
-    val rankColumn = columnOf(ranking, BatchRankColumn)
-    Filter(LessThanOrEqual(rankColumn, Literal(k)), ranking)
   }
 
-  private def shouldUseDistributed(query: LanceSearchQuery): Boolean = {
-    val spark = SparkSession.active
-    // Not String.toBoolean: it throws on anything but "true"/"false", and this runs for every
-    // VECTOR_SEARCH.
-    val enabled = java.lang.Boolean.parseBoolean(
-      spark.conf.get("spark.sql.lance.search.distributed.enabled", "false"))
-    if (!enabled) {
-      if (query.getQueryParallelism != null) {
-        throw new IllegalArgumentException(
-          "query_parallelism is only supported by distributed VECTOR_SEARCH; enable " +
-            "spark.sql.lance.search.distributed.enabled")
+  /** Returns canonical top-level columns referenced by a Spark filter expression. */
+  private def filterReferencedColumns(filter: String, schema: StructType): Seq[String] = {
+    val expression = SparkSession.active.sessionState.sqlParser.parseExpression(filter)
+    expression.collect { case attribute: UnresolvedAttribute => attribute.nameParts.head }
+      .distinct
+      .map(name => findField(schema, name).name)
+  }
+
+  /** Only expressions with a known scalar Spark/native contract use the Spark postfilter. */
+  private def isSparkPostfilterable(filter: String, schema: StructType): Boolean = {
+    val expression =
+      try {
+        SparkSession.active.sessionState.sqlParser.parseExpression(filter)
+      } catch {
+        case _: ParseException => return false
       }
-      return false
+    !expression.exists {
+      case attribute: UnresolvedAttribute =>
+        attribute.nameParts.size != 1 ||
+        !schema.fields.exists(_.name.equalsIgnoreCase(attribute.nameParts.head))
+      case in: In => !in.list.forall(_.isInstanceOf[Literal])
+      case _: Literal | _: EqualTo | _: GreaterThan | _: GreaterThanOrEqual |
+          _: LessThan | _: LessThanOrEqual | _: And | _: Or | _: Not |
+          _: IsNull | _: IsNotNull => false
+      case _ => true
     }
-    // A distributed plan can only prefilter, while namespace execution defaults to post-filtering
-    // the top k, which returns a different set of rows. Make the user pick.
+  }
+
+  private def distributedSearchEnabled: Boolean =
+    java.lang.Boolean.parseBoolean(
+      SparkSession.active.conf.get("spark.sql.lance.search.distributed.enabled", "true"))
+
+  /** A performance preference must not change a query's filter or distance-bound semantics. */
+  private def distributedFallbackReason(
+      query: LanceSearchQuery,
+      schema: StructType): Option[String] = {
+    if (!distributedSearchEnabled) {
+      return None
+    }
     val hasFilter = query.getFilter != null && !query.getFilter.isEmpty
-    if (hasFilter && java.lang.Boolean.TRUE != query.getPrefilter) {
-      throw new IllegalArgumentException(
-        "Distributed VECTOR_SEARCH with a filter requires prefilter=true, which returns the true " +
-          "filtered top k; disable spark.sql.lance.search.distributed.enabled to keep namespace " +
-          "post-filter semantics, where the filter is applied after the top k is chosen")
+    if (hasFilter && java.lang.Boolean.TRUE != query.getPrefilter &&
+      !isSparkPostfilterable(query.getFilter, schema)) {
+      Some("filter expression is not supported by Spark distributed post-filter")
+    } else if (java.lang.Boolean.FALSE == query.getPrefilter && !hasFilter) {
+      Some("prefilter=false is not supported by the distributed scan")
+    } else if ((query.getLowerBound != null || query.getUpperBound != null) &&
+      !LanceVectorDistanceBounds.available()) {
+      Some("lower_bound/upper_bound are not supported by this Lance Java/JNI binding")
+    } else {
+      None
     }
-    if (java.lang.Boolean.FALSE == query.getPrefilter) {
-      throw new IllegalArgumentException(
-        "Distributed VECTOR_SEARCH does not support prefilter=false; disable " +
-          "spark.sql.lance.search.distributed.enabled to use namespace execution")
-    }
-    // lance-core's Java scanner cannot apply distance bounds yet.
-    if (query.getLowerBound != null || query.getUpperBound != null) {
-      throw new IllegalArgumentException(
-        "Distributed VECTOR_SEARCH does not support lower_bound or upper_bound; disable " +
-          "spark.sql.lance.search.distributed.enabled to use namespace execution")
-    }
-    true
   }
 
   private def hybridRelation(

@@ -56,6 +56,7 @@ See [CREATE INDEX](../ddl/create-index.md#full-text-search-index) for FTS index 
 | `filter` | String | No | SQL filter expression evaluated by Lance. |
 | `version` | Long | No | Positive Lance table version to search. |
 | `with_row_id` | Boolean | No | Include Lance row ids in the result as `_rowid`. |
+| `deferral` | String | No | Per-query payload deferral override: `off`, `auto`, or `force`. Defaults to the session setting. `force` fails when the query cannot use the segment-parallel deferred plan. |
 
 Named argument names are case-insensitive. Unknown names, repeated names, and multiple
 aliases for the same argument (for example, `k => 5, limit => 10`) fail during planning.
@@ -71,7 +72,16 @@ The result includes the requested table columns and a nullable `_score` float co
 
 ## Execution
 
-Spark plans `SEARCH` as a batch read carrying the full-text query as a scan option, wrapped in an optional filter, a projection, `ORDER BY _score DESC`, and `LIMIT k`. The scan then runs either as a single-partition server-side read through the Lance namespace `queryTable` API, or - with `spark.sql.lance.search.fts.distributed.enabled=true` on a simple single-column match with no pushed filter and an index covering every fragment - as the segment-parallel scan that plans one task per FTS index segment. The server-side route requires a namespace that implements `queryTable`, a read that does not target a branch or tag, and no pushed-down aggregation. A segment-parallel `SEARCH` can also defer its payload read: see [distributed execution](fts.md#distributed-execution) and [deferring the payload read](fts.md#deferring-the-payload-read).
+Spark plans `SEARCH` as a batch read carrying the full-text query as a scan option, wrapped in an optional filter, a projection, `ORDER BY _score DESC`, and `LIMIT k`. The scan then runs either as a single-partition server-side read through the Lance namespace `queryTable` API, or - with `spark.sql.lance.search.fts.distributed.enabled=true` on a simple single-column match with no filter and an index covering every fragment - as the segment-parallel scan that plans one task per FTS index segment. The server-side route requires a namespace that implements `queryTable`, a read that does not target a branch or tag, and no pushed-down aggregation. A segment-parallel `SEARCH` can also defer its payload read: see [distributed execution](fts.md#distributed-execution) and [deferring the payload read](fts.md#deferring-the-payload-read).
+
+If the index covers only part of the selected snapshot, `SEARCH` keeps the fused namespace (or
+existing local FTS) path and includes matches from unindexed fragments. WARN and the namespace
+scan's `EXPLAIN` report the coverage reason. `deferral => 'auto'` makes this decision before
+building the narrow search/fetch plan; `deferral => 'force'` fails clearly because partial coverage
+cannot run that deferred plan. Coverage checking, ranking and a deferred fetch use the same pinned
+snapshot. Empty tables return no rows with `off`/`auto`; `force` with a payload fails before the
+fetch. Native partial-coverage scores can differ from a fully indexed snapshot; see
+[index coverage and relevance scores](fts.md#relevance-score-_score).
 
 ## Validation
 

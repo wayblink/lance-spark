@@ -55,7 +55,7 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `search_columns` | Array string literal | No | Text columns to search. When omitted, Lance uses the indexed columns configured for the FTS index. |
 | `num_results`, `limit`, or `k` | Integer | No | Number of final reranked results. Defaults to `10`. |
 | `candidates`, `num_candidates`, or `candidate_count` | Integer | No | Number of rows to fetch from each side before reranking. Defaults to `num_results + offset`. Values below `num_results + offset` are raised to that minimum. |
-| `rrf_k` | Float | No | Reciprocal rank fusion constant. Defaults to `60.0`. |
+| `rrf_k` | Float | No | Reciprocal rank fusion constant. Defaults to `60.0`; must be positive. |
 | `columns` | Array string literal | No | Output table columns. `_distance`, `_score`, and `_relevance_score` are always included. Use `array('*')` or omit this argument for all table columns. |
 | `filter` | String | No | SQL filter expression evaluated by Lance on both side queries. |
 | `prefilter` | Boolean | No | Apply `filter` before candidate selection on both the vector and full-text sides when `true`, or after selection when `false`. If omitted, Lance uses its default. |

@@ -31,6 +31,7 @@ import org.lance.spark.search.FtsPlacementTestSupport;
 import org.lance.spark.search.FtsStatsTestSupport;
 import org.lance.spark.search.LanceDistributedFtsInputPartition;
 import org.lance.spark.search.LanceDistributedFtsScan;
+import org.lance.spark.search.LanceSearchInputPartition;
 import org.lance.spark.utils.FullTextQueryUtils;
 import org.lance.spark.utils.Utils;
 
@@ -82,6 +83,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static org.apache.spark.sql.functions.desc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -1652,6 +1654,30 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   @Test
+  void unsetSwitchPlansTheDistributedFtsScan() {
+    assumeSearchFunction();
+    String table = "fts_tvf_default";
+    createTextTable(table);
+    try {
+      spark.conf().unset(DistributedFtsSettings.ENABLED_CONF);
+      spark.conf().unset(DEFERRAL_MODE_CONF);
+      String byDefault = explain(orderedSearchTableSql(table, 3, "id"));
+      assertTrue(
+          byDefault.contains("LanceDistributedFtsScan"),
+          "an unset switch must prefer the segment-parallel FTS scan:\n" + byDefault);
+
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+      String namespace = explain(orderedSearchTableSql(table, 3, "id"));
+      assertFalse(
+          namespace.contains("LanceDistributedFtsScan"),
+          "an explicit false must keep the namespace path:\n" + namespace);
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(DistributedFtsSettings.ENABLED_CONF);
+    }
+  }
+
+  @Test
   void theSearchFunctionMatchesTheLanceMatchPath() {
     assumeSearchFunction();
     String table = "fts_tvf_equivalent";
@@ -2409,6 +2435,173 @@ public abstract class BaseDistributedFtsSearchTest {
       assertEquals(baseline.get(i).getLong(1), distributed.get(i).getLong(1), "rowid " + i);
       assertEquals(
           baseline.get(i).getFloat(2), distributed.get(i).getFloat(2), 1e-6f, "score " + i);
+    }
+  }
+
+  @Test
+  void partialCoverageKeepsBothEntrypointsFusedWithoutLosingAppendedRows() {
+    assumeSearchFunction();
+    String table = "fts_partial_fallback";
+    createTextTable(table);
+    try {
+      spark.sql("INSERT INTO " + table + " VALUES (99, 'alpha beta beta beta')");
+      spark.conf().set(DEFERRAL_CONF, "auto");
+      for (int k : new int[] {10, 100, 2000}) {
+        for (String sql :
+            new String[] {lanceMatchTopKSql(table, k), orderedSearchTableSql(table, k, "id")}) {
+          spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+          List<Row> baseline = spark.sql(sql).collectAsList();
+          assertTrue(
+              baseline.stream().anyMatch(row -> row.getInt(0) == 99),
+              "the native fallback must include the unindexed fragment");
+          spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+          String plan = explain(sql);
+          assertFalse(plan.contains("LanceDistributedFtsScan"), plan);
+          assertFalse(plan.contains("LanceFetchPayload"), plan);
+          assertTrue(plan.contains("FTS fallback:"), plan);
+          org.apache.spark.sql.Dataset<Row> fallback = spark.sql(sql);
+          BatchScanExec scan = batchScanOf(fallback.queryExecution().executedPlan());
+          LanceSearchInputPartition partition =
+              (LanceSearchInputPartition) scan.scan().toBatch().planInputPartitions()[0];
+          assertEquals(k, partition.getQuery().getK().intValue(), "fallback preserves top-k");
+          assertNotNull(partition.getQuery().getVersion(), "fallback pins coverage snapshot");
+          assertScoresMatchById(baseline, fallback.collectAsList());
+        }
+      }
+      spark.conf().set(DEFERRAL_CONF, "force");
+      for (String sql :
+          new String[] {lanceMatchTopKSql(table, 100), orderedSearchTableSql(table, 100, "id")}) {
+        Exception error = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+        assertTrue(error.toString().contains("cover"), error.toString());
+        assertFalse(error.toString().contains("missing snapshot"), error.toString());
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+      spark.sql("DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  @Test
+  void partialCoverageWithoutQueryTableKeepsTheLocalFtsSnapshot() {
+    String table = "fts_partial_local";
+    createTextTable(table);
+    try {
+      spark.sql("INSERT INTO " + table + " VALUES (99, 'alpha beta beta beta')");
+      String uri = locationOf(table);
+      String queryJson =
+          FullTextQueryUtils.fullTextQueryToString(FullTextQuery.match("alpha beta", "body"));
+      for (int k : new int[] {10, 100, 2000}) {
+        spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+        List<Row> baseline =
+            spark
+                .read()
+                .format("lance")
+                .option(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY, queryJson)
+                .load(uri)
+                .selectExpr("id", "_score")
+                .orderBy(desc("_score"))
+                .limit(k)
+                .collectAsList();
+        assertTrue(baseline.stream().anyMatch(row -> row.getInt(0) == 99));
+        spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+        org.apache.spark.sql.Dataset<Row> fallback =
+            spark
+                .read()
+                .format("lance")
+                .option(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY, queryJson)
+                .load(uri)
+                .selectExpr("id", "_score")
+                .orderBy(desc("_score"))
+                .limit(k);
+        BatchScanExec scan = batchScanOf(fallback.queryExecution().executedPlan());
+        assertTrue(scan.scan() instanceof LanceScan, scan.toString());
+        for (InputPartition partition : scan.scan().toBatch().planInputPartitions()) {
+          assertTrue(
+              ((LanceInputPartition) partition)
+                  .getReadOptions()
+                  .getRef()
+                  .getVersionNumber()
+                  .isPresent(),
+              "the local fallback also pins coverage and execution together");
+        }
+        assertScoresMatchById(baseline, fallback.collectAsList());
+      }
+    } finally {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+      spark.sql("DROP TABLE IF EXISTS " + table);
+    }
+  }
+
+  @Test
+  void fullCoverageEligibilityStaysPinnedAcrossAppend() {
+    assumeSearchFunction();
+    try {
+      for (boolean search : new boolean[] {true, false}) {
+        String table = "fts_eligibility_pin_" + search;
+        createTextTable(table);
+        try {
+          String sql =
+              search ? orderedSearchTableSql(table, 100, "id") : lanceMatchTopKSql(table, 100);
+          spark.conf().set(DEFERRAL_CONF, "auto");
+          spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+          List<Row> expected = spark.sql(sql).collectAsList();
+          spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+          org.apache.spark.sql.Dataset<Row> planned = spark.sql(sql);
+          if (search) {
+            // SEARCH decides deferral in analysis, before physical scan construction.
+            planned.queryExecution().analyzed();
+          } else {
+            planned.queryExecution().optimizedPlan();
+          }
+          spark.sql("INSERT INTO " + table + " VALUES (99, 'alpha beta beta beta')");
+          assertScoresMatchById(expected, planned.collectAsList());
+          String physical = planned.queryExecution().executedPlan().toString();
+          assertTrue(physical.contains("LanceFetchPayload"), physical);
+          assertTrue(physical.contains("LanceDistributedFtsScan"), physical);
+          assertFalse(
+              planned.collectAsList().stream().anyMatch(row -> row.getInt(0) == 99),
+              "the append must not invalidate a completed full-coverage decision");
+        } finally {
+          spark.sql("DROP TABLE IF EXISTS " + table);
+        }
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
+  void emptyFtsTableKeepsBothEntrypointsFused() {
+    assumeSearchFunction();
+    String table = "fts_empty_fallback";
+    spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");
+    try {
+      spark.conf().set(DEFERRAL_CONF, "auto");
+      for (int k : new int[] {10, 100, 2000}) {
+        for (String sql :
+            new String[] {lanceMatchTopKSql(table, k), orderedSearchTableSql(table, k, "id")}) {
+          spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+          String plan = explain(sql);
+          assertFalse(plan.contains("LanceFetchPayload"), plan);
+          assertTrue(spark.sql(sql).collectAsList().isEmpty(), sql);
+          spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+          assertTrue(spark.sql(sql).collectAsList().isEmpty(), sql);
+        }
+      }
+      spark.conf().set(DEFERRAL_CONF, "force");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      for (String sql :
+          new String[] {lanceMatchTopKSql(table, 100), orderedSearchTableSql(table, 100, "id")}) {
+        Exception error = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+        assertTrue(error.toString().contains("empty"), error.toString());
+        assertFalse(error.toString().contains("missing snapshot"), error.toString());
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+      spark.sql("DROP TABLE IF EXISTS " + table);
     }
   }
 

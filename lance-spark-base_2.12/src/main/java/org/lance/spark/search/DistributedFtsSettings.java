@@ -18,7 +18,7 @@ import org.apache.spark.sql.SparkSession;
 /** Reads the switches that control how full-text search is planned and cached. */
 public final class DistributedFtsSettings {
   public static final String ENABLED_CONF = "spark.sql.lance.search.fts.distributed.enabled";
-  public static final boolean DEFAULT_ENABLED = false;
+  public static final boolean DEFAULT_ENABLED = true;
 
   /**
    * Whether the driver may read and write the corpus statistics sidecar next to the dataset.

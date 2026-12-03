@@ -28,6 +28,6 @@ The `DROP INDEX` command removes the named index from the dataset manifest. Phys
 ## Notes and Limitations
 
 - Dropping a non-existent index results in an error.
-- Index names are case-insensitive (stored as lowercase).
+- Use the index name exactly as it was created; do not rely on case-insensitive matching.
 - To recreate an index after dropping, use [`CREATE INDEX`](create-index.md).
 - To list existing indexes before dropping, use [`SHOW INDEXES`](show-indexes.md).

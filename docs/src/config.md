@@ -216,8 +216,10 @@ settings, rather than the legacy read-level cache sizes. See
 
 ## Distributed Vector Search
 
-Set `spark.sql.lance.search.distributed.enabled=true` to execute `VECTOR_SEARCH` with Spark tasks
-instead of through the namespace server's `queryTable` endpoint. The default is `false`.
+`VECTOR_SEARCH` executes with Spark tasks by default. Set
+`spark.sql.lance.search.distributed.enabled=false` to run it through the namespace server's
+`queryTable` endpoint instead, which keeps the work on the driver and needs no object-store access
+on executors.
 
 Distributed search opens the Lance dataset from executors, so each executor must have network
 access to the backing object store. Storage credentials may come from the configured namespace;
@@ -228,15 +230,26 @@ The planner creates one task for every selected vector-index segment and one fla
 each unindexed fragment. `bypass_vector_index=true` uses only flat-search tasks, while
 `fast_search=true` searches only indexed fragments.
 
-A fragment-restricted scan can only prefilter, so a distributed plan cannot reproduce namespace
-execution's default `prefilter=false`, which applies the filter *after* the top k is chosen and
-therefore usually returns fewer rows. A filtered distributed search must say `prefilter=true`
-explicitly; omitting `prefilter` or setting it to `false` fails during planning rather than
-silently changing what the filter means.
+A fragment-restricted native scan can only prefilter, but the connector can apply supported scalar
+postfilters in Spark: select global `k + offset` candidates, filter them, then apply offset and the
+final limit. This preserves postfilter semantics without refilling rows and works for batch queries
+and named indexes. Filter-only columns stay internal. Postfiltered queries keep fused payload reads
+under `off`/`auto`; `force` is rejected when this plan cannot provide deferred reads.
 
-`lower_bound` and `upper_bound` are not supported either, because lance-core's Java scanner cannot
-apply them yet. Disable `spark.sql.lance.search.distributed.enabled` to run any of these through
-the namespace.
+Distance bounds need a Lance Java/JNI binding that exposes them: the connector checks the binding
+at planning time, forwards the bounds when it is there, and otherwise falls back to a namespace
+implementing `queryTable`. Unsupported postfilter expressions fall back the same way. Batch
+attribution and named-index selection cannot be carried by that API, so incompatible combinations
+fail with an explanation. Fallback reasons are visible in WARN logs and `EXPLAIN`; namespace
+execution ignores `query_parallelism` with a warning because it is a performance hint. Native
+`prefilter=true` support is unchanged. The planner never silently changes filter order, distance
+bounds, version, or offset.
+
+Search planning is capability-driven: there is no profile or preset entry point. The connector
+uses an optimized path only when it preserves query semantics; otherwise it selects a correct
+fallback or fails explicitly. Parameters that represent real recall, memory, credential-lifetime,
+or write-permission tradeoffs remain user-visible. `fts.profile.enabled` remains a diagnostic
+switch, not a profile preset.
 
 ### Batch query chunking
 
@@ -255,22 +268,25 @@ estimate's limits.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `spark.sql.lance.search.payload.deferral.mode` | `auto` | `auto` defers the payload to a row-id fetch when the measured cost model says it is cheaper: for `VECTOR_SEARCH` when one unit's estimated payload volume reaches the threshold below, for both text paths (`SEARCH`, and `WHERE lance_match(...) ORDER BY _score DESC LIMIT k`) when the requested `k` is inside the k window below. `off` reads the payload inside each search task (fused) on every path, the one-switch rollback. Both fall back to fused when a payload column cannot be fetched by row id, and a `SEARCH` query can override the mode for itself with `deferral => 'off' | 'auto' | 'force'`. `force` always defers and fails on such a column; a `SEARCH` query that cannot run the segment-parallel scan fails under `force` too, because only that plan publishes the snapshot the fetch needs. A `lance_match` plan whose shape cannot be deferred (a filter, several sort keys, a metadata payload column, the distributed scan off) keeps the fused plan in every mode instead of failing, because the switch is session-wide. See [VECTOR_SEARCH execution](operations/dql/vector-search.md#deferring-the-payload-read) and [full-text search](operations/dql/fts.md#deferring-the-payload-read). |
-| `spark.sql.lance.search.payload.deferral.min.bytes` | `33554432` | `auto` threshold for `VECTOR_SEARCH` on `num_results x queries x estimated row width`, the payload volume a single search task reads. It does not apply to the text paths (`SEARCH` and `lance_match`), whose `auto` uses the k window below. |
+| `spark.sql.lance.search.payload.deferral.mode` | `auto` | `auto` defers the payload to a row-id fetch when the measured cost model says it is cheaper: for single-query `VECTOR_SEARCH` when one unit's winner rows (`num_results x queries`) fall inside the k window below (or their estimated payload volume reaches the byte threshold), for both text paths (`SEARCH`, and `WHERE lance_match(...) ORDER BY _score DESC LIMIT k`) when the requested `k` is inside the k window below. A vector batch with more than one query keeps the fused plan under `auto`; `force` overrides that. `off` reads the payload inside each search task (fused) on every path, the one-switch rollback. Both fall back to fused when a payload column cannot be fetched by row id, and a `SEARCH` query can override the mode for itself with `deferral => 'off' | 'auto' | 'force'`. `force` always defers and fails on such a column; a `SEARCH` query that cannot run the segment-parallel scan fails under `force` too, because only that plan publishes the snapshot the fetch needs. A `lance_match` plan whose shape cannot be deferred (a filter, several sort keys, a metadata payload column, the distributed scan off) keeps the fused plan in every mode instead of failing, because the switch is session-wide. See [VECTOR_SEARCH execution](operations/dql/vector-search.md#deferring-the-payload-read) and [full-text search](operations/dql/fts.md#deferring-the-payload-read). |
+| `spark.sql.lance.search.vector.payload.deferral.auto.min.k` | `50` | Lower bound of the `k` window that a single-query `VECTOR_SEARCH`'s `auto` defers in: below it the fetch cannot amortize its own job (a second dataset open plus its tasks) against the per-unit copies it removes. Measured 2026-12-02 on 100M (143 units): `k=10` lost ~25% deferred, `k=25` already won 2x. |
+| `spark.sql.lance.search.vector.payload.deferral.auto.max.k` | `1000` | Upper bound of that window. Above it the fused copies coalesce - consecutive winners land in the same fragments, so one unit reads them as a few contiguous ranges - while the fetch still pays a random read per row; the same runs showed the fused plan winning back `k=2000` on a table with only 32 units. Raise it for a table with many more segments per query. |
+| `spark.sql.lance.search.payload.deferral.min.bytes` | `33554432` | Second `auto` trigger for `VECTOR_SEARCH`: defer even outside the k window when `num_results x queries x estimated row width` reaches this volume, the payload a single search task would read. It catches a few very wide rows that the row count alone would keep fused. It does not apply to the text paths (`SEARCH` and `lance_match`), whose `auto` uses the k window below. |
 | `spark.sql.lance.search.fts.payload.deferral.auto.min.k` | `25` | Lower bound of the `k` window that the text paths' (`SEARCH` and `lance_match`) `auto` defers in. At smaller `k` the row-id fetch's fixed job overhead is larger than the per-segment payload copies it removes. |
 | `spark.sql.lance.search.fts.payload.deferral.auto.max.k` | `200` | Upper bound of that window, for both text paths. At larger `k` the fetch's random winner reads grow with `k` and the fused copy wins. |
 | `spark.sql.lance.search.payload.deferral.chunk.rows` | `1024` | Row cap per deferred payload fetch request. A ~16 MiB payload budget computed from the dataset's real Arrow schema lowers it for wide rows, so a 2560-dimensional vector payload fetches far fewer rows per request. |
-| `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | Number of Spark tasks a single full-text query's deferred payload fetch splits into. The winners are split into contiguous rank slices, so the partitions concatenate back into ranking order; the count is bounded by the winner count. `0` keeps the single-task behaviour. The batch vector path keeps its request-sized split. Each task still issues `chunk.rows`-sized requests, so this changes parallelism without raising the per-request memory bound. |
+| `spark.sql.lance.search.payload.deferral.fetch.tasks` | `8` | Upper bound on the Spark tasks a single-query search's deferred payload fetch - `VECTOR_SEARCH` or full text - splits into. The winners are split into contiguous rank slices, one task per ~256 winners, so the partitions concatenate back into ranking order and a small k stays on one task; the count is also bounded by the winner count. `0` keeps the single-task behaviour. A batch vector search keeps its request-sized split, because its `num_results x queries` winners partition by the request row cap instead. Each task still issues `chunk.rows`-sized requests, so this changes parallelism without raising the per-request memory bound. |
 
-The deferred shape keeps the ranking contract identical: the same per-unit top-k candidates, the
-same `(distance, rowid)` tie-break, and the same `_distance` values. It only changes where the
-payload columns are read, and it verifies each fetched row id rather than trusting response order.
+For the same per-unit candidates, distance values, snapshot, and tie rules, the deferred shape
+keeps the ranking contract identical. It only changes where the payload columns are read, and it
+verifies each fetched row id rather than trusting response order.
 The text paths (`SEARCH` and `lance_match`) use the same switch and the same fetch: their
 candidates are the query's `k`, `_score` plays the role of `_distance`, and the fetch reads the
 payload columns of the global top-k instead of `segments x k` copies. They apply only to the
 segment-parallel plan; see [deferring the payload
 read](operations/dql/fts.md#deferring-the-payload-read). The switch defaults to `auto`, which is
-the k window for both text paths and the byte threshold for `VECTOR_SEARCH`.
+the k window for both text paths and its own k window (with the byte threshold behind it)
+for `VECTOR_SEARCH`.
 Executors refresh namespace credentials for the fetch the same way the search tasks do, and the
 credentials themselves are kept out of the plan text.
 
@@ -287,7 +303,7 @@ the same way vector search segments do:
 | `spark.sql.lance.search.dataset.lease.max.entries` | `8` | Idle datasets one executor keeps open, least recently used evicted first. `0` behaves like the lease being off. |
 | `spark.sql.lance.search.dataset.lease.max.age.ms` | `60000` | Maximum age of a reused dataset. After it, the dataset and the executor-side namespace client behind it are rebuilt, which bounds how long a client may serve before credentials are re-fetched. |
 | `spark.sql.lance.search.dataset.lease.idle.timeout.ms` | `60000` | Idle time after which an unused dataset is closed. |
-| `spark.sql.lance.search.fts.distributed.enabled` | `false` | Run a simple full-text match as one Spark task per FTS index segment instead of the namespace `queryTable` path. The driver computes corpus statistics once, so scores match a whole-index scan. Requires `ORDER BY _score DESC LIMIT k`, no fuzziness, no residual predicate, no aggregation, and an FTS index covering every fragment. |
+| `spark.sql.lance.search.fts.distributed.enabled` | `true` | Run a simple full-text match as one Spark task per FTS index segment instead of the namespace `queryTable` path. The driver computes corpus statistics once, so scores match a whole-index scan. Requires `ORDER BY _score DESC LIMIT k`, `fuzziness` unset or `0`, no pushed or residual filter, no aggregation, no branch/tag read, and an FTS index covering every fragment. Partial coverage keeps a correct namespace/local fused scan instead, with a warning; this preserves distributed-off behavior rather than repairing native partial-coverage BM25 scores. Set `false` to answer every text query on the namespace/local path. |
 | `spark.sql.lance.search.fts.affinity.enabled` | `true` | Prefer the host that searched the same FTS segment before, so a later query on the same version finds that segment in the host's index cache. The preference is advisory: Spark still moves the task when the host is busy, and results are unchanged. `false` leaves placement to the scheduler. |
 | `spark.sql.lance.search.fts.segment.grouping.enabled` | `false` | Group the FTS index segments by the host each of them prefers and plan at most one task per executor core instead of one task per segment: the driver splits a host's segments into `min(spark.executor.cores, segments on that host)` balanced chunks, and each task searches its chunk in one native scan. The index runs in one scheduling wave instead of one per free slot, all of a host's cores stay busy, and each task reads the segments its own host already has cached. Requires `spark.sql.lance.search.fts.affinity.enabled` and at least one visible executor host; otherwise the segment-per-task plan stays. `spark.executor.cores` is read on the driver and falls back to `4`; off by default, since the best chunking depends on the deployment. |
 | `spark.sql.lance.search.fts.profile.enabled` | `false` | Profile the distributed full-text scan: the driver logs one `FTS_PLAN_METRICS` line (plan/open/segment/statistics time, where the statistics came from, the planned partition count, whether grouping was on and its per-host slot budget), each segment task logs one `FTS_TASK_METRICS` line (open milliseconds, scan milliseconds, returned rows, native index cache hits/misses, partition and the segment uuids it searched, comma separated when grouping) and the scan adds those timings and cache counters to its task metrics. `false` keeps the two segment counters and adds no timing or logging. |
@@ -295,8 +311,8 @@ the same way vector search segments do:
 | `spark.sql.lance.search.fts.stats.vocabulary.enabled` | `true` | Answer distributed full-text queries from the index build-time `corpus_stats.tdf` first, falling back to a one-time driver export under `<dataset-root>/_lance_spark/fts_vocabulary/` for older indexes without a valid table. `false` disables this vocabulary path and uses the older per-query statistics cache or native computation. |
 | `spark.sql.lance.search.segment.affinity.enabled` | `false` | Prefer the same executor host for the same index segment, so a later query on the same version finds the segment in that host's index cache. The preference is advisory: Spark still moves the task when the host is busy, and results are unchanged. `false` leaves placement to the scheduler. |
 | `spark.sql.lance.search.segment.grouping.enabled` | `false` | Group the vector index segments by the host each of them prefers and plan at most one task per executor core instead of one task per segment: the driver splits a host's segments into `min(spark.executor.cores, segments on that host)` contiguous chunks balanced by the bytes each segment reports (unknown sizes count as one unit), and each task searches its chunk through one native scan (several segment uuids per scan). Affinity alone is advisory, so a host with more segments than cores runs part of its index cold on another executor; grouping plans exactly one task per slot, so every task starts on the host whose cache should hold its segments and the index runs in one scheduling wave. Applies to single-query `VECTOR_SEARCH` only; a batch search keeps the segment-per-task shape because it already shares one scan across its queries. Requires `spark.sql.lance.search.segment.affinity.enabled` and at least one visible executor host, otherwise the segment-per-task plan stays. `spark.executor.cores` is read on the driver and falls back to `4`. |
-| `spark.sql.lance.search.metadata.cache.enabled` | `true` | Reuse the driver's planning metadata (fragments, selected index, its segments, column and metric) for a version that was already planned. |
-| `spark.sql.lance.search.metadata.cache.entries` | `8` | Versions whose planning metadata is kept on the driver, least recently used evicted first. `0` disables the cache. |
+| `spark.sql.lance.search.metadata.cache.enabled` | deprecated | Compatibility alias: `false` is equivalent to `entries=0` and still wins over `entries`, with one WARN. Use `entries` instead. |
+| `spark.sql.lance.search.metadata.cache.entries` | `8` | Versions whose planning metadata (fragments, selected index, its segments, column and metric) is kept on the driver, least recently used evicted first. `0` disables the cache. |
 
 The lease key is the catalog, the namespace identity, the table (or dataset URI), the pinned
 version, a digest of the storage options, and the open variant (block and cache sizes). A dataset is

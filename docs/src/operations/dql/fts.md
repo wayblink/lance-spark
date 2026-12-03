@@ -31,7 +31,7 @@ lance_match(column, query, 'key=value,...')
 |------------------|---------|---------|------------------|----------------------------------------------------------------|
 | `fuzziness`      | Integer | not set (auto) | ≥ 0       | Edit distance for fuzzy matching. When omitted, the engine determines fuzziness by token length. |
 | `operator`       | String  | `OR`    | `AND` or `OR`    | Whether all terms must match (`AND`) or any term (`OR`).       |
-| `boost`          | Float   | `1.0`   | any number       | Scoring multiplier (affects ranking, not row selection).        |
+| `boost`          | Float   | `1.0`   | finite, non-negative | Scoring multiplier (affects ranking, not row selection).        |
 | `prefix_length`  | Integer | `0`     | ≥ 0              | Number of leading characters that must match exactly for fuzzy. |
 | `max_expansions` | Integer | `50`    | ≥ 1              | Maximum fuzzy term expansions.                                 |
 
@@ -55,7 +55,7 @@ WHERE lance_match(body, 'spark', 'boost=2.0,prefix_length=2');
 Phrase search against a single FTS-indexed column. Returns rows where the query terms appear consecutively (or within a `slop` distance).
 
 !!! note
-    The FTS index must be built with `with_position = true` for phrase queries.
+    The FTS index must be built with `with_position = true` for phrase queries. The `ngram` tokenizer does not support position indexing.
 
 ```sql
 lance_match_phrase(column, query)
@@ -97,7 +97,7 @@ lance_multi_match(query, 'operator=AND|OR', col1, col2, ...)
 | 2        | options  | String | Optional. `'operator=AND'` or `'operator=OR'`. If omitted, default is OR. |
 | 2+       | columns  | String | Two or more column names, each with an FTS index.                        |
 
-When the second argument is a string literal containing `=` with a recognized option key, it is treated as an options string. Otherwise it is treated as the first column name.
+When the second argument is a string literal containing `=`, it is treated as an options string; unknown option keys then fail during planning. Otherwise it is treated as the first column name.
 
 **Examples:**
 
@@ -113,7 +113,7 @@ WHERE lance_multi_match('machine learning', 'operator=AND', title, body);
 
 ## Relevance Score (`_score`)
 
-The `_score` metadata column exposes the BM25 relevance score computed by the FTS index. It is available only when a full-text search predicate is active.
+The `_score` metadata column exposes the BM25 relevance score computed by the FTS index. It is available only when a full-text search query is active.
 
 ```sql
 -- Project _score alongside data columns
@@ -150,25 +150,38 @@ If the table has a stored column named `_score`, Spark resolves `_score` to that
 
 ## Distributed execution
 
-A text query answers in one Spark task through the namespace `queryTable` path by default. Set
-`spark.sql.lance.search.fts.distributed.enabled=true` to plan one task per FTS index segment
-instead: the driver reads the segment coverage and computes the corpus statistics once, then each
-task searches only its own fragments and scores them with those statistics, so the merged result
-matches a whole-index scan.
+A text query plans one task per FTS index segment by default: the driver reads the segment coverage
+and computes the corpus statistics once, then each task searches only its own fragments and scores
+them with those statistics, so the merged result matches a whole-index scan. Set
+`spark.sql.lance.search.fts.distributed.enabled=false` to answer through the namespace `queryTable`
+path in one Spark task instead.
 
-The distributed plan applies only when every condition holds; otherwise the query silently keeps
+The distributed plan applies only when every condition holds; otherwise the query keeps
 the default path:
 
-- the predicate is `lance_match` with an explicit column and no `fuzziness`
+- the predicate is `lance_match` with an explicit column and `fuzziness` unset or `0`
 - the query has `ORDER BY _score DESC LIMIT k`, which bounds each task's local top-k
-- the FTS index covers every fragment of the table; a partial index fails planning instead of
-  ranking fewer rows
-- no other filter is pushed down, no aggregation is requested, and the read is not on a branch or
-  tag
+- the FTS index covers every fragment of the selected snapshot
+- no pushed or residual filter is present, no aggregation is requested, and the read is not on a
+  branch or tag
 
-Scores and ordering are the same as the default path when scores do not tie. Tied scores are merged
-on `_score` alone, so which of the tied rows survives the global limit is not defined; keep the
-default path if that matters.
+When coverage is partial (for example, after an append), `SEARCH` and `lance_match` automatically
+keep the non-distributed fused scan, using namespace `queryTable` when available or the existing
+local FTS path otherwise. They search the unindexed fragments too; they do not silently rank only
+the indexed rows. A WARN reports the coverage reason, and the namespace fallback's `EXPLAIN`
+contains `FTS fallback: ... covered N of M`. Coverage and the selected scan use a fixed snapshot;
+an append after planning does not change that query. Empty tables return no rows without requiring
+an index. Storage, authentication and damaged-index errors still fail normally.
+
+This fallback preserves the behavior of disabling distributed FTS on that snapshot. It does not
+correct native partial-coverage BM25: scores and rankings can still change after `OPTIMIZE INDEX`
+or a rebuild, as described above. Use a fully indexed snapshot for corpus-relative ranking.
+
+Scores and ordering are the same as the default path for fully covered snapshots when scores do
+not tie. The distributed merge orders tied scores on `_score` alone, so which tied row survives
+the global limit is not defined.
+Use `ORDER BY _score DESC, _rowid ASC` when a stable total order is required; that multi-key sort
+opts out of distributed top-k pushdown. Otherwise treat the tied boundary as unspecified.
 
 The segment-per-task shape turns the dataset open and the segment's index load into per-query fixed
 cost, so both are paid once per executor rather than once per task:
@@ -218,8 +231,6 @@ the payload columns of the winners are fetched by row id afterwards, reducing th
 `k` rows. Outside the calibrated `k` window they keep the fused plan, which is cheaper there:
 
 ```sql
-SET spark.sql.lance.search.fts.distributed.enabled=true;
-
 -- No deferral setting: k=100 is inside the default window, so SEARCH defers the payload.
 SELECT uniq_id, _score
 FROM SEARCH(table => 'lance.db.documents',
@@ -233,8 +244,6 @@ The predicate form is the shape most SQL clients and the benchmarks use - the `L
 `ORDER BY _score DESC` has to sit directly above the scan - and defers on the same default:
 
 ```sql
-SET spark.sql.lance.search.fts.distributed.enabled=true;
-
 SELECT uniq_id, _score
 FROM lance.db.documents
 WHERE lance_match(content, 'vector database')
@@ -251,14 +260,17 @@ is inside the window set by `spark.sql.lance.search.fts.payload.deferral.auto.mi
 `spark.sql.lance.search.fts.payload.deferral.auto.max.k`, whose defaults are 25 and 200, and keeps
 the fused plan outside it. The same window applies to both text entry points. Set either bound to
 move the window; `force` always defers and `off` always keeps the fused plan. For `VECTOR_SEARCH`
-the same `auto` uses the per-unit payload byte threshold instead - see [deferred payload
-fetch](../../config.md#deferred-payload-fetch) - so `off` is the one-switch rollback for every
-search path.
+the same `auto` decides with its own `k` window (`...vector.payload.deferral.auto.min.k` /
+`...max.k`, default 50..1000), plus the payload byte threshold as a second trigger - see [deferred
+payload fetch](../../config.md#deferred-payload-fetch) - so `off` is the one-switch rollback for
+every search path.
 
 The deferred plan runs on the segment-parallel scan only. A `SEARCH` query that cannot use it - a
 `multi_match` over several columns, a pushed filter, a branch or tag read, or the distributed scan
 switched off - keeps the fused plan under `auto` and fails under `force` instead of silently
-measuring the fused path. A `lance_match` query that cannot use it keeps the fused plan in every
+measuring the fused path. Partial coverage or an empty table also keeps both entry points fused
+under `auto`; `force` fails with the coverage/empty-table reason before building a deferred fetch.
+A `lance_match` query with another unsupported shape keeps the fused plan in every
 mode, because the switch is session-wide: a `force` that failed every filtered or multi-ordered
 query would be too blunt to turn on. A payload column that cannot be fetched by row id (a struct,
 a map, an array of them, or a connector-computed metadata column) is still rejected under `force`.

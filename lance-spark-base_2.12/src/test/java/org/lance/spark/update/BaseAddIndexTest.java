@@ -1535,6 +1535,82 @@ public abstract class BaseAddIndexTest {
   }
 
   @Test
+  public void testCreateFtsRejectsUnknownOptionBeforeBuilding() throws Exception {
+    prepareDataset();
+
+    Exception failure =
+        Assertions.assertThrows(
+            Exception.class,
+            () ->
+                spark.sql(
+                    String.format(
+                        "alter table %s create index idx_fts_typo using fts (text) "
+                            + "with (analyser = 'simple')",
+                        fullTable)));
+
+    Assertions.assertTrue(
+        hasMessageInCauseChain(failure, "Unknown option(s) for fts indexes: analyser"),
+        "Expected a planning-time unknown-option error, got: " + failure);
+    Assertions.assertTrue(
+        hasMessageInCauseChain(failure, "analyzer"),
+        "The error must list the correctly spelled supported option, got: " + failure);
+    Assertions.assertTrue(
+        hasMessageInCauseChain(failure, "custom_stop_words"),
+        "The error must mention the SDK-only array option, got: " + failure);
+    Assertions.assertTrue(
+        hasMessageInCauseChain(failure, "Lance SDK"),
+        "The error must explain how to set custom_stop_words, got: " + failure);
+    try (org.lance.Dataset dataset =
+        Utils.openDatasetBuilder(LanceSparkReadOptions.from(tableDir)).build()) {
+      Assertions.assertTrue(
+          dataset.getIndexes().isEmpty(), "A rejected CREATE must not commit an index");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"build_mode = 'range'", "rows_per_range = 100"})
+  public void testCreateFtsRejectsNonFtsSparkOptions(String option) {
+    prepareDataset();
+
+    Exception failure =
+        Assertions.assertThrows(
+            Exception.class,
+            () ->
+                spark.sql(
+                    String.format(
+                        "alter table %s create index idx_fts_bad_option using fts (text) with (%s)",
+                        fullTable, option)));
+
+    String optionName = option.substring(0, option.indexOf(' '));
+    Assertions.assertTrue(
+        hasMessageInCauseChain(failure, "not supported for fts indexes"),
+        "Expected an FTS-specific option rejection, got: " + failure);
+    Assertions.assertTrue(
+        hasMessageInCauseChain(failure, optionName),
+        "The error must name the rejected option, got: " + failure);
+  }
+
+  @Test
+  public void testCreateFtsAcceptsAdvancedNativeOptions() {
+    prepareDataset();
+
+    Row row =
+        spark
+            .sql(
+                String.format(
+                    "alter table %s create index idx_fts_advanced using fts (text) with ("
+                        + "analyzer = 'text', lance_tokenizer = 'text', base_tokenizer = 'ngram', "
+                        + "min_ngram_length = 2, max_ngram_length = 3, prefix_only = true, "
+                        + "block_size = 128, format_version = 2, memory_limit = 64, num_workers = 1)",
+                    fullTable))
+            .collectAsList()
+            .get(0);
+
+    Assertions.assertEquals("idx_fts_advanced", row.getString(1));
+    checkFtsIndex("idx_fts_advanced");
+  }
+
+  @Test
   public void testCreateFtsIndex() {
     prepareDataset();
 

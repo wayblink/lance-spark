@@ -396,6 +396,32 @@ public abstract class BaseRefreshIndexTest {
         1L, ftsPhraseCount("text 15"), "Positions must survive so phrase queries still work");
   }
 
+  @Test
+  public void testRefreshFtsRejectsUnknownOptionEvenWhenFullyCovered() {
+    createTable();
+    appendFragment(0, 10);
+    createFtsIndex();
+    long versionBefore = datasetVersion();
+
+    Exception error =
+        Assertions.assertThrows(
+            Exception.class,
+            () ->
+                spark.sql(
+                    String.format(
+                        "alter table %s refresh index idx_text with (analyser = 'simple')",
+                        fullTable)));
+
+    Assertions.assertTrue(
+        causeChain(error).contains("Unknown option(s) for fts indexes: analyser"),
+        "Expected an unknown-option error instead of a successful no-op, got: " + error);
+    Assertions.assertTrue(
+        causeChain(error).contains("custom_stop_words"),
+        "The error must mention the SDK-only array option, got: " + error);
+    Assertions.assertEquals(
+        versionBefore, datasetVersion(), "A rejected refresh must not commit a new version");
+  }
+
   /** Mismatched FTS config is rejected before commit rather than producing a broken index. */
   @Test
   public void testRefreshFtsIndexRejectsMismatchedOptions() {

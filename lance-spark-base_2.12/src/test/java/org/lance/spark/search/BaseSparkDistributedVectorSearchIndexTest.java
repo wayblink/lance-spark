@@ -336,20 +336,54 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
   }
 
   @Test
-  void explicitMetricMismatchFallsBackInsteadOfForcingIndex() throws Exception {
+  void implicitIndexMetricMismatchFallsBackToExactFlat() throws Exception {
     String table = createTable("idx_metric_mismatch", 4);
     List<Integer> fragments = fragmentIds(table);
     buildSegmentPerFragment(table, fragments, DistanceType.Cosine);
-
-    InputPartition[] parts = planPartitions(table, 10, null, null, "l2", false);
-    assertEquals(fragments.size(), parts.length);
-    for (InputPartition part : parts) {
-      assertTrue(((LanceDistributedSearchInputPartition) part).getIndexSegments().isEmpty());
+    List<Row> exact =
+        collect(
+            vectorSearchSql(table, 10, ", distance_type => 'l2', bypass_vector_index => true"),
+            false);
+    for (boolean distributed : new boolean[] {true, false}) {
+      assertEquals(
+          exact,
+          collect(vectorSearchSql(table, 10, ", distance_type => 'l2'"), distributed),
+          "an incompatible implicit index must fall back using the requested metric");
     }
+  }
 
-    Exception error =
-        assertThrows(Exception.class, () -> planPartitions(table, 10, true, null, "l2", false));
-    assertTrue(rootMessage(error).contains("fast_search cannot use"), rootMessage(error));
+  @Test
+  void fastSearchStillFailsOnMetricMismatch() throws Exception {
+    String table = createTable("idx_metric_mismatch_fast", 4);
+    buildSegmentPerFragment(table, fragmentIds(table), DistanceType.Cosine);
+
+    for (boolean distributed : new boolean[] {true, false}) {
+      Exception error =
+          assertThrows(
+              Exception.class,
+              () ->
+                  collect(
+                      vectorSearchSql(table, 10, ", distance_type => 'l2', fast_search => true"),
+                      distributed));
+      assertTrue(rootMessage(error).contains("fast_search cannot use"), rootMessage(error));
+    }
+  }
+
+  @Test
+  void bypassVectorIndexIgnoresMetricMismatch() throws Exception {
+    String table = createTable("idx_metric_bypass", 4);
+    buildSegmentPerFragment(table, fragmentIds(table), DistanceType.Cosine);
+
+    for (boolean distributed : new boolean[] {true, false}) {
+      List<Integer> bypass =
+          ids(collect(vectorSearchSql(table, 6, ", bypass_vector_index => true"), distributed));
+      List<Integer> mismatchedButBypassed =
+          ids(
+              collect(
+                  vectorSearchSql(table, 6, ", distance_type => 'l2', bypass_vector_index => true"),
+                  distributed));
+      assertEquals(bypass, mismatchedButBypassed, "bypass must remain an exact flat search");
+    }
   }
 
   @Test
@@ -592,30 +626,34 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
     assertEquals(
         java.util.Arrays.asList(0, 2, 4, 6, 8), distributed, "prefilter must yield the true top-k");
     assertEquals(reference, distributed, "prefilter results must match the reference path");
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    String plan = spark.sql(sql).queryExecution().executedPlan().toString();
+    assertTrue(plan.contains("LanceDistributedSearchScan"), plan);
   }
 
   @Test
-  void explicitPrefilterFalseIsRejectedByDistributedSearch() throws Exception {
+  void namedIndexSupportsGlobalPostfilterWithoutRefillingTopK() throws Exception {
+    String table = createTable("idx_named_postfilter", 4);
+    buildSegmentPerFragment(table, fragmentIds(table));
+    String sql = vectorSearchSql(table, 6, ", index => '" + INDEX_NAME + "', filter => 'id >= 1'");
+    List<Integer> rows = ids(collect(sql, true));
+    assertEquals(java.util.Arrays.asList(1, 2, 3, 4, 5), rows);
+    String plan = spark.sql(sql).queryExecution().executedPlan().toString();
+    assertTrue(plan.contains("LanceDistributedSearchScan"), plan);
+  }
+
+  @Test
+  void explicitPrefilterFalseFallsBackToNamespace() throws Exception {
     String table = createTable("idx_postfilter", 4);
     buildSegmentPerFragment(table, fragmentIds(table));
 
     String sql = vectorSearchSql(table, 5, ", filter => 'id % 2 = 0', prefilter => false");
     List<Integer> reference = ids(collect(sql, false));
     assertFalse(reference.isEmpty(), "prefilter=false remains supported by namespace execution");
+    assertEquals(reference, ids(collect(sql, true)), "fallback must not silently prefilter");
 
-    // With a filter present the "pick your semantics" check fires first and names both options,
-    // which is the more useful message of the two.
-    Exception error = assertThrows(Exception.class, () -> collect(sql, true));
-    assertTrue(rootMessage(error).contains("requires prefilter=true"), rootMessage(error));
-
-    // Without a filter, prefilter=false has nothing to act on, but it is still rejected rather
-    // than quietly ignored.
     String unfiltered = vectorSearchSql(table, 5, ", prefilter => false");
-    Exception unfilteredError = assertThrows(Exception.class, () -> collect(unfiltered, true));
-    assertTrue(
-        rootMessage(unfilteredError)
-            .contains("Distributed VECTOR_SEARCH does not support prefilter=false"),
-        rootMessage(unfilteredError));
+    assertEquals(ids(collect(unfiltered, false)), ids(collect(unfiltered, true)));
   }
 
   @Test
@@ -739,31 +777,153 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
   }
 
   @Test
-  void twoIndexesOnOneColumnPickTheOneNamespaceWouldPick() throws Exception {
-    // describeIndices sorts by index name, lance-core takes the first index on the column in
-    // creation order. With two metrics on one column the two orders select different indexes, and
-    // "nearest" then means something different on each path.
-    String table = createTwoMetricIndexTable("idx_two_metrics");
-    try (Dataset ds = openDataset(table)) {
+  void unnamedMetricSelectsUniqueMatchingIndexEvenWhenManifestOrderDiffers() throws Exception {
+    String table = createTwoMetricIndexTable("idx_metric_match");
+
+    List<Integer> cosine =
+        ids(
+            collect(
+                vectorSearchSql(table, 6, headingVectorSql(), ", distance_type => 'cosine'"),
+                true));
+    assertEquals(6, cosine.size(), "the query must return k rows");
+    for (Integer id : cosine) {
       assertEquals(
-          java.util.Arrays.asList("vec_l2", "a_cos"),
-          ds.listIndexes(),
-          "sanity: creation order must differ from name order for this to test anything");
+          0, id % 2, "distance_type=cosine must choose a_cos, not the first manifest index");
     }
 
-    String sql = vectorSearchSql(table, 6, "");
-    List<Integer> reference = ids(collect(sql, false));
-    List<Integer> distributed = ids(collect(sql, true));
-    assertEquals(
-        reference, distributed, "both paths must search through the index created first (vec_l2)");
-    for (Integer id : distributed) {
-      assertEquals(1, id % 2, "vec_l2 is the L2 index, whose neighbours here are the odd ids");
+    List<Integer> named =
+        ids(collect(vectorSearchSql(table, 6, headingVectorSql(), ", index => 'a_cos'"), true));
+    assertEquals(named, cosine, "metric selection must agree with explicit a_cos selection");
+
+    String metricSql = vectorSearchSql(table, 6, headingVectorSql(), ", distance_type => 'cosine'");
+    List<Row> namespace = collect(metricSql, false);
+    List<Row> exact =
+        collect(
+            vectorSearchSql(
+                table,
+                6,
+                headingVectorSql(),
+                ", distance_type => 'cosine', bypass_vector_index => true"),
+            false);
+    assertEquals(exact, namespace, "namespace must not search the first L2 index");
+    String namespacePlan = spark.sql(metricSql).queryExecution().executedPlan().toString();
+    assertTrue(namespacePlan.contains("fallback"), namespacePlan);
+
+    List<InputPartition> planned =
+        Arrays.asList(planPartitions(table, 6, null, null, "cosine", false));
+    assertTrue(
+        planned.stream()
+            .anyMatch(
+                p -> !((LanceDistributedSearchInputPartition) p).getIndexSegments().isEmpty()),
+        "the unique matching index must remain indexed");
+  }
+
+  @Test
+  void unmatchedMetricFallsBackToExactFlatSearch() throws Exception {
+    String table = createTable("idx_metric_no_match", 3);
+    buildSegmentPerFragment(table, fragmentIds(table), DistanceType.L2);
+
+    InputPartition[] parts = planPartitions(table, 6, null, null, "cosine", false);
+    for (InputPartition part : parts) {
+      assertTrue(
+          ((LanceDistributedSearchInputPartition) part).getIndexSegments().isEmpty(),
+          "no index with the requested metric means exact flat units");
+    }
+
+    List<Integer> distributed =
+        ids(collect(vectorSearchSql(table, 6, ", distance_type => 'cosine'"), true));
+    List<Integer> reference =
+        ids(
+            collect(
+                vectorSearchSql(
+                    table, 6, ", distance_type => 'cosine', bypass_vector_index => true"),
+                true));
+    assertEquals(reference, distributed, "metric mismatch fallback must preserve exact results");
+  }
+
+  @Test
+  void unmatchedMetricWithFastSearchFailsClearly() throws Exception {
+    String table = createTable("idx_metric_no_match_fast", 2);
+    buildSegmentPerFragment(table, fragmentIds(table), DistanceType.L2);
+
+    Exception error =
+        assertThrows(Exception.class, () -> planPartitions(table, 6, true, null, "cosine", false));
+    assertTrue(
+        rootMessage(error).contains("fast_search cannot use")
+            && rootMessage(error).contains("cosine"),
+        rootMessage(error));
+  }
+
+  @Test
+  void twoIndexesWithTheSameMetricRemainAmbiguous() throws Exception {
+    String table = createTable("idx_same_metric", 2);
+    buildSegmentPerFragment(table, fragmentIds(table), DistanceType.L2);
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX other_l2 USING ivf_rq (vector) "
+            + "WITH (metric='l2', num_partitions=2, num_bits=8, num_segments=1)");
+    for (boolean distributed : new boolean[] {true, false}) {
+      Exception error =
+          assertThrows(
+              Exception.class,
+              () -> collect(vectorSearchSql(table, 6, ", distance_type => 'l2'"), distributed));
+      String message = rootMessage(error);
+      assertTrue(message.contains("Multiple vector indexes"), message);
+      assertTrue(message.contains("other_l2") && message.contains(INDEX_NAME), message);
+    }
+  }
+
+  @Test
+  void twoIndexesOnOneColumnRequireExplicitSelection() throws Exception {
+    String table = createTwoMetricIndexTable("idx_two_metrics");
+
+    Throwable error =
+        assertThrows(Exception.class, () -> collect(vectorSearchSql(table, 6, ""), true));
+    String message = rootMessage(error);
+    assertTrue(message.contains("Multiple vector indexes"), message);
+    assertTrue(
+        message.contains("a_cos") && message.contains("vec_l2"),
+        "error must list every index on the column: " + message);
+    assertTrue(message.contains("index =>"), "error must say how to disambiguate: " + message);
+  }
+
+  @Test
+  void twoIndexesOnOneColumnRequireDistributedNamedSelection() throws Exception {
+    String table = createTwoMetricIndexTable("idx_two_metrics_namespace");
+
+    Throwable error =
+        assertThrows(Exception.class, () -> collect(vectorSearchSql(table, 6, ""), false));
+    String message = rootMessage(error);
+    assertTrue(message.contains("Multiple vector indexes"), message);
+    assertTrue(
+        message.contains("a_cos") && message.contains("vec_l2"),
+        "error must list every index on the column: " + message);
+    assertTrue(message.contains("index =>"), "error must say how to disambiguate: " + message);
+    assertTrue(
+        message.contains("spark.sql.lance.search.distributed.enabled"),
+        "namespace execution must explain how to make named selection available: " + message);
+  }
+
+  @Test
+  void bypassVectorIndexAllowsMultipleIndexesWithoutSelection() throws Exception {
+    String table = createTwoMetricIndexTable("idx_two_metrics_bypass");
+
+    for (boolean distributed : new boolean[] {true, false}) {
+      List<Integer> bypass =
+          ids(collect(vectorSearchSql(table, 6, ", bypass_vector_index => true"), distributed));
+      List<Integer> mismatchedButBypassed =
+          ids(
+              collect(
+                  vectorSearchSql(table, 6, ", distance_type => 'l2', bypass_vector_index => true"),
+                  distributed));
+      assertEquals(bypass, mismatchedButBypassed, "bypass must not inspect index selection");
     }
   }
 
   /**
    * The whole point of {@code index => 'name'}: two indexes on one column can be queried
-   * separately. Without it the selector is manifest order, so only {@code vec_l2} is reachable.
+   * separately. Without it the query is ambiguous and fails during planning.
    */
   @Test
   void namedIndexSelectsThatIndexOnOneColumn() throws Exception {

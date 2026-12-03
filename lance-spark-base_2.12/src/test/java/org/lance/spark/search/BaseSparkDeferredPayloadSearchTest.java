@@ -68,6 +68,10 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
   private static final String CATALOG_NAME = "lance_deferred_payload";
   private static final String MODE_CONF = "spark.sql.lance.search.payload.deferral.mode";
   private static final String MIN_BYTES_CONF = "spark.sql.lance.search.payload.deferral.min.bytes";
+  private static final String VECTOR_MIN_K_CONF =
+      "spark.sql.lance.search.vector.payload.deferral.auto.min.k";
+  private static final String VECTOR_MAX_K_CONF =
+      "spark.sql.lance.search.vector.payload.deferral.auto.max.k";
   private static final String CHUNK_ROWS_CONF =
       "spark.sql.lance.search.payload.deferral.chunk.rows";
 
@@ -569,7 +573,7 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
   }
 
   /**
-   * A batch keeps the fused payload even in auto mode, however big its payload estimate is: the
+   * A batch keeps the fused payload even in auto mode, however small the row threshold is: the
    * fused scan serves every query at once, while the deferred fetch walks the winners of one query
    * after another, so its cost grows with the query count. Measured on 100 queries at k=2000, the
    * deferred plan took 759 s against 33 s fused.
@@ -584,14 +588,206 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
             + "', queries => array('0.0,0.0,0.0,0.0', '3.0,3.0,3.0,3.0'), k => 5, "
             + "columns => array('id', 'name')) ORDER BY query_id, _distance, id";
 
-    // The small threshold would defer a single query; the batch must ignore it.
-    spark.conf().set(MIN_BYTES_CONF, "1");
+    // A row threshold of 1 would defer a single query; the batch must ignore it.
+    spark.conf().set(VECTOR_MIN_K_CONF, "1");
     try {
       String plan = planOf(sql, "auto");
       assertFalse(plan.contains("LanceFetchPayload"), plan);
       assertEquals(10, collect(sql, "auto").size(), "each query keeps its own k rows");
     } finally {
+      spark.conf().unset(VECTOR_MIN_K_CONF);
+    }
+  }
+
+  /**
+   * The vector `auto` criterion counts the winners one unit would carry, not the payload bytes
+   * (card #3357): on the 100M run (143 units) `k=50..1000` each paid seconds of per-unit payload
+   * copies while their projected volume stayed far below the 32 MiB byte threshold. Those must
+   * reach the deferred plan, while the measured edges - `k=10` below the window and `k=2000` above
+   * it - stay fused.
+   */
+  @Test
+  void autoDefersSingleQuerySearchInsideTheCalibratedKWindow() {
+    assumeNamedArguments();
+    String table = createTable("auto_rows", 6);
+    spark.conf().set("spark.sql.adaptive.enabled", "false");
+    try {
+      for (int k : new int[] {50, 100, 300, 1000}) {
+        assertTrue(
+            planOf(searchAtK(table, k), "auto").contains("LanceFetchPayload"),
+            "k=" + k + " is inside the window and must defer");
+      }
+      for (int k : new int[] {10, 1500, 2000}) {
+        String plan = planOf(searchAtK(table, k), "auto");
+        assertFalse(plan.contains("LanceFetchPayload"), "k=" + k + " must stay fused: " + plan);
+      }
+    } finally {
+      spark.conf().unset("spark.sql.adaptive.enabled");
+    }
+  }
+
+  /** A single-query search over `table` at `k`, the shape the window decision is stated for. */
+  private static String searchAtK(String table, int k) {
+    return "SELECT id, name, _distance FROM VECTOR_SEARCH(table => '"
+        + table
+        + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => "
+        + k
+        + ", columns => array('id', 'name')) ORDER BY _distance, id";
+  }
+
+  /**
+   * Below the row threshold the fetch cannot recover its fixed job overhead, so `auto` keeps the
+   * fused plan - and that fused answer is the reference the deferred plan is held to.
+   */
+  @Test
+  void autoKeepsTheFusedPlanBelowTheRowThreshold() {
+    assumeNamedArguments();
+    String table = createTable("auto_small_k", 6);
+    String sql =
+        "SELECT id, name, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 5, "
+            + "columns => array('id', 'name')) ORDER BY _distance, id";
+
+    spark.conf().set("spark.sql.adaptive.enabled", "false");
+    try {
+      String plan = planOf(sql, "auto");
+      assertFalse(plan.contains("LanceFetchPayload"), plan);
+      assertEquals(
+          rowsAsString(collect(sql, "off")),
+          rowsAsString(collect(sql, "auto")),
+          "below the threshold auto must answer exactly the fused plan's rows");
+    } finally {
+      spark.conf().unset("spark.sql.adaptive.enabled");
+    }
+  }
+
+  /**
+   * The byte threshold is the second trigger, still useful below the row threshold: a payload wide
+   * enough that one unit's copies are expensive defers even at a small k.
+   */
+  @Test
+  void autoDefersAWidePayloadBelowTheRowThreshold() {
+    assumeNamedArguments();
+    String table = createTable("auto_wide", 6);
+    String sql =
+        "SELECT id, name, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 5, "
+            + "columns => array('id', 'name')) ORDER BY _distance, id";
+
+    spark.conf().set("spark.sql.adaptive.enabled", "false");
+    spark.conf().set(MIN_BYTES_CONF, "1");
+    try {
+      String plan = planOf(sql, "auto");
+      assertTrue(plan.contains("LanceFetchPayload"), "a wide payload must defer: " + plan);
+      assertEquals(rowsAsString(collect(sql, "off")), rowsAsString(collect(sql, "auto")));
+    } finally {
       spark.conf().unset(MIN_BYTES_CONF);
+      spark.conf().unset("spark.sql.adaptive.enabled");
+    }
+  }
+
+  @Test
+  void autoRejectsAnInvertedKWindow() {
+    assumeNamedArguments();
+    String table = createTable("auto_bad_min_k", 2);
+    String sql = searchAtK(table, 100);
+
+    // The suite's session defaults to `off`; the window is only read in `auto`.
+    spark.conf().set(MODE_CONF, "auto");
+    spark.conf().set(VECTOR_MIN_K_CONF, "500");
+    spark.conf().set(VECTOR_MAX_K_CONF, "100");
+    try {
+      Exception error = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
+      assertTrue(rootMessage(error).contains(VECTOR_MAX_K_CONF), rootMessage(error));
+    } finally {
+      spark.conf().unset(VECTOR_MAX_K_CONF);
+      spark.conf().unset(VECTOR_MIN_K_CONF);
+      spark.conf().unset(MODE_CONF);
+    }
+  }
+
+  /**
+   * `SELECT *` (no `columns` argument) publishes the whole declared row as payload, vector column
+   * included. It defers like any other single-query search at k=10 and returns the fused answer,
+   * including the fetched vector values.
+   */
+  @Test
+  void selectStarDefersAtTheRowThresholdAndMatchesTheFusedPlan() {
+    // Positional form so this also runs on Spark 3.4.
+    String table = createTable("select_star_auto", 6);
+    String sql =
+        "SELECT * FROM VECTOR_SEARCH('"
+            + table
+            + "', array(0.0, 0.0, 0.0, 0.0), 10) ORDER BY _distance, id";
+
+    List<Row> fused = collect(sql, "off");
+    List<Row> deferred = collect(sql, "auto");
+
+    assertEquals(10, fused.size());
+    assertEquals(rowsAsString(fused), rowsAsString(deferred));
+    for (Row row : deferred) {
+      assertEquals(4, row.size(), "id, vector, name and _distance");
+      assertEquals(4, row.getList(1).size(), "the vector payload must survive the fetch");
+    }
+  }
+
+  /**
+   * The deferred plan must keep the fused plan's tie-breaking: identical vectors make every row tie
+   * on distance, so only the row-id order decides which k rows win and in what order. k=10 is above
+   * the row threshold, so this runs through the deferred plan under `auto`.
+   */
+  @Test
+  void autoDeferralKeepsTheRowIdTieBreak() {
+    assumeNamedArguments();
+    String table = CATALOG_NAME + ".default.auto_ties";
+    createTableSql(table);
+    for (int fragment = 0; fragment < 4; fragment++) {
+      spark.sql(
+          "INSERT INTO "
+              + table
+              + " SELECT CAST(id AS INT), array(1.0, 1.0, 1.0, 1.0), concat('n', id)"
+              + " FROM range("
+              + (fragment * 3)
+              + ", "
+              + (fragment * 3 + 3)
+              + ", 1, 1)");
+    }
+    String sql =
+        "SELECT id, name, _distance, _rowid FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 10, "
+            + "columns => array('id', 'name'), with_row_id => true) ORDER BY _distance, id";
+
+    List<Row> fused = collect(sql, "off");
+    List<Row> deferred = collect(sql, "auto");
+
+    assertEquals(10, fused.size());
+    assertEquals(rowsAsString(fused), rowsAsString(deferred), "tie order must not move");
+  }
+
+  /**
+   * A `filter` is applied inside the native search before its local top-k, so the deferred plan
+   * still fetches only the filtered winners; it must return the fused answer row by row.
+   */
+  @Test
+  void filteredSearchDefersAtTheRowThresholdAndMatchesTheFusedPlan() {
+    assumeNamedArguments();
+    String table = createTable("filtered_auto", 6);
+    String sql =
+        "SELECT id, name, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 10, filter => 'id >= 2', "
+            + "prefilter => true, columns => array('id', 'name')) ORDER BY _distance, id";
+
+    List<Row> fused = collect(sql, "off");
+    List<Row> deferred = collect(sql, "auto");
+
+    assertEquals(10, fused.size());
+    assertEquals(rowsAsString(fused), rowsAsString(deferred));
+    for (Row row : deferred) {
+      assertTrue(row.getInt(0) >= 2, "the prefilter must hold for every fetched row");
     }
   }
 
@@ -610,6 +806,17 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
 
     assertEquals(10, fused.size(), "each query keeps its own k rows");
     assertEquals(rowsAsString(fused), rowsAsString(deferred));
+
+    spark.conf().set("spark.sql.adaptive.enabled", "false");
+    try {
+      // A batch can carry k x queries winners, so it keeps the request-sized split instead of
+      // the small rank-slice count a single query uses.
+      LanceFetchPayloadExec fetch = fetchPayloadExec(spark.sql(sql));
+      assertTrue(fetch.isBatch(), "the deferred batch plan must carry the batch flag");
+      assertFalse(fetch.rangeGrouping(), "a batch keeps the request-sized fetch split");
+    } finally {
+      spark.conf().unset("spark.sql.adaptive.enabled");
+    }
   }
 
   /**
@@ -710,7 +917,57 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
       assertFalse(
           deferredPlan.contains("columns: [id, _distance]"),
           "a deferred plan still read the payload column natively: " + deferredPlan);
+      // A single query fetches k winners, so its fetch is split into rank slices like the
+      // full-text path; the batch path is the one that keeps the request-sized split.
+      assertTrue(
+          fetchPayloadExec(spark.sql(sql)).rangeGrouping(), "a single query must split its fetch");
     } finally {
+      spark.conf().unset("spark.sql.adaptive.enabled");
+    }
+  }
+
+  /**
+   * The winner fetch of a single-query vector search splits into contiguous rank slices, one task
+   * per ~256 winners and at most `fetch.tasks`. A large k is therefore read by several tasks (the
+   * 100M k=2000 arm fetched 2000 rows in two serial request-sized tasks before this) while a small
+   * k keeps one task and its single dataset open. The rows must not change or reorder.
+   */
+  @Test
+  void fetchTasksSplitsTheSingleQueryFetchWithoutChangingTheRows() {
+    assumeNamedArguments();
+    String table = createTable("fetch_tasks", 6);
+    String large =
+        "SELECT id, name, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 1000, "
+            + "columns => array('id', 'name')) ORDER BY _distance, id";
+    String small =
+        "SELECT id, name, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 100, "
+            + "columns => array('id', 'name')) ORDER BY _distance, id";
+
+    List<Row> fused = collect(large, "off");
+    spark.conf().set("spark.sql.adaptive.enabled", "false");
+    spark.conf().set("spark.sql.lance.search.payload.deferral.fetch.tasks", "4");
+    try {
+      List<Row> deferred = collect(large, "force");
+      LanceFetchPayloadExec fetch = fetchPayloadExec(spark.sql(large));
+      assertEquals(4, fetch.fetchTasks(), "fetch.tasks caps the split at four slices");
+      assertTrue(fetch.rangeGrouping(), "a single query must split its fetch");
+      assertEquals(
+          rowsAsString(fused),
+          rowsAsString(deferred),
+          "a split fetch must return the fused rows in the same order");
+
+      // 100 winners are below one task's budget, so the cap does not add tasks.
+      collect(small, "force");
+      assertEquals(
+          1,
+          fetchPayloadExec(spark.sql(small)).fetchTasks(),
+          "a small k must stay on one fetch task");
+    } finally {
+      spark.conf().unset("spark.sql.lance.search.payload.deferral.fetch.tasks");
       spark.conf().unset("spark.sql.adaptive.enabled");
     }
   }
@@ -826,9 +1083,15 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
     Exception error = assertThrows(Exception.class, () -> spark.sql(sql).collectAsList());
     assertTrue(rootMessage(error).contains("cannot fetch payload column"), rootMessage(error));
 
-    // `auto` is allowed to fall back, and the fused plan still answers.
+    // `auto` is allowed to fall back, and the fused plan still answers. The lowered row threshold
+    // keeps this about the unsupported column, not about k=2 falling below the default threshold.
     spark.conf().set(MODE_CONF, "auto");
-    assertEquals(2, spark.sql(sql).collectAsList().size());
+    spark.conf().set(VECTOR_MIN_K_CONF, "1");
+    try {
+      assertEquals(2, spark.sql(sql).collectAsList().size());
+    } finally {
+      spark.conf().unset(VECTOR_MIN_K_CONF);
+    }
   }
 
   private static String rootMessage(Throwable error) {

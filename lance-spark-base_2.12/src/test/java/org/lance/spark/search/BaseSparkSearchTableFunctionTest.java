@@ -245,9 +245,15 @@ public abstract class BaseSparkSearchTableFunctionTest {
             + "search_columns => array('body'), columns => array('uniq_id'), "
             + "k => 2, candidates => 2, index => 'hybrid_vec')";
     Dataset<Row> narrowResult = spark.sql(narrow);
-    assertFalse(
+    assertTrue(
         narrowResult.queryExecution().executedPlan().toString().contains("LanceFetchPayload"));
     assertEquals(2, narrowResult.collectAsList().size());
+
+    spark.conf().set("spark.sql.lance.search.hybrid.payload.carry.strings", "true");
+    Dataset<Row> carried = spark.sql(narrow);
+    assertFalse(
+        carried.queryExecution().executedPlan().toString().contains("LanceFetchPayload"));
+    assertEquals(2, carried.collectAsList().size());
 
     String mixedCall =
         "SELECT id, uniq_id, body FROM HYBRID_SEARCH(table => '"

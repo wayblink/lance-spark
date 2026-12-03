@@ -108,12 +108,14 @@ Each side orders candidates by its metric, then `_rowid` ascending. Fusion order
 double-precision score descending, best side rank ascending, then row id ascending; the returned
 `_relevance_score` is a float. The default candidate window remains `k + offset`.
 
-Payload is selected per column. Numeric, date/time and identifier-sized string columns can travel
-with the candidates while their combined nominal width stays at or below 64 bytes; the FTS text
-column itself is never carried. Remaining columns are read only for the final winners by
-`LanceFetchPayload`. This keeps projections such as `array('uniq_id')` narrow while allowing a mixed
-projection such as `array('id', 'uniq_id', 'body')` to carry the identifiers and fetch only `body`.
-Hybrid chooses this payload policy independently of
+Payload is selected per column. Numeric, date/time and boolean columns can travel with the
+candidates while their combined nominal width stays at or below 64 bytes. Variable-length string
+and binary columns are fetched by default because the schema does not prove their width; set
+`spark.sql.lance.search.hybrid.payload.carry.strings=true` to opt into an identifier-sized 32-byte
+estimate for those columns. The FTS text column itself is never carried. Remaining columns are read
+only for the final winners by `LanceFetchPayload`. With string carrying enabled, a mixed projection
+such as `array('id', 'uniq_id', 'body')` carries the identifiers and fetches only `body`; with the
+default it carries `id` and fetches both strings. Hybrid chooses this payload policy independently of
 `spark.sql.lance.search.payload.deferral.mode`; the existing chunk-row and fetch-task settings
 still bound the final fetch. Small result sets use at most one fetch task per 256 winners. Request
 only the columns needed by the query.

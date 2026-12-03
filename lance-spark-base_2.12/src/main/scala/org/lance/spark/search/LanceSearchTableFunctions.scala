@@ -25,11 +25,14 @@ import org.apache.spark.sql.types.{ArrayType, DataType, DataTypes, MapType, Stru
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.lance.index.IndexCriteria
 import org.lance.ipc.FullTextQuery
-import org.lance.spark.{LanceDataset, LanceRuntime, LanceSparkReadOptions}
+import org.lance.namespace.errors.{UnsupportedOperationException => LanceNamespaceUnsupported}
+import org.lance.namespace.model.{DescribeTableVersionRequest, ListTableIndicesRequest}
+import org.lance.spark.{LanceDataset, LanceRef, LanceRuntime, LanceSparkReadOptions}
 import org.lance.spark.internal.DatasetLeaseSettings
 import org.lance.spark.search.LanceSearchQuery.SearchType
 import org.lance.spark.utils.{FullTextQueryUtils, Utils}
 
+import java.io.Closeable
 import java.math.{BigDecimal, BigInteger}
 import java.util.Locale
 
@@ -52,6 +55,8 @@ object LanceSearchTableFunctions {
   private val HybridScoreColumn = "_relevance_score"
   private val RowIdColumn = "_rowid"
   private val QueryIdColumn = "query_id"
+  private val HybridCarryStringsConf =
+    "spark.sql.lance.search.hybrid.payload.carry.strings"
 
   /** The column lance-core appends to a batch result, naming the query each row belongs to. */
   private val QueryIndexColumn = "query_index"
@@ -576,10 +581,11 @@ object LanceSearchTableFunctions {
       return Left("the requested nested payload cannot be fetched by row id")
 
     val textColumns = columns.map(_.toLowerCase(Locale.ROOT)).toSet
+    val carryStrings = SparkSession.active.conf.getBoolean(HybridCarryStringsConf, false)
     val carriedFields = ArrayBuffer.empty[StructField]
     var carriedWidth = 0L
     payload.foreach { field =>
-      val width = estimatedHybridCarryWidth(field.dataType)
+      val width = estimatedHybridCarryWidth(field.dataType, carryStrings)
       if (width > 0L &&
         !textColumns.contains(field.name.toLowerCase(Locale.ROOT)) &&
         carriedWidth + width <= 64L) {
@@ -589,11 +595,15 @@ object LanceSearchTableFunctions {
     }
     val carried = carriedFields.toArray
     val fetchedFields = payload.filterNot(field => carried.exists(_.name == field.name))
-    val dataset = Utils.openDatasetBuilder(vector.getReadOptions)
+    val namespaceCoverage = namespaceHybridCoverage(vector, columns.head)
+    if (namespaceCoverage.isLeft) return namespaceCoverage
+    val namespaceVersion = namespaceCoverage.right.get
+    val pinnedReadOptions = vector.getReadOptions.withRef(LanceRef.ofMain(namespaceVersion))
+    val dataset = Utils.openDatasetBuilder(pinnedReadOptions)
       .initialStorageOptions(resolved.table.getInitialStorageOptions).build()
     val coverage =
       try {
-        LanceDistributedFtsScan.coverage(dataset, vector.getReadOptions, columns.head)
+        LanceDistributedFtsScan.coverage(dataset, pinnedReadOptions, columns.head)
       } finally dataset.close()
     if (coverage.unavailableReason().isPresent) return Left(coverage.unavailableReason().get())
     val pinned = coverage.readOptions()
@@ -695,17 +705,77 @@ object LanceSearchTableFunctions {
   }
 
   /**
-   * Nominal bytes for a payload column that may travel with hybrid candidates. Strings use a
-   * conservative identifier-sized estimate; the FTS text column is never carried. The total is
-   * capped at 64 bytes so a wide accidental projection cannot multiply through every segment.
+   * Checks FTS coverage and resolves the version through the namespace, without opening the
+   * dataset on the driver. This keeps partial-coverage and empty-table fallbacks usable in
+   * namespace-only deployments. The distributed path still opens the pinned version afterwards
+   * to build segment tasks.
    */
-  private def estimatedHybridCarryWidth(dataType: DataType): Long =
+  private def namespaceHybridCoverage(
+      vector: LanceSearchQuery,
+      column: String): Either[String, Long] = {
+    val namespace = LanceRuntime.getOrCreateNamespace(
+      vector.getNamespaceImpl,
+      vector.getNamespaceProperties)
+    if (namespace == null) return Left("Lance namespace is required for hybrid search")
+    try {
+      val requestedVersion = Option(vector.getVersion).orElse(
+        Option(vector.getReadOptions.getRef).flatMap(ref =>
+          Option(ref.getVersionNumber.orNull).map(_.longValue)))
+      val request = new ListTableIndicesRequest().id(vector.getTableId)
+      requestedVersion.foreach(request.version)
+      val response = namespace.listTableIndices(request)
+      if (response == null) return Left("namespace did not return table index metadata")
+      val indices = Option(response.getIndexes).map(_.asScala.toSeq).getOrElse(Seq.empty)
+      val fts = indices.find { index =>
+        val indexType = Option(index.getIndexType).getOrElse("")
+        (indexType.equalsIgnoreCase("inverted") || indexType.equalsIgnoreCase("fts")) &&
+          Option(index.getColumns).exists(_.asScala.exists(_.equalsIgnoreCase(column)))
+      }
+      if (fts.isEmpty) return Left(s"no full-text index covers column '$column'")
+      val index = fts.get
+      val indexed = Option(index.getNumIndexedRows).map(_.longValue)
+      val unindexed = Option(index.getNumUnindexedRows).map(_.longValue)
+      (indexed, unindexed) match {
+        case (Some(0L), Some(0L)) =>
+          return Left("the table is empty (no fragments to cover)")
+        case (Some(rows), Some(0L)) if rows > 0L =>
+        case (Some(_), Some(missing)) =>
+          return Left(s"the FTS index does not cover every fragment ($missing unindexed rows)")
+        case _ =>
+          return Left("namespace did not report FTS index coverage")
+      }
+      val version = requestedVersion.getOrElse {
+        val versionRequest = new DescribeTableVersionRequest().id(vector.getTableId)
+        val response = namespace.describeTableVersion(versionRequest)
+        if (response == null || response.getVersion == null || response.getVersion.getVersion == null) {
+          return Left("namespace did not return a table version")
+        }
+        response.getVersion.getVersion
+      }
+      Right(version)
+    } catch {
+      case _: LanceNamespaceUnsupported | _: UnsupportedOperationException =>
+        Left("namespace cannot verify FTS coverage without driver storage access")
+    } finally {
+      if (namespace != null && namespace.isInstanceOf[Closeable]) {
+        namespace.asInstanceOf[Closeable].close()
+      }
+    }
+  }
+
+  /**
+   * Nominal bytes for a payload column that may travel with hybrid candidates. Variable-length
+   * strings and binary columns are fetched by default because Spark/Lance schema does not prove
+   * their width; `hybrid.payload.carry.strings=true` opts into an identifier-sized 32-byte estimate.
+   * The FTS text column is never carried, and the total is capped at 64 bytes.
+   */
+  private def estimatedHybridCarryWidth(dataType: DataType, carryStrings: Boolean): Long =
     dataType match {
       case DataTypes.BooleanType | DataTypes.ByteType => 1L
       case DataTypes.ShortType => 2L
       case DataTypes.IntegerType | DataTypes.FloatType | DataTypes.DateType => 4L
       case DataTypes.LongType | DataTypes.DoubleType | DataTypes.TimestampType => 8L
-      case DataTypes.StringType | DataTypes.BinaryType => 32L
+      case DataTypes.StringType | DataTypes.BinaryType => if (carryStrings) 32L else 0L
       case _ => 0L
     }
 

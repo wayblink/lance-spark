@@ -68,9 +68,10 @@ Files: `LanceSearchTableFunctions.scala`, new `LanceHybridRrfExec.scala`,
 - [ ] Compare 10M candidates, metrics and ordering with explicit identical index/settings.
 - [ ] Run the 100M hybrid query; record memory, cache, median/p95 latency and task timeline.
   No latency or OOM claim without those measurements.
-- [x] Fix c4502e0 review findings: namespace-only fallback, nullable metrics, lazy partition
-  planning, compact legacy fetch, per-column payload policy, small-k fetch task cap, finite
-  `rrf_k`, metadata preservation, docs and regression tests.
+- [x] Fix c4502e0 review findings: namespace-only fallback (including coverage/version via
+  namespace APIs), nullable metrics, lazy partition planning, compact legacy fetch, per-column
+  payload policy with opt-in string carrying, small-k fetch task cap, finite `rrf_k`, metadata,
+  docs and regression tests.
 
 ## Progress
 
@@ -97,10 +98,12 @@ integration verification on Spark 3.5. Cluster work in #60 remains blocked on re
 - Nullable side metrics and relevance survive chunked final fetch; existing vector/batch/text
   fetch lifecycle checks pass.
 - Raw vector and FTS candidate scans feed a tagged Union and one RRF exchange. Small fixed-width
-  projections up to 64 estimated bytes travel with candidates; wider supported payload is fetched
-  for the final winners only. This policy is independent of the per-side deferral mode.
-- One main-branch numeric snapshot is fixed during analysis for both distributed and namespace
-  paths. Concurrent delete regressions verify both paths keep the original snapshot.
+  projections up to 64 estimated bytes travel with candidates; variable-length strings/binary are
+  fetched for the final winners unless `hybrid.payload.carry.strings=true` opts into a 32-byte
+  nominal estimate. This policy is independent of the per-side deferral mode.
+- One main-branch numeric snapshot is fixed during analysis for distributed execution. Namespace
+  fallback keeps the original queryTable behavior and does not open the dataset on the driver;
+  explicit `version` pins both fallback side queries. Concurrent delete regressions cover both paths.
 - Explicit index aliases reuse the vector scan's selection/metric/column checks before submitting
   search tasks. A fallback that cannot preserve the name fails. Logs and EXPLAIN show fallback
   reasons. Branch/tag reads now fail during planning: the namespace request cannot preserve the

@@ -106,6 +106,10 @@ public class LanceScanBuilder
 
   private Predicate[] pushedPredicates = new Predicate[0];
 
+  // Zonemap bounds are converted to Spark units, so they can still prune fragments for a
+  // predicate whose row-level comparison must remain in Spark after a lossy type conversion.
+  private Predicate[] pruningPredicates = new Predicate[0];
+
   // Set when pushPredicates leaves filters for Spark. pushLimit and friends read this after
   // pushPredicates because Spark pushes filters before those operators.
   private boolean hasResidualPredicates = false;
@@ -242,7 +246,7 @@ public class LanceScanBuilder
       ManifestSummary summary = getOrOpenDataset().getVersion().getManifestSummary();
 
       // Collect all columns that need zonemap stats: filter columns + sharding columns.
-      Set<String> columnsToLoad = extractReferencedColumns(pushedPredicates);
+      Set<String> columnsToLoad = extractReferencedColumns(pruningPredicates);
       Dataset dataset = getOrOpenDataset();
       LanceSchema lanceSchema = dataset.getLanceSchema();
       boolean advertiseRuntimeFilters =
@@ -322,10 +326,10 @@ public class LanceScanBuilder
       // JoinSelection (BroadcastHashJoin vs SortMergeJoin) and (b) pass the cached result
       // to LanceScan to avoid re-computing during planInputPartitions().
       Set<Integer> survivingFragmentIds = null;
-      if (pushedPredicates.length > 0 && !zonemapStats.isEmpty()) {
+      if (pruningPredicates.length > 0 && !zonemapStats.isEmpty()) {
         survivingFragmentIds =
             ZonemapFragmentPruner.pruneFragments(
-                    pushedPredicates, zonemapStats, zonemapLoad.uncoveredByColumn)
+                    pruningPredicates, zonemapStats, zonemapLoad.uncoveredByColumn)
                 .orElse(null);
       }
 
@@ -722,6 +726,8 @@ public class LanceScanBuilder
   public Predicate[] pushPredicates(Predicate[] predicates) {
     Predicate[] pushed;
     Predicate[] residual;
+    List<Predicate> pruning = new ArrayList<>();
+    List<Field> storedFields = null;
     if (!readOptions.isPushDownFilters()) {
       pushed = new Predicate[0];
       residual = predicates;
@@ -733,7 +739,18 @@ public class LanceScanBuilder
             && !FilterPushDown.referencesAny(predicate, residualFilterColumns)
             && (readOptions.isPushDownFunctionPredicates()
                 || !FilterPushDown.usesScalarFunction(predicate))) {
-          pushedList.add(predicate);
+          if (storedFields == null) {
+            storedFields = getOrOpenDataset().getSchema().getFields();
+          }
+          // Time bounds are not converted to Spark nanoseconds by the zonemap loader.
+          if (hasComparableZonemapMapping(predicate, storedFields)) {
+            pruning.add(predicate);
+          }
+          if (hasExactSparkMapping(predicate, storedFields)) {
+            pushedList.add(predicate);
+          } else {
+            residualList.add(predicate);
+          }
         } else {
           residualList.add(predicate);
         }
@@ -742,6 +759,7 @@ public class LanceScanBuilder
       residual = residualList.toArray(new Predicate[0]);
     }
     this.pushedPredicates = pushed;
+    this.pruningPredicates = pruning.toArray(new Predicate[0]);
     this.hasResidualPredicates = residual.length > 0;
     return residual;
   }
@@ -792,6 +810,14 @@ public class LanceScanBuilder
   public boolean pushTopN(SortOrder[] orders, int limit) {
     if (!readOptions.isTopNPushDown() || hasResidualPredicates) {
       return false;
+    }
+    // ColumnOrdering only receives a top-level name. Truncating a nested reference changes the
+    // ordering and can discard the correct candidates before Spark applies its global Top-N.
+    for (SortOrder order : orders) {
+      if (!(order.expression() instanceof FieldReference)
+          || ((FieldReference) order.expression()).fieldNames().length != 1) {
+        return false;
+      }
     }
     if (readOptions.getFullTextQuery() != null) {
       if (isDistributedFtsCandidate()
@@ -1156,13 +1182,55 @@ public class LanceScanBuilder
     return result;
   }
 
+  private static Field storedField(List<Field> fields, NamedReference reference) {
+    Field field = null;
+    for (String name : reference.fieldNames()) {
+      // NamedReference already separates path segments. A dot inside a segment is part of the
+      // actual field name, not another nesting level.
+      field =
+          fields.stream()
+              .filter(candidate -> candidate.getName().equals(name))
+              .findFirst()
+              .orElse(null);
+      if (field == null) {
+        return null;
+      }
+      fields = field.getChildren();
+    }
+    return field;
+  }
+
+  private static boolean hasExactSparkMapping(Predicate predicate, List<Field> fields) {
+    for (NamedReference reference : predicate.references()) {
+      Field field = storedField(fields, reference);
+      // Connector metadata columns do not exist in the stored schema and retain their existing
+      // filtering rules. The residualFilterColumns check already excludes virtual blob fields.
+      if (field != null && !hasExactSparkMapping(field)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean hasComparableZonemapMapping(Predicate predicate, List<Field> fields) {
+    for (NamedReference reference : predicate.references()) {
+      // The zonemap API uses a dotted string path, which loses the boundaries of quoted names.
+      if (Arrays.stream(reference.fieldNames()).anyMatch(name -> name.contains("."))) {
+        return false;
+      }
+      Field field = storedField(fields, reference);
+      if (field != null && field.getType() instanceof ArrowType.Time) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /**
-   * Whether every stored value maps to a distinct Spark value, so filtering in Lance with Spark's
-   * join keys keeps every row Spark would join. Nanosecond timestamps and {@code Date(MILLISECOND)}
-   * are truncated on read, so an exact match in Lance misses values that only truncate to a key.
-   * {@code UInt64} values of 2^63 or more read as negative longs, which Lance cannot compare with
-   * the column. Below Spark 4.1, Arrow {@code Time} reads as {@code LongType} nanoseconds, which
-   * Lance cannot compare with a {@code Time32} or {@code Time64} column.
+   * Whether every stored value maps to a distinct Spark value, so native filtering preserves
+   * Spark's comparisons. Nanosecond timestamps and {@code Date(MILLISECOND)} are truncated on read.
+   * {@code UInt64} values of 2^63 or more read as negative longs. Below Spark 4.1, Arrow {@code
+   * Time} reads as {@code LongType} nanoseconds instead of its original time type.
    */
   private static boolean hasExactSparkMapping(Field field) {
     if (field == null) {

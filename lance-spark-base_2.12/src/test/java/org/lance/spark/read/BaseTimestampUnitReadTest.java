@@ -28,13 +28,17 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.DateMilliVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.TimeSecVector;
+import org.apache.arrow.vector.TimeStampMicroVector;
 import org.apache.arrow.vector.TimeStampMilliTZVector;
 import org.apache.arrow.vector.TimeStampMilliVector;
 import org.apache.arrow.vector.TimeStampNanoTZVector;
 import org.apache.arrow.vector.TimeStampSecTZVector;
 import org.apache.arrow.vector.TimeStampSecVector;
 import org.apache.arrow.vector.TimeStampVector;
+import org.apache.arrow.vector.UInt8Vector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.DateUnit;
@@ -473,9 +477,248 @@ public abstract class BaseTimestampUnitReadTest {
   private static void setRaw(FieldVector vector, int index, long raw) {
     if (vector instanceof TimeStampVector) {
       ((TimeStampVector) vector).setSafe(index, raw);
+    } else if (vector instanceof UInt8Vector) {
+      ((UInt8Vector) vector).setSafe(index, raw);
+    } else if (vector instanceof TimeSecVector) {
+      ((TimeSecVector) vector).setSafe(index, Math.toIntExact(raw));
     } else {
       ((DateMilliVector) vector).setSafe(index, raw);
     }
+  }
+
+  @Test
+  public void testNanosecondPredicatesMatchSparkAfterTruncation() throws Exception {
+    assertLossyPredicates(
+        "ns_predicates",
+        new ArrowType.Timestamp(TimeUnit.NANOSECOND, "UTC"),
+        1001L,
+        -1L,
+        "TIMESTAMP '1970-01-01 00:00:00.000001'",
+        "TIMESTAMP '1969-12-31 23:59:59.999999'");
+  }
+
+  @Test
+  public void testNtzNanosecondPredicatesMatchSparkAfterTruncation() throws Exception {
+    assertLossyPredicates(
+        "ns_ntz_predicates",
+        new ArrowType.Timestamp(TimeUnit.NANOSECOND, null),
+        1001L,
+        -1L,
+        "TIMESTAMP_NTZ '1970-01-01 00:00:00.000001'",
+        "TIMESTAMP_NTZ '1969-12-31 23:59:59.999999'");
+  }
+
+  @Test
+  public void testDateMilliPredicatesMatchSparkAfterTruncation() throws Exception {
+    assertLossyPredicates(
+        "date_milli_predicates",
+        new ArrowType.Date(DateUnit.MILLISECOND),
+        LocalDate.of(2024, 6, 15).toEpochDay() * 86_400_000L + 1234L,
+        -1L,
+        "DATE '2024-06-15'",
+        "DATE '1969-12-31'");
+  }
+
+  @Test
+  public void testUnsignedLongPredicatesMatchSparkSignedValues() throws Exception {
+    assertLossyPredicates("uint64_predicates", new ArrowType.Int(64, false), 1L, -1L, "1L", "-1L");
+  }
+
+  @Test
+  public void testTimePredicatesMatchSparkNanoseconds() throws Exception {
+    assertLossyPredicates(
+        "time_predicates",
+        new ArrowType.Time(TimeUnit.SECOND, 32),
+        2L,
+        1L,
+        "2000000000L",
+        "1000000000L");
+  }
+
+  private static void assertLossyPredicates(
+      String name, ArrowType type, long raw1, long raw2, String literal1, String literal2)
+      throws Exception {
+    String uri = tempDir.resolve(name + ".lance").toString();
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                new Field("v", FieldType.nullable(type), null)));
+    writeLanceDataset(
+        uri,
+        schema,
+        root -> {
+          ((IntVector) root.getVector("id")).setSafe(0, 1);
+          ((IntVector) root.getVector("id")).setSafe(1, 2);
+          setRaw(root.getVector("v"), 0, raw1);
+          setRaw(root.getVector("v"), 1, raw2);
+        });
+    for (String predicate :
+        Arrays.asList(
+            "v = " + literal1,
+            "v IN (" + literal1 + ", " + literal2 + ")",
+            "v >= " + literal1,
+            "v <= " + literal2,
+            "NOT (v = " + literal1 + ")")) {
+      Dataset<Row> residual =
+          spark
+              .read()
+              .format("lance")
+              .option("pushDownFilters", "false")
+              .load(uri)
+              .filter(predicate);
+      Dataset<Row> pushed = spark.read().format("lance").load(uri).filter(predicate);
+      assertEquals(
+          residual.orderBy("id").collectAsList(),
+          pushed.orderBy("id").collectAsList(),
+          name + ": " + predicate);
+      assertEquals(residual.count(), pushed.count(), name + " count: " + predicate);
+    }
+  }
+
+  @Test
+  public void testNtzMicrosPredicatesPreserveWallClockAcrossSessionTimeZones() throws Exception {
+    String uri = tempDir.resolve("ntz_micros_predicates.lance").toString();
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                new Field(
+                    "v",
+                    FieldType.nullable(new ArrowType.Timestamp(TimeUnit.MICROSECOND, null)),
+                    null)));
+    writeLanceDataset(
+        uri,
+        schema,
+        root -> {
+          ((IntVector) root.getVector("id")).setSafe(0, 1);
+          ((IntVector) root.getVector("id")).setSafe(1, 2);
+          ((TimeStampMicroVector) root.getVector("v")).setSafe(0, TS1_MICROS);
+          ((TimeStampMicroVector) root.getVector("v")).setSafe(1, -1L);
+        });
+    String previous = spark.conf().get("spark.sql.session.timeZone");
+    try {
+      for (String zone : Arrays.asList("UTC", "Asia/Shanghai", "America/Los_Angeles")) {
+        spark.conf().set("spark.sql.session.timeZone", zone);
+        for (String predicate :
+            Arrays.asList(
+                "v = TIMESTAMP_NTZ '2024-06-15 12:30:00'",
+                "v = TIMESTAMP_NTZ '1969-12-31 23:59:59.999999'",
+                "v >= TIMESTAMP_NTZ '1970-01-01 00:00:00'",
+                "v IN (TIMESTAMP_NTZ '2024-06-15 12:30:00', TIMESTAMP_NTZ '1969-12-31 23:59:59.999999')")) {
+          List<Row> expected =
+              spark
+                  .read()
+                  .format("lance")
+                  .option("pushDownFilters", "false")
+                  .load(uri)
+                  .filter(predicate)
+                  .orderBy("id")
+                  .collectAsList();
+          Dataset<Row> pushed = spark.read().format("lance").load(uri).filter(predicate);
+          assertEquals(expected, pushed.orderBy("id").collectAsList(), zone + ": " + predicate);
+          String plan = pushed.queryExecution().executedPlan().toString();
+          assertTrue(
+              plan.lines().noneMatch(line -> line.matches(".*\\bFilter\\s.*")),
+              "microsecond NTZ predicates must actually push down: " + predicate + "\n" + plan);
+        }
+      }
+    } finally {
+      spark.conf().set("spark.sql.session.timeZone", previous);
+    }
+  }
+
+  @Test
+  public void testNestedNanosecondPredicatesRemainInSpark() throws Exception {
+    String uri = tempDir.resolve("nested_ns_predicates.lance").toString();
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                new Field(
+                    "payload",
+                    FieldType.nullable(new ArrowType.Struct()),
+                    Arrays.asList(
+                        new Field(
+                            "ts",
+                            FieldType.nullable(new ArrowType.Timestamp(TimeUnit.NANOSECOND, "UTC")),
+                            null)))));
+    writeLanceDataset(
+        uri,
+        schema,
+        root -> {
+          ((IntVector) root.getVector("id")).setSafe(0, 1);
+          ((IntVector) root.getVector("id")).setSafe(1, 2);
+          StructVector payload = (StructVector) root.getVector("payload");
+          payload.setIndexDefined(0);
+          payload.setIndexDefined(1);
+          payload.getChild("ts", TimeStampNanoTZVector.class).setSafe(0, 1001L);
+          payload.getChild("ts", TimeStampNanoTZVector.class).setSafe(1, -1L);
+        });
+    String predicate = "payload.ts = TIMESTAMP '1970-01-01 00:00:00.000001'";
+    assertEquals(
+        1L,
+        spark
+            .read()
+            .format("lance")
+            .option("pushDownFilters", "false")
+            .load(uri)
+            .filter(predicate)
+            .count());
+    Dataset<Row> pushed = spark.read().format("lance").load(uri).filter(predicate);
+    assertEquals(1L, pushed.count());
+    assertEquals(1, pushed.select("id").first().getInt(0));
+  }
+
+  @Test
+  public void testDottedColumnNameDoesNotResolveToNestedField() throws Exception {
+    String uri = tempDir.resolve("dotted_ns_predicates.lance").toString();
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                new Field(
+                    "payload",
+                    FieldType.nullable(new ArrowType.Struct()),
+                    Arrays.asList(
+                        new Field(
+                            "a",
+                            FieldType.nullable(new ArrowType.Struct()),
+                            Arrays.asList(
+                                new Field(
+                                    "b", FieldType.nullable(new ArrowType.Int(32, true)), null))),
+                        new Field(
+                            "a.b",
+                            FieldType.nullable(new ArrowType.Timestamp(TimeUnit.NANOSECOND, "UTC")),
+                            null)))));
+    writeLanceDataset(
+        uri,
+        schema,
+        root -> {
+          ((IntVector) root.getVector("id")).setSafe(0, 1);
+          ((IntVector) root.getVector("id")).setSafe(1, 2);
+          StructVector payload = (StructVector) root.getVector("payload");
+          payload.setIndexDefined(0);
+          payload.setIndexDefined(1);
+          StructVector a = payload.getChild("a", StructVector.class);
+          a.setIndexDefined(0);
+          a.setIndexDefined(1);
+          a.getChild("b", IntVector.class).setSafe(0, 1);
+          a.getChild("b", IntVector.class).setSafe(1, 2);
+          payload.getChild("a.b", TimeStampNanoTZVector.class).setSafe(0, 1001L);
+          payload.getChild("a.b", TimeStampNanoTZVector.class).setSafe(1, -1L);
+        });
+    String predicate = "payload.`a.b` = TIMESTAMP '1970-01-01 00:00:00.000001'";
+    assertEquals(
+        1L,
+        spark
+            .read()
+            .format("lance")
+            .option("pushDownFilters", "false")
+            .load(uri)
+            .filter(predicate)
+            .count());
+    assertEquals(1L, spark.read().format("lance").load(uri).filter(predicate).count());
   }
 
   private static String timestampLiteral(long epochSeconds) {

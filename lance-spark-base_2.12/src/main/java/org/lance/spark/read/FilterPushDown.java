@@ -24,6 +24,8 @@ import org.apache.spark.sql.connector.expressions.filter.Not;
 import org.apache.spark.sql.connector.expressions.filter.Or;
 import org.apache.spark.sql.connector.expressions.filter.Predicate;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.Decimal;
+import org.apache.spark.unsafe.types.UTF8String;
 
 import java.math.BigDecimal;
 import java.sql.Date;
@@ -253,7 +255,7 @@ public class FilterPushDown {
     if (literal.value() == null) {
       return null;
     }
-    if (literal.value() instanceof org.apache.spark.unsafe.types.UTF8String) {
+    if (literal.value() instanceof UTF8String) {
       return literal.value().toString();
     }
     if (literal.value() instanceof String) {
@@ -269,7 +271,27 @@ public class FilterPushDown {
       // and let Spark evaluate the predicate post-scan.
       return false;
     }
-    return true;
+    Object value = literal.value();
+    if (value instanceof Double) {
+      return Double.isFinite((Double) value);
+    }
+    if (value instanceof Float) {
+      return Float.isFinite((Float) value);
+    }
+    // Spark represents binary and collection literals as JVM arrays or internal containers.
+    // Their toString() is not SQL. Keep them (and non-finite floating point values) in Spark.
+    return value == null
+        || value instanceof Byte
+        || value instanceof Short
+        || value instanceof Integer
+        || value instanceof Long
+        || value instanceof Boolean
+        || value instanceof String
+        || value instanceof UTF8String
+        || value instanceof Date
+        || value instanceof Timestamp
+        || value instanceof BigDecimal
+        || value instanceof Decimal;
   }
 
   private static boolean isSupportedOperand(Expression expression) {
@@ -497,7 +519,8 @@ public class FilterPushDown {
       return Optional.of(columnName((NamedReference) expr));
     }
     if (expr instanceof Literal) {
-      return Optional.of(compileLiteral((Literal<?>) expr));
+      Literal<?> literal = (Literal<?>) expr;
+      return isSupportedLiteral(literal) ? Optional.of(compileLiteral(literal)) : Optional.empty();
     }
     if (expr instanceof GeneralScalarExpression) {
       GeneralScalarExpression scalar = (GeneralScalarExpression) expr;
@@ -553,12 +576,15 @@ public class FilterPushDown {
     if (literal.dataType() == DataTypes.DateType && value instanceof Integer) {
       return "date '" + java.time.LocalDate.ofEpochDay((Integer) value) + "'";
     }
-    if (literal.dataType() == DataTypes.TimestampType && value instanceof Long) {
+    if ((literal.dataType() == DataTypes.TimestampType
+            || literal.dataType() == DataTypes.TimestampNTZType)
+        && value instanceof Long) {
       long micros = (Long) value;
       Instant instant =
           Instant.ofEpochSecond(
               Math.floorDiv(micros, 1_000_000L), Math.floorMod(micros, 1_000_000L) * 1_000L);
-      // Spark TimestampType is micros-since-epoch UTC. Render the UTC wall clock explicitly:
+      // TimestampType and TimestampNTZType both carry microseconds. Rendering the UTC wall clock
+      // also preserves NTZ wall-clock values without applying a session or JVM time zone:
       // java.sql.Timestamp.toString() renders in the JVM default zone, which would shift the
       // pushed literal on non-UTC drivers and silently drop or include the wrong rows.
       return "timestamp '" + UTC_TIMESTAMP_FORMATTER.format(instant.atOffset(ZoneOffset.UTC)) + "'";
@@ -569,14 +595,14 @@ public class FilterPushDown {
     if (value instanceof Timestamp) {
       return "timestamp '" + value.toString().replace("'", "''") + "'";
     }
-    if (value instanceof org.apache.spark.unsafe.types.UTF8String) {
+    if (value instanceof UTF8String) {
       return "'" + value.toString().replace("'", "''") + "'";
     }
     if (value instanceof String) {
       return "'" + ((String) value).replace("'", "''") + "'";
     }
-    if (value instanceof org.apache.spark.sql.types.Decimal) {
-      return formatDecimalCast(((org.apache.spark.sql.types.Decimal) value).toJavaBigDecimal());
+    if (value instanceof Decimal) {
+      return formatDecimalCast(((Decimal) value).toJavaBigDecimal());
     }
     if (value instanceof BigDecimal) {
       return formatDecimalCast((BigDecimal) value);

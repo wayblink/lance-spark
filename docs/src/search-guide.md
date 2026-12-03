@@ -48,7 +48,7 @@ spark = (
 )
 ```
 
-`VECTOR_SEARCH`、`SEARCH`、`HYBRID_SEARCH` 要求 `table` 是 namespace-backed Lance 表，例如 `lance.default.docs`，不能直接传数据集路径。分布式向量检索还要求 executor 能访问底层对象存储；需要临时凭证时，保持 `spark.sql.catalog.lance.executor_credential_refresh=true`（默认值）。
+`VECTOR_SEARCH`、`SEARCH`、`HYBRID_SEARCH` 要求 `table` 是 namespace-backed Lance 表，例如 `lance.default.docs`，不能直接传数据集路径。分布式检索（向量、全文和混合）还要求 executor 能访问底层对象存储；需要临时凭证时，保持 `spark.sql.catalog.lance.executor_credential_refresh=true`（默认值）。
 
 ## 3. 五分钟示例
 
@@ -484,8 +484,8 @@ LIMIT 20;
 - FTS 谓词不能放在 `OR` 或 `NOT` 中。
 - 查询文本必须是字符串字面量，不能是列引用或任意表达式。
 - 无界查询会返回所有匹配行；需要 top-k 时使用 `ORDER BY _score DESC LIMIT k`。
-- 分布式 FTS 只在简单单列 `match`、`fuzziness` 未设置或为 `0`、Spark 下推单键 `_score DESC` 的 TopN、无任何 pushed/residual filter、无聚合、非 branch/tag、索引覆盖全部 fragment 时启用。
-- 分布式 FTS 同分时只按 `_score` 归并，边界上的同分行选择不确定。需要稳定全序时使用 `ORDER BY _score DESC, _rowid ASC`，但多键排序会退出分布式和 top-k 下推；否则应把同分边界视为不确定。
+- 分布式 FTS 只在简单单列 `match`、`fuzziness` 未设置或为 `0`、Spark 下推 `_score DESC`（或 `_score DESC, _rowid ASC`）的 TopN、无任何 pushed/residual filter、无聚合、非 branch/tag、索引覆盖全部 fragment 时启用。
+- 分布式 FTS 同分时按 `_score` 降序、`_rowid` 升序归并，每个段在截断前也按同一顺序打破同分。需要稳定全序时使用 `ORDER BY _score DESC, _rowid ASC`，该多键排序仍支持分布式 top-k。只按 `_score` 排序时同分边界的选择仍不确定；其他次级排序键、`_rowid DESC` 或更多排序键会退出分布式和 top-k 下推。
 - 部分覆盖的索引可能改变 BM25 分数或排名；依赖分数阈值时，先 `REFRESH INDEX` 或 `OPTIMIZE INDEX` 到完整覆盖。
 
 ### 5.6 分布式 FTS 与延迟取数
@@ -522,7 +522,11 @@ FROM HYBRID_SEARCH(
 ORDER BY _relevance_score DESC;
 ```
 
-`candidates` 是每侧参与融合的候选数，默认 `num_results + offset`；显式值小于该下限时会被提升到 `num_results + offset`。`rrf_k` 默认 `60.0` 且必须大于 0。`spark.sql.lance.search.distributed.enabled` 不影响 `HYBRID_SEARCH`，其两侧始终走 namespace `queryTable`，最终融合在 Spark 中完成。
+`candidates` 是每侧参与融合的候选数，默认 `num_results + offset`；显式值小于该下限时会被提升到 `num_results + offset`。`rrf_k` 默认 `60.0` 且必须大于 0。
+
+两侧分布式开关同时开启、恰好一个显式 `search_columns`、无 `filter`、FTS 索引覆盖全部 fragment 时，`HYBRID_SEARCH` 走分布式执行：向量段任务和文本段任务经一次 Union/exchange 进入全局 `LanceHybridRrf`，每侧先保留全局 `candidates` 个不同 row id，再计算 RRF；窄的定长列随候选返回，宽列只对最终赢家回表。两侧使用同一个数字快照，`index` 或 `index_name` 可指定向量索引，名字、列和 metric 在搜索任务开始前校验。
+
+不满足条件时回退到单任务 namespace `queryTable` 路径，`EXPLAIN` 会显示 `LanceHybridSearchScan [fallback: ...]` 及原因；显式指定的向量索引无法被 namespace API 保留，因此不会静默回退。分段近似向量搜索的候选可能与整索引查询不同，`candidates` 不变并不能保证 ANN 结果逐行一致。详见 [HYBRID_SEARCH](operations/dql/hybrid-search.md#execution)。
 
 ## 7. 索引维护命令
 

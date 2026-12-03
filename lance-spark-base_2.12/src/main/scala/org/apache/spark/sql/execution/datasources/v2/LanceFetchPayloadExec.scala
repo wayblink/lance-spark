@@ -16,17 +16,16 @@ package org.apache.spark.sql.execution.datasources.v2
 import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow}
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
-import org.lance.spark.search.{LanceFetchPayloadSource, LancePayloadFetcher, LancePayloadMetrics, LanceSearchProjection, LanceSearchVersionPin}
+import org.lance.spark.search.{LanceFetchPayloadSource, LancePayloadFetcher, LancePayloadMetrics, LanceSearchVersionPin}
 
 import java.util.NoSuchElementException
 
 import scala.collection.JavaConverters._
-import scala.collection.mutable.ArrayBuffer
 
 /**
  * Second phase of a deferred distributed search - vector or full text: the child produced the
@@ -34,8 +33,8 @@ import scala.collection.mutable.ArrayBuffer
  * materializes the payload for exactly those rows.
  *
  * <p>The winners are collected on the driver so the payload fetch can be split into bounded chunks
- * that each read by row id at the pinned snapshot; the collected data is `k x queries` rows of at
- * most three narrow columns. This is the same driver-side materialization Spark itself uses for a
+ * that each read by row id at the pinned snapshot; the collected data is `k x queries` rows of a few
+ * narrow columns, including nullable side metrics for hybrid search. This is the same driver-side materialization Spark itself uses for a
  * scalar subquery, and it runs on the action thread while the plan executes - not during planning,
  * where a nested job could block Spark's DAGScheduler event thread.
  *
@@ -126,32 +125,21 @@ case class LanceFetchPayloadExec(
     }
     val distanceIndex = narrow.indexWhere(_ == rankingColumn)
     val rowIdIndex = narrow.indexWhere(_ == LancePayloadFetcher.ROW_ID_COLUMN)
-    val queryIndexIndex = narrow.indexWhere(_ == LanceSearchProjection.QUERY_INDEX)
     if (distanceIndex < 0 || rowIdIndex < 0) {
       throw new IllegalStateException(
         "A deferred search needs " + rankingColumn + " and _rowid below the payload fetch, but " +
           "got " + narrow.mkString("[", ", ", "]"))
     }
-    val distancePosition = narrowIndexes(distanceIndex)
-    val rowIdPosition = narrowIndexes(rowIdIndex)
-    val queryIndexPosition = if (queryIndexIndex >= 0) narrowIndexes(queryIndexIndex) else -1
-
-    // The child already applied the global ranking, so its order and k rows per query are the
-    // answer; only the row identities have to survive into the fetch. Extracting primitives keeps
-    // this bounded by three columns per winner instead of copying whole rows.
-    val winners: Array[(Long, Float, Int)] =
-      child
-        .execute()
-        .mapPartitions { rows =>
-          val collected = new ArrayBuffer[(Long, Float, Int)]()
-          while (rows.hasNext) {
-            val row = rows.next()
-            val queryIndex = if (queryIndexPosition >= 0) row.getInt(queryIndexPosition) else -1
-            collected += ((row.getLong(rowIdPosition), row.getFloat(distancePosition), queryIndex))
-          }
-          collected.iterator
+    val narrowTypes = narrowIndexes.map(child.output(_).dataType).toArray
+    val winners: Array[InternalRow] =
+      child.execute().mapPartitions { rows =>
+        rows.map { row =>
+          val values = narrowIndexes.zipWithIndex.map { case (position, index) =>
+            if (row.isNullAt(position)) null else row.get(position, narrowTypes(index))
+          }.toArray[Any]
+          new GenericInternalRow(values): InternalRow
         }
-        .collect()
+      }.collect()
 
     val sc = sparkContext
     if (winners.isEmpty) {
@@ -188,7 +176,7 @@ case class LanceFetchPayloadExec(
     // several requests, so a single query with winners = k is no longer one serial task just
     // because k <= chunkRows.
     val rowsPerRequest = math.max(chunkRows, 1)
-    val slices: Seq[Array[(Long, Float, Int)]] =
+    val slices: Seq[Array[InternalRow]] =
       if (rangeGrouping) {
         // A single full-text query's winners are k rows, which chunkRows alone would keep on one
         // or two tasks. Split them into up to fetch.tasks contiguous rank slices: concatenating
@@ -205,18 +193,8 @@ case class LanceFetchPayloadExec(
     sc.parallelize(slices, slices.length).mapPartitions { sliceIterator =>
       sliceIterator.flatMap { slice =>
         slice.grouped(rowsPerRequest).flatMap { chunk =>
-          val rowIds = new Array[Long](chunk.length)
-          val distances = new Array[Float](chunk.length)
-          val queryIndexes = new Array[Int](chunk.length)
-          var i = 0
-          while (i < chunk.length) {
-            val winner = chunk(i)
-            rowIds(i) = winner._1
-            distances(i) = winner._2
-            queryIndexes(i) = winner._3
-            i += 1
-          }
-          fetcher.fetch(rowIds, distances, queryIndexes).asScala
+          val rowIds = chunk.map(_.getLong(rowIdIndex))
+          fetcher.fetch(rowIds, chunk).asScala
         }
       }
     }

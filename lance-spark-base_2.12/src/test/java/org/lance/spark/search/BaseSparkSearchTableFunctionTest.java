@@ -178,6 +178,223 @@ public abstract class BaseSparkSearchTableFunctionTest {
   }
 
   @Test
+  public void distributedHybridMatchesExactSearchAndSurvivesProjection() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createHybridTable();
+    String from =
+        " FROM HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0,0.0,0.0,0.0), query => 'lance', "
+            + "search_columns => array('body'), candidates => 3, k => 3, "
+            + "bypass_vector_index => true, with_row_id => true)";
+    String query = "SELECT *" + from + " ORDER BY _relevance_score DESC, _rowid";
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+    List<Row> baseline = spark.sql(query).collectAsList();
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    Dataset<Row> distributed = spark.sql(query);
+    String plan = distributed.queryExecution().executedPlan().toString();
+    assertTrue(plan.contains("LanceDistributedSearchScan"), plan);
+    assertTrue(plan.contains("LanceDistributedFtsScan"), plan);
+    assertTrue(plan.contains("LanceHybridRrf"), plan);
+    assertTrue(plan.contains("LanceFetchPayload"), plan);
+    assertEquals(baseline, distributed.collectAsList());
+    String narrowFrom = from.replace("candidates => 3", "columns => array('id'), candidates => 3");
+    Dataset<Row> narrow = spark.sql("SELECT id" + narrowFrom + " ORDER BY id");
+    assertFalse(narrow.queryExecution().executedPlan().toString().contains("LanceFetchPayload"));
+    assertEquals(Arrays.asList(1, 2, 3), idsOf(narrow));
+    assertEquals(3L, spark.sql("SELECT count(*)" + from).first().getLong(0));
+    assertEquals(Arrays.asList(1, 2, 3), idsOf(spark.sql("SELECT id" + from + " ORDER BY id")));
+    assertEquals(
+        baseline.get(0).getFloat(5),
+        spark
+            .sql("SELECT _relevance_score AS relevance" + from + " ORDER BY relevance DESC LIMIT 1")
+            .first()
+            .getFloat(0));
+  }
+
+  @Test
+  public void distributedHybridUsesTheSnapshotBeforeAConcurrentDelete() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createHybridTable();
+    String query =
+        "SELECT id, body, _distance, _score, _relevance_score, _rowid "
+            + "FROM HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0,0.0,0.0,0.0), query => 'lance', "
+            + "search_columns => array('body'), k => 3, with_row_id => true) "
+            + "ORDER BY _relevance_score DESC, _rowid";
+    List<Row> expected = spark.sql(query).collectAsList();
+    Dataset<Row> planned = spark.sql(query);
+    planned.queryExecution().analyzed();
+    spark.sql("DELETE FROM " + table + " WHERE id = 1");
+    assertTrue(planned.queryExecution().executedPlan().toString().contains("LanceHybridRrf"));
+    assertEquals(expected, planned.collectAsList());
+  }
+
+  @Test
+  public void distributedHybridHandlesEmptySidesAndOffset() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createHybridTable();
+    for (boolean emptyVector : new boolean[] {false, true}) {
+      for (boolean emptyText : new boolean[] {false, true}) {
+        String query =
+            "SELECT id, _distance, _score FROM HYBRID_SEARCH(table => '"
+                + table
+                + "', query_vector => array(0.0,0.0,0.0,0.0), query => '"
+                + (emptyText ? "unmatchedtoken" : "lance")
+                + "', search_columns => array('body'), "
+                + "columns => array('id'), k => 2, offset => 1"
+                + (emptyVector ? ", lower_bound => 1000000.0" : "")
+                + ")";
+        Dataset<Row> result = spark.sql(query);
+        assertTrue(result.queryExecution().executedPlan().toString().contains("LanceHybridRrf"));
+        List<Row> rows = result.collectAsList();
+        List<Integer> expected =
+            emptyVector
+                ? (emptyText ? Collections.emptyList() : Collections.singletonList(3))
+                : (emptyText ? Arrays.asList(2, 3) : Arrays.asList(3, 2));
+        assertEquals(expected, rows.stream().map(r -> r.getInt(0)).collect(Collectors.toList()));
+        for (Row row : rows) {
+          assertEquals(emptyVector, row.isNullAt(1));
+          if (emptyText) assertTrue(row.isNullAt(2));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void hybridIndexAliasesValidateBeforeSearching() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = fullTableName("hybrid_index");
+    spark.sql(
+        "CREATE TABLE "
+            + table
+            + " (id INT, body STRING, vector ARRAY<FLOAT>) USING lance "
+            + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size'='8')");
+    spark.sql(
+        "INSERT INTO "
+            + table
+            + " SELECT id, body, array_repeat(CAST(id AS FLOAT),8) FROM VALUES "
+            + "(1,'lance vector search'), (2,'spark connector'), (3,'lance full text search') AS t(id,body)");
+    createFtsIndex(table);
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX hybrid_vec USING ivf_rq (vector) "
+            + "WITH (metric='l2', num_partitions=1, num_bits=1, num_segments=1)");
+    String call =
+        "SELECT id FROM HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0), query => 'lance', "
+            + "search_columns => array('body'), columns => array('id'), k => 2";
+    List<Row> expected = spark.sql(call + ", index => 'hybrid_vec')").collectAsList();
+    assertEquals(expected, spark.sql(call + ", index_name => 'hybrid_vec')").collectAsList());
+    String[][] invalid = {
+      {", index => 'missing_hybrid_index'", "does not exist"},
+      {", index => 'hybrid_vec', distance_type => 'cosine'", "built with"},
+      {", index => 'hybrid_vec', vector_column => 'body'", "does not match"},
+      {", index => 'hybrid_vec', index_name => 'hybrid_vec'", "index_name"}
+    };
+    for (String[] item : invalid) {
+      Exception error = assertThrows(Exception.class, () -> spark.sql(call + item[0] + ")"));
+      assertTrue(error.toString().contains(item[1]), error.toString());
+    }
+    spark.conf().set("spark.sql.lance.search.fts.distributed.enabled", "false");
+    Exception failure =
+        assertThrows(Exception.class, () -> spark.sql(call + ", index => 'hybrid_vec')"));
+    assertTrue(failure.toString().contains("cannot fall back"), failure.toString());
+  }
+
+  @Test
+  public void hybridFallbackExplainsDisabledSidesAndUnsupportedShapes() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createHybridTable();
+    String call =
+        "SELECT id FROM HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0,0.0,0.0,0.0), query => 'lance', "
+            + "search_columns => array('body'), columns => array('id'), k => 2";
+    for (String setting :
+        Arrays.asList(
+            "spark.sql.lance.search.distributed.enabled",
+            "spark.sql.lance.search.fts.distributed.enabled")) {
+      spark.conf().set(setting, "false");
+      String plan = spark.sql(call + ")").queryExecution().executedPlan().toString();
+      assertTrue(plan.contains("fallback:") && plan.contains(setting + "=false"), plan);
+      spark.conf().set(setting, "true");
+    }
+    String filtered =
+        spark.sql(call + ", filter => 'id > 0')").queryExecution().executedPlan().toString();
+    assertTrue(filtered.contains("fallback:") && filtered.contains("filter"), filtered);
+    String multi =
+        spark
+            .sql(call.replace("array('body')", "array('body','body')") + ")")
+            .queryExecution()
+            .executedPlan()
+            .toString();
+    assertTrue(multi.contains("fallback:") && multi.contains("exactly one"), multi);
+    spark.sql("INSERT INTO " + table + " VALUES (4, 'new lance document', array(4.0,4.0,4.0,4.0))");
+    String partial = spark.sql(call + ")").queryExecution().executedPlan().toString();
+    assertTrue(partial.contains("fallback:") && partial.contains("cover every fragment"), partial);
+  }
+
+  @Test
+  public void hybridFallbackKeepsTheResolvedSnapshot() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createHybridTable();
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+    String query =
+        "SELECT id, _relevance_score FROM HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0,0.0,0.0,0.0), query => 'lance', "
+            + "search_columns => array('body'), k => 3) ORDER BY _relevance_score DESC, id";
+    List<Row> expected = spark.sql(query).collectAsList();
+    Dataset<Row> planned = spark.sql(query);
+    planned.queryExecution().analyzed();
+    spark.sql("DELETE FROM " + table + " WHERE id = 1");
+    assertEquals(expected, planned.collectAsList());
+  }
+
+  @Test
+  public void hybridSearchOnAnEmptyTableReturnsNoRows() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = fullTableName("hybrid_empty");
+    spark.sql(
+        "CREATE TABLE "
+            + table
+            + " (id INT, body STRING, vector ARRAY<FLOAT>) USING lance "
+            + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size'='4')");
+    assertTrue(
+        spark
+            .sql(
+                "SELECT * FROM HYBRID_SEARCH(table => '"
+                    + table
+                    + "', query_vector => array(0.0,0.0,0.0,0.0), query => 'lance', "
+                    + "search_columns => array('body'), k => 3)")
+            .collectAsList()
+            .isEmpty());
+  }
+
+  @Test
+  public void hybridBranchCannotSilentlyFallBackToMain() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createHybridTable();
+    spark.sql("ALTER TABLE " + table + " CREATE BRANCH hybrid_snapshot");
+    spark.sql("DELETE FROM " + table + " WHERE id = 1");
+    Exception error =
+        assertThrows(
+            Exception.class,
+            () ->
+                spark.sql(
+                    "SELECT id FROM HYBRID_SEARCH(table => '"
+                        + table
+                        + ".branch_hybrid_snapshot"
+                        + "', query_vector => array(0.0,0.0,0.0,0.0), query => 'lance', "
+                        + "search_columns => array('body'), k => 3)"));
+    assertTrue(error.toString().contains("branch or tag"), error.toString());
+  }
+
+  @Test
   public void testHybridSearchTableFunction() {
     String fullName = createHybridTable();
 
@@ -584,8 +801,8 @@ public abstract class BaseSparkSearchTableFunctionTest {
         "HYBRID_SEARCH(table => '"
             + table
             + "', query_vector => array(0.0, 0.0, 0.0, 0.0), query => 'a',"
-            + " index_name => 'unused')",
-        "index_name");
+            + " unknown_option => 'unused')",
+        "unknown_option");
   }
 
   @Test

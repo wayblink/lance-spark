@@ -160,7 +160,8 @@ The distributed plan applies only when every condition holds; otherwise the quer
 the default path:
 
 - the predicate is `lance_match` with an explicit column and `fuzziness` unset or `0`
-- the query has `ORDER BY _score DESC LIMIT k`, which bounds each task's local top-k
+- the query has `ORDER BY _score DESC LIMIT k` or
+  `ORDER BY _score DESC, _rowid ASC LIMIT k`, which bounds each task's local top-k
 - the FTS index covers every fragment of the selected snapshot
 - no pushed or residual filter is present, no aggregation is requested, and the read is not on a
   branch or tag
@@ -181,7 +182,9 @@ Scores and ordering are the same as the default path for fully covered snapshots
 not tie. The distributed merge orders tied scores on `_score` alone, so which tied row survives
 the global limit is not defined.
 Use `ORDER BY _score DESC, _rowid ASC` when a stable total order is required; that multi-key sort
-opts out of distributed top-k pushdown. Otherwise treat the tied boundary as unspecified.
+also supports distributed top-k: each segment breaks score ties by row id before truncation, and
+Spark applies the same global ordering. Other secondary keys, descending row ids, and additional
+sort keys keep the non-distributed path. Otherwise treat the tied boundary as unspecified.
 
 The segment-per-task shape turns the dataset open and the segment's index load into per-query fixed
 cost, so both are paid once per executor rather than once per task:

@@ -26,8 +26,10 @@ import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.catalyst.expressions.Attribute;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
+import org.apache.spark.sql.execution.SparkPlan;
 import org.apache.spark.sql.execution.datasources.v2.LanceFetchPayloadExec;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
@@ -37,6 +39,9 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import scala.collection.JavaConverters;
 import scala.reflect.ClassTag;
 import scala.reflect.ClassTag$;
 
@@ -109,6 +114,104 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),
         "Spark 3.4 table-valued functions do not support named arguments");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void hybridMetricsSurvivePayloadFetch(boolean withPayload) throws Exception {
+    String name = "hybrid_metrics";
+    String table = createTable(name, 2);
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(CATALOG_NAME);
+    LanceDataset dataset =
+        (LanceDataset) catalog.loadTable(Identifier.of(new String[] {"default"}, name));
+    long version;
+    try (var opened = Utils.openDatasetBuilder(dataset.readOptions()).build()) {
+      version = opened.version();
+    }
+    LanceSearchVersionPin pin = new LanceSearchVersionPin();
+    pin.record(dataset.readOptions().withRef(LanceRef.ofMain(version)));
+    LanceFetchPayloadSource source =
+        new LanceFetchPayloadSource(
+            pin.lookup(),
+            dataset.getInitialStorageOptions(),
+            dataset.getNamespaceImpl(),
+            dataset.getNamespaceProperties(),
+            DatasetLeaseSettings.defaults());
+    String projection = withPayload ? "CAST(NULL AS STRING) AS name, " : "";
+    SparkPlan child =
+        spark
+            .sql(
+                "SELECT "
+                    + projection
+                    + "CASE WHEN id=0 THEN NULL ELSE CAST(id + 0.25 AS FLOAT) END AS _distance, "
+                    + "CASE WHEN id=3 THEN NULL ELSE CAST(id + 0.5 AS FLOAT) END AS _score, "
+                    + "CAST(id + 1.0 AS FLOAT) AS _relevance_score, _rowid FROM "
+                    + table
+                    + " ORDER BY id DESC")
+            .queryExecution()
+            .executedPlan();
+    List<Attribute> payload = new ArrayList<>();
+    for (Attribute column : JavaConverters.seqAsJavaList(child.output())) {
+      if (column.name().equals("name")) payload.add(column);
+    }
+    LanceFetchPayloadExec fetch =
+        new LanceFetchPayloadExec(
+            child,
+            child.output(),
+            JavaConverters.asScalaBufferConverter(payload).asScala().toSeq(),
+            JavaConverters.asScalaBufferConverter(
+                    Arrays.asList("_distance", "_score", "_relevance_score", "_rowid"))
+                .asScala()
+                .toSeq(),
+            "_relevance_score",
+            false,
+            source,
+            1,
+            2,
+            true,
+            pin);
+    fetch.resetMetrics();
+    ClassTag<ColumnarBatch> tag = ClassTag$.MODULE$.apply(ColumnarBatch.class);
+    List<String> actual =
+        JavaRDD.fromRDD(fetch.executeColumnar(), tag)
+            .flatMap(
+                batch -> {
+                  List<String> rows = new ArrayList<>();
+                  Iterator<InternalRow> iterator = batch.rowIterator();
+                  while (iterator.hasNext()) {
+                    InternalRow row = iterator.next();
+                    int base = withPayload ? 1 : 0;
+                    rows.add(
+                        (withPayload ? row.getString(0) + "|" : "")
+                            + (row.isNullAt(base) ? "null" : row.getFloat(base))
+                            + "|"
+                            + (row.isNullAt(base + 1) ? "null" : row.getFloat(base + 1))
+                            + "|"
+                            + row.getFloat(base + 2)
+                            + "|"
+                            + row.getLong(base + 3));
+                  }
+                  return rows.iterator();
+                })
+            .collect();
+    List<Row> identities =
+        spark.sql("SELECT id, _rowid FROM " + table + " ORDER BY id DESC").collectAsList();
+    List<String> expected = new ArrayList<>();
+    for (Row identity : identities) {
+      int id = identity.getInt(0);
+      expected.add(
+          (withPayload ? "n" + id + "|" : "")
+              + (id == 0 ? "null" : Float.toString(id + 0.25f))
+              + "|"
+              + (id == 3 ? "null" : Float.toString(id + 0.5f))
+              + "|"
+              + Float.toString(id + 1.0f)
+              + "|"
+              + identity.getLong(1));
+    }
+    assertEquals(expected, actual);
+    assertTrue(fetch.executeColumnar().getNumPartitions() <= 2);
   }
 
   @Test

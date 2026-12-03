@@ -27,7 +27,10 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.TaskContext;
+import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector;
+import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnVector;
@@ -262,10 +265,54 @@ public final class LancePayloadFetcher implements Serializable {
               + ", queryIndexes="
               + queryIndexes.length);
     }
+    InternalRow[] winners = new InternalRow[rowIds.length];
+    for (int row = 0; row < rowIds.length; row++) {
+      Object[] values = new Object[narrowFields.length];
+      for (int column = 0; column < narrowFields.length; column++) {
+        String name = narrowFields[column].name();
+        if (name.equals(rankingColumn)) {
+          values[column] = distances[row];
+        } else if (ROW_ID_COLUMN.equals(name)) {
+          values[column] = rowIds[row];
+        } else if (LanceSearchProjection.QUERY_INDEX.equals(name)) {
+          values[column] = queryIndexes[row];
+        } else {
+          throw new IllegalStateException("Column '" + name + "' requires explicit narrow values");
+        }
+      }
+      winners[row] = new GenericInternalRow(values);
+    }
+    return fetch(rowIds, winners);
+  }
+
+  /** Carries every narrow column, including nullable hybrid metrics, in schema order. */
+  public Iterator<ColumnarBatch> fetch(final long[] rowIds, final InternalRow[] winners) {
+    if (rowIds.length != winners.length) {
+      throw new IllegalStateException("deferred payload fetch received mismatched winner arrays");
+    }
+    for (int row = 0; row < winners.length; row++) {
+      if (winners[row].numFields() != narrowFields.length) {
+        throw new IllegalStateException(
+            "deferred payload fetch received the wrong narrow row width");
+      }
+      for (int column = 0; column < narrowFields.length; column++) {
+        if (winners[row].isNullAt(column)) {
+          if (!narrowFields[column].nullable()
+              || ROW_ID_COLUMN.equals(narrowFields[column].name())) {
+            throw new IllegalStateException(
+                "Null narrow column '" + narrowFields[column].name() + "'");
+          }
+        } else if (ROW_ID_COLUMN.equals(narrowFields[column].name())
+            && winners[row].getLong(column) != rowIds[row]) {
+          throw new IllegalStateException(
+              "deferred payload fetch received inconsistent row identities");
+        }
+      }
+    }
     if (!hasPayload()) {
       // A plan whose payload columns were all pruned away still needs the narrow columns, and
       // opening the dataset again would only add an unnecessary snapshot read.
-      return closeOnTaskCompletion(narrowOnly(rowIds, distances, queryIndexes));
+      return closeOnTaskCompletion(narrowOnly(rowIds, winners));
     }
 
     requirePinnedVersion(source.readOptions());
@@ -328,15 +375,7 @@ public final class LancePayloadFetcher implements Serializable {
                   return false;
                 }
                 int count = Math.min(requests, rowIds.length - windowStart);
-                window =
-                    request(
-                        rowIds,
-                        distances,
-                        queryIndexes,
-                        windowStart,
-                        count,
-                        requestedColumns,
-                        dataset);
+                window = request(rowIds, winners, windowStart, count, requestedColumns, dataset);
                 windowStart += count;
               }
               return true;
@@ -375,8 +414,7 @@ public final class LancePayloadFetcher implements Serializable {
   /** One {@code takeRows} request: reads {@code count} row ids starting at {@code start}. */
   private BatchIterator request(
       final long[] rowIds,
-      final float[] distances,
-      final int[] queryIndexes,
+      final InternalRow[] winners,
       final int start,
       final int count,
       final List<String> requestedColumns,
@@ -511,29 +549,8 @@ public final class LancePayloadFetcher implements Serializable {
           }
         }
 
-        OnHeapColumnVector[] narrow = OnHeapColumnVector.allocateColumns(rows, narrowFields);
+        OnHeapColumnVector[] narrow = narrowVectors(winners, start + position, rows);
         try {
-          for (int i = 0; i < narrow.length; i++) {
-            String name = narrowFields[i].name();
-            if (name.equals(rankingColumn)) {
-              for (int row = 0; row < rows; row++) {
-                narrow[i].putFloat(row, distances[start + position + row]);
-              }
-            } else if (ROW_ID_COLUMN.equals(name)) {
-              for (int row = 0; row < rows; row++) {
-                narrow[i].putLong(row, rowIds[start + position + row]);
-              }
-            } else if (LanceSearchProjection.QUERY_INDEX.equals(name)) {
-              for (int row = 0; row < rows; row++) {
-                narrow[i].putInt(row, queryIndexes[start + position + row]);
-              }
-            } else {
-              close();
-              throw new IllegalStateException(
-                  "Column '" + name + "' is not a narrow search column");
-            }
-          }
-
           StructField[] fields = schema.fields();
           ColumnVector[] vectors = new ColumnVector[fields.length];
           for (int i = 0; i < narrow.length; i++) {
@@ -627,29 +644,12 @@ public final class LancePayloadFetcher implements Serializable {
   }
 
   /** Emits only the narrow columns, for a plan whose payload columns were all pruned away. */
-  private BatchIterator narrowOnly(
-      final long[] rowIds, final float[] distances, final int[] queryIndexes) {
+  private BatchIterator narrowOnly(final long[] rowIds, final InternalRow[] winners) {
     final int rows = rowIds.length;
     final StructField[] fields = schema.fields();
     final ColumnVector[] vectors = new ColumnVector[fields.length];
-    OnHeapColumnVector[] narrow = OnHeapColumnVector.allocateColumns(rows, narrowFields);
+    OnHeapColumnVector[] narrow = narrowVectors(winners, 0, rows);
     for (int i = 0; i < narrow.length; i++) {
-      String name = narrowFields[i].name();
-      if (name.equals(rankingColumn)) {
-        for (int row = 0; row < rows; row++) {
-          narrow[i].putFloat(row, distances[row]);
-        }
-      } else if (ROW_ID_COLUMN.equals(name)) {
-        for (int row = 0; row < rows; row++) {
-          narrow[i].putLong(row, rowIds[row]);
-        }
-      } else if (LanceSearchProjection.QUERY_INDEX.equals(name)) {
-        for (int row = 0; row < rows; row++) {
-          narrow[i].putInt(row, queryIndexes[row]);
-        }
-      } else {
-        throw new IllegalStateException("Column '" + name + "' is not a narrow search column");
-      }
       vectors[narrowPositions[i]] = narrow[i];
     }
     final ColumnarBatch batch = new ColumnarBatch(vectors, rows);
@@ -680,6 +680,35 @@ public final class LancePayloadFetcher implements Serializable {
         }
       }
     };
+  }
+
+  private OnHeapColumnVector[] narrowVectors(InternalRow[] winners, int start, int count) {
+    OnHeapColumnVector[] vectors = OnHeapColumnVector.allocateColumns(count, narrowFields);
+    try {
+      for (int column = 0; column < vectors.length; column++) {
+        for (int row = 0; row < count; row++) {
+          InternalRow winner = winners[start + row];
+          if (winner.isNullAt(column)) {
+            vectors[column].putNull(row);
+          } else if (narrowFields[column].dataType().equals(DataTypes.FloatType)) {
+            vectors[column].putFloat(row, winner.getFloat(column));
+          } else if (narrowFields[column].dataType().equals(DataTypes.LongType)) {
+            vectors[column].putLong(row, winner.getLong(column));
+          } else if (narrowFields[column].dataType().equals(DataTypes.IntegerType)) {
+            vectors[column].putInt(row, winner.getInt(column));
+          } else {
+            throw new IllegalStateException(
+                "Unsupported narrow search type: " + narrowFields[column].dataType());
+          }
+        }
+      }
+      return vectors;
+    } catch (RuntimeException | Error failure) {
+      for (OnHeapColumnVector vector : vectors) {
+        vector.close();
+      }
+      throw failure;
+    }
   }
 
   List<String> getPayloadColumns() {

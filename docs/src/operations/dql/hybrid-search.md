@@ -6,7 +6,7 @@ Run vector search and full-text search together from Spark SQL, then rerank the 
     `HYBRID_SEARCH` requires the Lance Spark SQL extension to be enabled. See [Spark SQL Extensions](../../config.md#spark-sql-extensions) for configuration details.
 
 !!! note "Namespace Tables Required"
-    `HYBRID_SEARCH` resolves the `table` argument through a Spark catalog and executes both side queries through the Lance namespace `queryTable` API. Use a Lance namespace catalog table such as `lance.default.documents`, not a raw Lance dataset path.
+    `HYBRID_SEARCH` resolves the `table` argument through a Spark catalog. Eligible queries search index segments in Spark tasks; other supported queries use the Lance namespace `queryTable` API. Use a Lance namespace catalog table such as `lance.default.documents`, not a raw Lance dataset path.
 
 !!! note "Named Arguments"
     Named arguments require Spark 3.5 or later. On Spark 3.4, use the positional form.
@@ -52,6 +52,7 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `query_vector` | Array numeric literal | Yes | Query vector. |
 | `query` or `search_query` | String | Yes | Full-text query string. |
 | `vector_column` | String | No | Vector column name, or a path such as `payload.vec` for a nested column. Lance defaults to `vector` when omitted. |
+| `index` or `index_name` | String | No | Vector index to search. The name, vector column and distance metric are validated before search tasks run. Requires distributed hybrid execution; a query that would fall back fails rather than ignoring the name. |
 | `search_columns` | Array string literal | No | Text columns to search. When omitted, Lance uses the indexed columns configured for the FTS index. |
 | `num_results`, `limit`, or `k` | Integer | No | Number of final reranked results. Defaults to `10`. |
 | `candidates`, `num_candidates`, or `candidate_count` | Integer | No | Number of rows to fetch from each side before reranking. Defaults to `num_results + offset`. Values below `num_results + offset` are raised to that minimum. |
@@ -66,8 +67,10 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `lower_bound`, `upper_bound` | Float | No | Distance bounds. |
 | `bypass_vector_index`, `fast_search`, `with_row_id` | Boolean | No | Lance query options. `with_row_id` adds `_rowid` to the output. `bypass_vector_index` and `fast_search` cannot both be true. |
 
-`spark.sql.lance.search.distributed.enabled` has no effect on `HYBRID_SEARCH`: its vector side
-always runs through the namespace `queryTable` API.
+Distributed hybrid execution requires both `spark.sql.lance.search.distributed.enabled=true` and
+`spark.sql.lance.search.fts.distributed.enabled=true` (their defaults). It also requires exactly one
+explicit `search_columns` entry, no `filter`, and a fully covered FTS index. Branch and tag reads are
+rejected: the namespace fallback cannot preserve their selected reference.
 
 ## Reranking
 
@@ -96,7 +99,34 @@ The result includes the requested table columns plus nullable `_distance` and `_
 
 ## Execution
 
-Spark plans `HYBRID_SEARCH` as a DataSource V2 batch read with one input partition. The partition reader issues one vector `queryTable` request and one full-text `queryTable` request through the Lance namespace API, merges the two result sets in Spark with reciprocal rank fusion, and returns the final rows. With a REST namespace the two side searches can be handled by the REST server, while the final fusion currently happens in the Spark task.
+For an eligible query, vector and text segment tasks feed one global `LanceHybridRrf` merge through
+`Union` and a single exchange. Spark can schedule both sides in the same stage; available slots and
+locality determine their actual overlap. The merge retains at most `candidates` distinct row ids
+per side before assigning ranks, regardless of the number of segments.
+
+Each side orders candidates by its metric, then `_rowid` ascending. Fusion orders by its
+double-precision score descending, best side rank ascending, then row id ascending; the returned
+`_relevance_score` is a float. The default candidate window remains `k + offset`.
+
+Small fixed-width projections, such as `columns => array('id')`, travel with the candidates.
+For wider payload, segment tasks return only row ids and metrics, and `LanceFetchPayload` reads
+only the final winners. Hybrid chooses this payload policy independently of
+`spark.sql.lance.search.payload.deferral.mode`; the existing chunk-row and fetch-task settings
+still bound the final fetch. Request only the columns needed by the query.
+
+Main-branch queries resolve one numeric snapshot during analysis. Both searches and any final
+payload fetch use that version, including when the query uses the namespace fallback.
+
+Disabling either distributed switch, using a filter or multiple/implicit text columns, partial
+FTS coverage, or an unsupported payload shape keeps the single-partition namespace path. It issues
+the two searches sequentially and retains its memory requirements. A WARN and
+`LanceHybridSearchScan [fallback: ...]` in `EXPLAIN` identify the reason. An explicit vector index
+prevents this fallback because the namespace API cannot select it.
+
+Segmented approximate vector search can produce different candidates from a whole-index query.
+Identical side candidates have identical fusion semantics; unchanged `candidates` alone does not
+guarantee identical ANN results. Compare index selection and search parameters when evaluating
+recall or performance.
 
 ## Validation
 

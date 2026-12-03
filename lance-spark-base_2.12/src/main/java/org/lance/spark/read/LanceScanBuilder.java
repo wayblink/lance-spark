@@ -859,12 +859,22 @@ public class LanceScanBuilder
       }
     }
     if (readOptions.getFullTextQuery() != null) {
+      boolean scoreDescending =
+          orders.length > 0
+              && ((FieldReference) orders[0].expression())
+                  .fieldNames()[0].equals(LanceConstant.SCORE)
+              && orders[0].direction() == SortDirection.DESCENDING;
+      boolean rowIdAscending =
+          orders.length == 2
+              && ((FieldReference) orders[1].expression())
+                  .fieldNames()[0].equals(LanceConstant.ROW_ID)
+              && orders[1].direction() == SortDirection.ASCENDING;
       if (isDistributedFtsCandidate()
-          && orders.length == 1
-          && orders[0].expression() instanceof FieldReference
-          && ((FieldReference) orders[0].expression()).fieldNames()[0].equals(LanceConstant.SCORE)
-          && orders[0].direction() == SortDirection.DESCENDING) {
+          && scoreDescending
+          && (orders.length == 1 || rowIdAscending)) {
         // Keep Spark's global Sort and Limit: each segment task only needs to emit its own top-k.
+        // The native FTS top-k breaks score ties by row id ascending. A different secondary key
+        // cannot use this bound: rows it needs may already have been discarded inside a segment.
         distributedFtsLimit = Optional.of(limit);
         return false;
       }

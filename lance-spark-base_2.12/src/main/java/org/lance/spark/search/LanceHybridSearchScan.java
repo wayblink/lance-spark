@@ -39,7 +39,10 @@ public class LanceHybridSearchScan implements Scan, Batch, Serializable {
 
   @Override
   public String description() {
-    return "LanceHybridSearchScan";
+    return "LanceHybridSearchScan"
+        + (query.getFallbackReason() == null
+            ? ""
+            : " [fallback: " + query.getFallbackReason() + "]");
   }
 
   @Override

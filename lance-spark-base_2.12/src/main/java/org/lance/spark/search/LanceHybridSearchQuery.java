@@ -27,6 +27,7 @@ public class LanceHybridSearchQuery implements Serializable {
   private final Integer k;
   private final Integer offset;
   private final Float rrfK;
+  private final String fallbackReason;
 
   public LanceHybridSearchQuery(
       LanceSearchQuery vectorQuery,
@@ -36,6 +37,18 @@ public class LanceHybridSearchQuery implements Serializable {
       Integer k,
       Integer offset,
       Float rrfK) {
+    this(vectorQuery, fullTextQuery, vectorSchema, fullTextSchema, k, offset, rrfK, null);
+  }
+
+  private LanceHybridSearchQuery(
+      LanceSearchQuery vectorQuery,
+      LanceSearchQuery fullTextQuery,
+      StructType vectorSchema,
+      StructType fullTextSchema,
+      Integer k,
+      Integer offset,
+      Float rrfK,
+      String fallbackReason) {
     if (vectorQuery == null) {
       throw new IllegalArgumentException("vector query is required");
     }
@@ -64,6 +77,16 @@ public class LanceHybridSearchQuery implements Serializable {
     this.k = k;
     this.offset = offset == null ? Integer.valueOf(0) : offset;
     this.rrfK = rrfK;
+    this.fallbackReason = fallbackReason;
+  }
+
+  public LanceHybridSearchQuery withFallbackReason(String reason) {
+    return new LanceHybridSearchQuery(
+        vectorQuery, fullTextQuery, vectorSchema, fullTextSchema, k, offset, rrfK, reason);
+  }
+
+  public String getFallbackReason() {
+    return fallbackReason;
   }
 
   public LanceSearchQuery getVectorQuery() {

@@ -2000,7 +2000,7 @@ class TestDQLSearchTableFunctions:
         assert rows[0]["_score"] > 0.0
 
     def test_hybrid_search_table_function(self, spark):
-        """Test HYBRID_SEARCH client-side RRF fusion over namespace results."""
+        """Compare namespace fusion with distributed hybrid search and final payload fetch."""
         _require_sql_search_backend(spark)
 
         spark.sql("""
@@ -2045,6 +2045,27 @@ class TestDQLSearchTableFunctions:
         assert rows[1]["_score"] > 0.0
         assert rows[2]["_score"] is None
         assert rows[2]["_distance"] > rows[0]["_distance"]
+
+        if SPARK_VERSION >= Version("3.5"):
+            distributed = spark.sql("""
+                SELECT id, body, _distance, _score, _relevance_score
+                FROM HYBRID_SEARCH(
+                    table => 'default.test_table',
+                    query_vector => array(0.0, 0.0, 0.0, 0.0),
+                    query => 'lance',
+                    search_columns => array('body'),
+                    columns => array('id', 'body'),
+                    candidates => 3,
+                    k => 3
+                )
+                ORDER BY _relevance_score DESC, id
+            """)
+            plan = distributed._jdf.queryExecution().executedPlan().toString()
+            assert "LanceDistributedSearchScan" in plan
+            assert "LanceDistributedFtsScan" in plan
+            assert "LanceHybridRrf" in plan
+            assert "LanceFetchPayload" in plan
+            assert distributed.collect() == rows
 
     def test_vector_search_named_args_projection_rowid_and_offset(self, spark):
         """Test named vector options used by Databricks-style SQL calls."""

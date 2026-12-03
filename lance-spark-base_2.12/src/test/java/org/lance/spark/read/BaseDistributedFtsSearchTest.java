@@ -147,6 +147,63 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   @Test
+  void scoreAndRowIdOrderingKeepsTheDistributedScan() throws Exception {
+    String table = "fts_tied_candidates";
+    spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");
+    for (int fragment = 0; fragment < 3; fragment++) {
+      spark.sql(
+          "INSERT INTO "
+              + table
+              + " SELECT /*+ COALESCE(1) */ * FROM VALUES ("
+              + (fragment * 3)
+              + ", 'alpha beta'), ("
+              + (fragment * 3 + 1)
+              + ", 'alpha beta'), ("
+              + (fragment * 3 + 2)
+              + ", 'alpha beta') AS t(id, body)");
+    }
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX fts_body USING fts (body) WITH ("
+            + FTS_INDEX_OPTIONS
+            + ")");
+    try {
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
+      LanceDistributedFtsScan probe = scanOf(table);
+      InputPartition[] segments = probe.planInputPartitions();
+      assertTrue(segments.length > 1, "the fixture must contain multiple actual FTS segments");
+      for (InputPartition segment : segments) {
+        List<Row> ties = readPartitions(probe, new InputPartition[] {segment}, 3);
+        assertEquals(3, ties.size(), "each segment must have more than k=2 tied hits");
+        assertEquals(1, ties.stream().map(row -> row.getFloat(1)).distinct().count());
+      }
+      String all =
+          "SELECT id, `_rowid`, `_score` FROM "
+              + table
+              + " WHERE lance_match(body, 'alpha beta') ORDER BY `_score` DESC, `_rowid` ASC";
+      List<Row> expected = spark.sql(all).collectAsList().subList(0, 2);
+      String bounded = all + " LIMIT 2";
+      assertTrue(explain(bounded).contains("LanceDistributedFtsScan"), explain(bounded));
+      assertEquals(expected, spark.sql(bounded).collectAsList());
+      for (String unsupported :
+          new String[] {all.replace("`_rowid` ASC", "`_rowid` DESC"), all + ", id ASC"}) {
+        String limited = unsupported + " LIMIT 2";
+        assertFalse(explain(limited).contains("LanceDistributedFtsScan"), explain(limited));
+        assertEquals(
+            spark.sql(unsupported).collectAsList().subList(0, 2),
+            spark.sql(limited).collectAsList());
+      }
+    } finally {
+      spark.conf().set(DEFERRAL_MODE_CONF, "off");
+      spark.conf().unset(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF);
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
+  @Test
   void distributedFtsMatchesTheNamespacePath() {
     String table = "dist_fts";
     spark.sql("CREATE TABLE " + table + " (id INT, body STRING) USING lance");

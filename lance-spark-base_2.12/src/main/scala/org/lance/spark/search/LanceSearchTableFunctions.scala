@@ -16,9 +16,9 @@ package org.lance.spark.search
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{CatalystCompat, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedStar}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, CreateArray, Descending, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, IsNotNull, IsNull, LessThan, LessThanOrEqual, Literal, NamedExpression, Not, Or, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateArray, Descending, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, IsNotNull, IsNull, LessThan, LessThanOrEqual, Literal, NamedExpression, Not, Or, SortOrder}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project, Union}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, DataTypes, MapType, StructField, StructType}
@@ -460,6 +460,17 @@ object LanceSearchTableFunctions {
 
     val resolved = resolveLanceTable(tableName, version)
     Utils.validateFullTextSearchSchema(resolved.table.schema())
+    val readOptions = resolved.table.readOptions()
+    val movingRef = readOptions.getRef != null && readOptions.getRef.isBranchOrTag
+    val pinnedOptions = if (movingRef) readOptions
+    else {
+      val opened = Utils.openDatasetBuilder(readOptions)
+        .initialStorageOptions(resolved.table.getInitialStorageOptions).build()
+      try readOptions.withRef(Utils.pinOpenedRef(opened, readOptions.getRef))
+      finally opened.close()
+    }
+    val pinnedVersion = if (movingRef) version
+    else Some(pinnedOptions.getRef.getVersionNumber.get)
     val vectorSchemaColumns =
       hybridSideOutputColumns(resolved.table.schema(), outputColumns, DistanceMetricColumn)
     val ftsSchemaColumns =
@@ -486,13 +497,17 @@ object LanceSearchTableFunctions {
       .tableId(resolved.table.readOptions().getTableId)
       .namespaceImpl(resolved.table.getNamespaceImpl)
       .namespaceProperties(resolved.table.getNamespaceProperties)
+      .readOptions(pinnedOptions)
+      .initialStorageOptions(resolved.table.getInitialStorageOptions)
       .outputColumns(vectorRequestColumns.asJava)
       .vector(queryVector.asJava)
       .topK(candidateK)
       .vectorColumn(optionalString(parsed, "vector_column").orNull)
+      .indexName(optionalString(parsed, "index").orElse(
+        optionalString(parsed, "index_name")).orNull)
       .distanceType(optionalString(parsed, "distance_type").orNull)
       .filter(filter)
-      .version(version.orNull)
+      .version(pinnedVersion.orNull)
       .withRowId(java.lang.Boolean.TRUE)
       .nprobes(optionalInt(parsed, "nprobes").orNull)
       .ef(optionalInt(parsed, "ef").orNull)
@@ -509,19 +524,174 @@ object LanceSearchTableFunctions {
       .tableId(resolved.table.readOptions().getTableId)
       .namespaceImpl(resolved.table.getNamespaceImpl)
       .namespaceProperties(resolved.table.getNamespaceProperties)
+      .readOptions(pinnedOptions)
+      .initialStorageOptions(resolved.table.getInitialStorageOptions)
       .outputColumns(ftsRequestColumns.asJava)
       .textQuery(queryText)
       .searchColumns(optionalStringArray(parsed, SearchColumnsArg).getOrElse(Seq.empty).asJava)
       .topK(candidateK)
       .filter(filter)
       .prefilter(optionalBoolean(parsed, "prefilter").orNull)
-      .version(version.orNull)
+      .version(pinnedVersion.orNull)
       .withRowId(java.lang.Boolean.TRUE)
       .build()
 
     val hybridQuery =
       new LanceHybridSearchQuery(vectorQuery, ftsQuery, vectorSchema, ftsSchema, k, offset, rrfK)
-    hybridRelation("HYBRID_SEARCH", schema, hybridQuery, resolved)
+    distributedHybridRelation(schema, hybridQuery, resolved) match {
+      case Right(plan) => plan
+      case Left(reason) =>
+        if (movingRef) {
+          throw new IllegalArgumentException(
+            "HYBRID_SEARCH cannot read a branch or tag through namespace fallback: " +
+              "the namespace queryTable API cannot preserve the selected reference. " + reason)
+        }
+        if (vectorQuery.getIndexName != null) {
+          throw new IllegalArgumentException(
+            s"HYBRID_SEARCH index => '${vectorQuery.getIndexName}' cannot fall back: $reason. " +
+              "The namespace queryTable API cannot choose a named vector index.")
+        }
+        logger.warn(s"HYBRID_SEARCH uses namespace fallback: $reason")
+        hybridRelation("HYBRID_SEARCH", schema, hybridQuery.withFallbackReason(reason), resolved)
+    }
+  }
+
+  /** Resolve one snapshot before either side can plan a segment or the fetch can reopen it. */
+  private def distributedHybridRelation(
+      schema: StructType,
+      query: LanceHybridSearchQuery,
+      resolved: ResolvedLanceTable): Either[String, LogicalPlan] = {
+    val vector = query.getVectorQuery
+    val fts = query.getFullTextQuery
+    val columns = fts.getSearchColumns.asScala.toSeq
+    val ref = vector.getReadOptions.getRef
+    val fullSchema = if (schema.fields.exists(_.name == RowIdColumn)) schema
+    else schema.add(StructField(RowIdColumn, DataTypes.LongType, nullable = false))
+    val payload =
+      fullSchema.fields.filterNot(f => isHybridMetricColumn(f.name) || f.name == RowIdColumn)
+    if (!distributedSearchEnabled) return Left("spark.sql.lance.search.distributed.enabled=false")
+    if (!DistributedFtsSettings.enabled())
+      return Left(s"${DistributedFtsSettings.ENABLED_CONF}=false")
+    if (columns.size != 1) return Left("distributed hybrid search needs exactly one search column")
+    if (Option(vector.getFilter).exists(_.nonEmpty))
+      return Left("filter is not supported by distributed hybrid search")
+    if (ref != null && ref.isBranchOrTag)
+      return Left("branch or tag reads are not supported by distributed hybrid search")
+    distributedFallbackReason(vector, resolved.table.schema()) match {
+      case Some(reason) => return Left(reason)
+      case None =>
+    }
+    if (payload.exists(f => !isDeferrablePayload(f)))
+      return Left("the requested nested payload cannot be fetched by row id")
+
+    val carryPayload = payload.forall(f => isNarrowHybridPayload(f)) &&
+      LancePayloadDeferral.estimatedPayloadWidth(fullSchema, payload.map(_.name).toSeq) <= 64L
+    val carriedFields = if (carryPayload) payload else Array.empty[StructField]
+    val dataset = Utils.openDatasetBuilder(vector.getReadOptions)
+      .initialStorageOptions(resolved.table.getInitialStorageOptions).build()
+    val coverage =
+      try {
+        LanceDistributedFtsScan.coverage(dataset, vector.getReadOptions, columns.head)
+      } finally dataset.close()
+    if (coverage.unavailableReason().isPresent) return Left(coverage.unavailableReason().get())
+    val pinned = coverage.readOptions()
+    val versionPin = new LanceSearchVersionPin()
+    versionPin.record(pinned)
+    val scanQuery = vector.toBuilder
+      .readOptions(pinned)
+      .initialStorageOptions(resolved.table.getInitialStorageOptions)
+      .version(pinned.getRef.getVersionNumber.get)
+      .outputColumns((Seq(RowIdColumn) ++ carriedFields.map(_.name)).asJava)
+      .withRowId(true).build()
+    val vectorSchema = StructType(Seq(
+      StructField(RowIdColumn, DataTypes.LongType, nullable = false),
+      StructField(DistanceMetricColumn, DataTypes.FloatType, nullable = true)) ++ carriedFields)
+    val textSchema = StructType(Seq(
+      StructField(RowIdColumn, DataTypes.LongType, nullable = false),
+      StructField(FtsScoreColumn, DataTypes.FloatType, nullable = true)) ++ carriedFields)
+    // Resolve the named index/column/metric before either side submits a search task. The same
+    // scan, including its cached partitions, is used by Spark; discovery is not repeated here.
+    val vectorScan = new LanceDistributedSearchScan(vectorSchema, scanQuery, null)
+    vectorScan.planInputPartitions()
+    val vectorRelation = DataSourceV2Relation.create(
+      new LanceHybridCandidateTable("HYBRID_SEARCH_VECTOR", vectorScan),
+      Some(resolved.catalog),
+      Some(resolved.identifier),
+      CaseInsensitiveStringMap.empty())
+    val textScan = new LanceDistributedFtsScan(
+      textSchema,
+      pinned,
+      resolved.table.getInitialStorageOptions,
+      FullTextQuery.`match`(fts.getTextQuery, columns.head).asInstanceOf[FullTextQuery.MatchQuery],
+      vector.getK)
+    val textRelation = DataSourceV2Relation.create(
+      new LanceHybridCandidateTable("HYBRID_SEARCH_FTS", textScan),
+      Some(resolved.catalog),
+      Some(resolved.identifier),
+      CaseInsensitiveStringMap.empty())
+    def tagged(plan: LogicalPlan, side: Int, metric: String): LogicalPlan = Project(
+      Seq(
+        Alias(Literal(side), "_hybrid_side")(),
+        Alias(columnOf(plan, RowIdColumn), "_hybrid_rowid")(),
+        Alias(columnOf(plan, metric), "_hybrid_metric")()) ++ carriedFields.zipWithIndex.map {
+        case (field, index) => Alias(columnOf(plan, field.name), s"_hybrid_payload_$index")()
+      },
+      plan)
+    val candidates = Union(Seq(
+      tagged(vectorRelation, 0, DistanceMetricColumn),
+      tagged(textRelation, 1, FtsScoreColumn)))
+    val rankingSchema = StructType(fullSchema.fields.filter(f =>
+      isHybridMetricColumn(f.name) || f.name == RowIdColumn || carryPayload))
+    val resultColumns = rankingSchema.fields.map(f =>
+      AttributeReference(f.name, f.dataType, f.nullable)()).toSeq
+    val winners = LanceHybridRrfPlan(
+      candidates,
+      vector.getK,
+      query.getK,
+      query.getOffset,
+      query.getRrfK,
+      candidates.output(0),
+      candidates.output(1),
+      candidates.output(2),
+      candidates.output.drop(3),
+      resultColumns)
+    val ranked = if (payload.isEmpty || carryPayload) winners
+    else {
+      val width = LancePayloadDeferral.estimatedPayloadWidth(fullSchema, payload.map(_.name).toSeq)
+      val settings = LancePayloadDeferral.Settings(
+        math.max(
+          1,
+          SparkSession.active.conf.get(
+            LancePayloadDeferral.ChunkRowsConf,
+            LancePayloadDeferral.DefaultChunkRows.toString).toInt),
+        LancePayloadDeferral.fetchTaskCap(SparkSession.active),
+        width,
+        width * query.getK.toLong)
+      fetchPayload(
+        winners,
+        fullSchema,
+        payload.map(_.name).toSeq,
+        rankingSchema.fieldNames.toSeq,
+        HybridScoreColumn,
+        isBatch = false,
+        new LanceFetchPayloadSource(
+          pinned,
+          resolved.table.getInitialStorageOptions,
+          resolved.table.getNamespaceImpl,
+          resolved.table.getNamespaceProperties,
+          DatasetLeaseSettings.fromActiveSession),
+        settings,
+        rangeGrouping = true,
+        versionPin)
+    }
+    Right(Project(schema.fields.map(f => columnOf(ranked, f.name)).toSeq, ranked))
+  }
+
+  private def isNarrowHybridPayload(field: StructField): Boolean = field.dataType match {
+    case DataTypes.BooleanType | DataTypes.ByteType | DataTypes.ShortType |
+        DataTypes.IntegerType | DataTypes.LongType | DataTypes.FloatType | DataTypes.DoubleType |
+        DataTypes.DateType | DataTypes.TimestampType => true
+    case _ => false
   }
 
   private def relation(
@@ -1144,6 +1314,8 @@ object LanceSearchTableFunctions {
         QueryArg,
         SearchQueryArg,
         SearchColumnsArg,
+        "index",
+        "index_name",
         "offset",
         "candidates",
         "num_candidates",

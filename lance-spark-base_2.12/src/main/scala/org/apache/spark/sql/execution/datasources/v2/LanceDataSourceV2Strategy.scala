@@ -19,6 +19,7 @@ import org.apache.spark.sql.catalyst.expressions.PredicateHelper
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
+import org.lance.spark.search.{LanceHybridRrfExec, LanceHybridRrfPlan}
 
 import java.util.Locale
 
@@ -104,6 +105,19 @@ case class LanceDataSourceV2Strategy(session: SparkSession) extends SparkStrateg
 
     case SetUnenforcedPrimaryKey(ResolvedIdentifier(catalog, ident), columns) =>
       SetUnenforcedPrimaryKeyExec(asTableCatalog(catalog), ident, columns) :: Nil
+
+    case hybrid: LanceHybridRrfPlan =>
+      LanceHybridRrfExec(
+        planLater(hybrid.child),
+        hybrid.candidates,
+        hybrid.k,
+        hybrid.offset,
+        hybrid.rrfK,
+        hybrid.side,
+        hybrid.rowId,
+        hybrid.metric,
+        hybrid.payload,
+        hybrid.columns) :: Nil
 
     case topK: org.lance.spark.search.LanceBatchTopK =>
       LanceBatchTopKExec(planLater(topK.child), topK.k, topK.partitionBy, topK.orderBy) :: Nil

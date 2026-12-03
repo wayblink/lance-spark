@@ -16,6 +16,7 @@ package org.lance.spark.write;
 import org.lance.Transaction;
 import org.lance.Version;
 import org.lance.spark.LanceDataSource;
+import org.lance.spark.LanceDataset;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSpark;
 import org.lance.spark.LanceSparkReadOptions;
@@ -37,6 +38,8 @@ import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.api.java.UDF1;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
@@ -113,6 +116,33 @@ public abstract class BaseSparkConnectorWriteTest {
 
     testData = spark.createDataFrame(data, schema);
     testData.createOrReplaceTempView("tmp_view");
+  }
+
+  @Test
+  public void canonicalWriteOptionOverridesLegacyCatalogDefault() throws Exception {
+    String catalog = "case_write_options";
+    spark.conf().set("spark.sql.catalog." + catalog, "org.lance.spark.LanceNamespaceSparkCatalog");
+    spark.conf().set("spark.sql.catalog." + catalog + ".impl", "dir");
+    spark.conf().set("spark.sql.catalog." + catalog + ".root", dbPath.resolve(catalog).toString());
+    spark.conf().set("spark.sql.catalog." + catalog + ".single_level_ns", "true");
+    spark.conf().set("spark.sql.catalog." + catalog + ".max_row_per_file", "100");
+    String table = catalog + ".default.probe";
+    spark.sql("CREATE TABLE " + table + " (id INT) USING lance");
+    spark
+        .range(0, 5)
+        .selectExpr("CAST(id AS INT) AS id")
+        .coalesce(1)
+        .writeTo(table)
+        .option("MAX_ROWS_PER_FILE", "2")
+        .append();
+    var sparkCatalog = (TableCatalog) spark.sessionState().catalogManager().catalog(catalog);
+    var lanceTable =
+        (LanceDataset) sparkCatalog.loadTable(Identifier.of(new String[] {"default"}, "probe"));
+    try (var dataset = Utils.openDatasetBuilder(lanceTable.readOptions()).build()) {
+      assertEquals(
+          3, dataset.getFragments().size(), "the per-write alias must override 100 rows/file");
+      assertEquals(5L, dataset.countRows());
+    }
   }
 
   @AfterAll

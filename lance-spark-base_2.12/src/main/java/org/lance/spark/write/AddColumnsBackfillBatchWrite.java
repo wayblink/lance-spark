@@ -19,18 +19,20 @@ import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.Transaction;
 import org.lance.fragment.FragmentMergeResult;
-import org.lance.namespace.LanceNamespace;
 import org.lance.operation.Merge;
 import org.lance.spark.LanceDataset;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
+import org.lance.spark.internal.ExecutorNamespace;
 import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.WriteChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.write.BatchWrite;
@@ -39,6 +41,7 @@ import org.apache.spark.sql.connector.write.DataWriterFactory;
 import org.apache.spark.sql.connector.write.PhysicalWriteInfo;
 import org.apache.spark.sql.connector.write.WriterCommitMessage;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.util.LanceArrowUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -122,11 +125,6 @@ public class AddColumnsBackfillBatchWrite implements BatchWrite {
             .flatMap(List::stream)
             .collect(Collectors.toList());
 
-    if (fragments.isEmpty()) {
-      logger.info("No merged fragments to commit.");
-      return;
-    }
-
     // Commit the schema Lance merged as it is. Converting it to Spark types and back would turn
     // the table's unsigned integer columns into signed ones, which the commit rejects.
     Schema arrowSchema =
@@ -136,10 +134,6 @@ public class AddColumnsBackfillBatchWrite implements BatchWrite {
             .filter(Objects::nonNull)
             .findFirst()
             .orElse(null);
-
-    if (arrowSchema == null) {
-      throw new RuntimeException("No merged schema found in commit messages.");
-    }
 
     // Some fragments may not be merged in spark task. But Lance's merge operation should only add
     // columns, not reduce fragments.
@@ -155,7 +149,25 @@ public class AddColumnsBackfillBatchWrite implements BatchWrite {
             .get();
 
     // Get existing fragments
-    try (Dataset dataset = Utils.openDatasetBuilder(writeOptions).build()) {
+    try (ExecutorNamespace commitNamespace =
+            ExecutorNamespace.connect(
+                managedVersioning ? namespaceImpl : null, namespaceProperties);
+        Dataset dataset = Utils.openDatasetBuilder(writeOptions).build()) {
+      if (arrowSchema == null) {
+        List<Field> fields = new ArrayList<>(dataset.getSchema().getFields());
+        Schema sourceSchema = LanceArrowUtils.toArrowSchema(schema, "UTC", false);
+        sourceSchema.getFields().stream()
+            .filter(field -> newColumns.contains(field.getName()))
+            .map(
+                field ->
+                    new Field(
+                        field.getName(),
+                        new FieldType(
+                            true, field.getType(), field.getDictionary(), field.getMetadata()),
+                        field.getChildren()))
+            .forEach(fields::add);
+        arrowSchema = new Schema(fields, dataset.getSchema().getCustomMetadata());
+      }
       dataset.getFragments().stream()
           .filter(f -> !mergedFragmentIds.contains(f.getId()))
           .map(Fragment::metadata)
@@ -173,10 +185,8 @@ public class AddColumnsBackfillBatchWrite implements BatchWrite {
         commitBuilder.storageFormat(explicitFileFormatVersion);
       }
       if (managedVersioning) {
-        LanceNamespace namespace =
-            LanceRuntime.getOrCreateNamespace(namespaceImpl, namespaceProperties);
         commitBuilder
-            .namespaceClient(namespace)
+            .namespaceClient(commitNamespace.getNamespace())
             .tableId(tableId)
             .namespaceClientManagedVersioning(true);
       }

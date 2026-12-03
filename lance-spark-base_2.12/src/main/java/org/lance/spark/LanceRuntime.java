@@ -55,7 +55,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * <pre>{@code
  * BufferAllocator allocator = LanceRuntime.allocator();
  * Session session = LanceRuntime.session();
- * LanceNamespace ns = LanceRuntime.createNamespace(impl, properties);
+ * LanceNamespace ns = LanceRuntime.getOrCreateNamespace(impl, properties);
  * }</pre>
  */
 public final class LanceRuntime {
@@ -603,7 +603,11 @@ public final class LanceRuntime {
   }
 
   /**
-   * Creates a namespace connection.
+   * Creates a new namespace connection on every call; this method does not cache clients.
+   *
+   * <p>The caller owns the connection and must close it if it implements {@link AutoCloseable},
+   * after all datasets and writers using it have closed. Task and commit code should use an
+   * explicit namespace owner rather than closing a catalog's shared connection.
    *
    * @param namespaceImpl the namespace implementation type
    * @param namespaceProperties the namespace connection properties (can be null)

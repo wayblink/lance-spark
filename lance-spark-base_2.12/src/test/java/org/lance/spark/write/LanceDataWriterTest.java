@@ -14,6 +14,9 @@
 package org.lance.spark.write;
 
 import org.lance.FragmentMetadata;
+import org.lance.namespace.LanceNamespace;
+import org.lance.namespace.model.DescribeTableRequest;
+import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.LanceSparkWriteOptions;
 
@@ -25,6 +28,7 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
+import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.LanceArrowUtils;
 import org.junit.jupiter.api.Test;
@@ -35,7 +39,9 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -74,6 +80,79 @@ public class LanceDataWriterTest {
       List<FragmentMetadata> fragments = commitMessage.getFragments();
       assertEquals(1, fragments.size());
       assertEquals(rows, fragments.get(0).getPhysicalRows());
+    }
+  }
+
+  @Test
+  public void testExecutorFragmentWriteUsesAndClosesNamespace() throws Exception {
+    RecordingWriteNamespace.initialized.set(0);
+    RecordingWriteNamespace.closed.set(0);
+    RecordingWriteNamespace.described.set(0);
+    String uri = tempDir.resolve("namespace-write.lance").toString();
+    LanceSparkWriteOptions options = LanceSparkWriteOptions.from(uri);
+    StructType schema = new StructType().add("id", DataTypes.IntegerType);
+    LanceDataWriter.WriterFactory factory =
+        new LanceDataWriter.WriterFactory(
+            schema,
+            options,
+            Collections.emptyMap(),
+            RecordingWriteNamespace.class.getName(),
+            Collections.singletonMap("location", uri),
+            Collections.singletonList("table"));
+    try (LanceDataWriter writer = (LanceDataWriter) factory.createWriter(0, 0)) {
+      writer.write(new GenericInternalRow(new Object[] {7}));
+      LanceBatchWrite.TaskCommit result = (LanceBatchWrite.TaskCommit) writer.commit();
+      assertEquals(1, result.getFragments().get(0).getPhysicalRows());
+    }
+    assertEquals(1, RecordingWriteNamespace.initialized.get());
+    assertEquals(1, RecordingWriteNamespace.closed.get());
+  }
+
+  @Test
+  public void testFragmentWriteSkipsCatalogOnlyNamespace() throws Exception {
+    String uri = tempDir.resolve("catalog-only-write.lance").toString();
+    StructType schema = new StructType().add("id", DataTypes.IntegerType);
+    LanceDataWriter.WriterFactory factory =
+        new LanceDataWriter.WriterFactory(
+            schema,
+            LanceSparkWriteOptions.from(uri),
+            Collections.emptyMap(),
+            "glue",
+            Collections.emptyMap(),
+            Collections.singletonList("table"));
+    try (LanceDataWriter writer = (LanceDataWriter) factory.createWriter(0, 0)) {
+      writer.write(new GenericInternalRow(new Object[] {7}));
+      LanceBatchWrite.TaskCommit result = (LanceBatchWrite.TaskCommit) writer.commit();
+      assertEquals(1, result.getFragments().get(0).getPhysicalRows());
+    }
+  }
+
+  public static class RecordingWriteNamespace implements LanceNamespace, AutoCloseable {
+    static final AtomicInteger initialized = new AtomicInteger();
+    static final AtomicInteger closed = new AtomicInteger();
+    static final AtomicInteger described = new AtomicInteger();
+    private String location;
+
+    @Override
+    public void initialize(Map<String, String> properties, BufferAllocator allocator) {
+      initialized.incrementAndGet();
+      location = properties.get("location");
+    }
+
+    @Override
+    public String namespaceId() {
+      return "recording-write";
+    }
+
+    @Override
+    public DescribeTableResponse describeTable(DescribeTableRequest request) {
+      described.incrementAndGet();
+      return new DescribeTableResponse().location(location);
+    }
+
+    @Override
+    public void close() {
+      closed.incrementAndGet();
     }
   }
 

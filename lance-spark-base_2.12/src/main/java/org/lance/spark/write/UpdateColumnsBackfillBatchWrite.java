@@ -19,12 +19,12 @@ import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.Transaction;
 import org.lance.fragment.FragmentUpdateResult;
-import org.lance.namespace.LanceNamespace;
 import org.lance.operation.Update;
 import org.lance.spark.LanceDataset;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
+import org.lance.spark.internal.ExecutorNamespace;
 import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
@@ -150,7 +150,10 @@ public class UpdateColumnsBackfillBatchWrite implements BatchWrite {
     Set<Integer> updatedFragmentIds =
         updatedFragments.stream().map(FragmentMetadata::getId).collect(Collectors.toSet());
 
-    try (Dataset dataset = Utils.openDatasetBuilder(writeOptions).build()) {
+    try (ExecutorNamespace commitNamespace =
+            ExecutorNamespace.connect(
+                managedVersioning ? namespaceImpl : null, namespaceProperties);
+        Dataset dataset = Utils.openDatasetBuilder(writeOptions).build()) {
       // Add unmodified fragments back
       dataset.getFragments().stream()
           .filter(f -> !updatedFragmentIds.contains(f.getId()))
@@ -182,10 +185,8 @@ public class UpdateColumnsBackfillBatchWrite implements BatchWrite {
         commitBuilder.storageFormat(explicitFileFormatVersion);
       }
       if (managedVersioning) {
-        LanceNamespace namespace =
-            LanceRuntime.getOrCreateNamespace(namespaceImpl, namespaceProperties);
         commitBuilder
-            .namespaceClient(namespace)
+            .namespaceClient(commitNamespace.getNamespace())
             .tableId(tableId)
             .namespaceClientManagedVersioning(true);
       }

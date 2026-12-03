@@ -19,13 +19,13 @@ import org.lance.FragmentMetadata;
 import org.lance.Transaction;
 import org.lance.WriteParams;
 import org.lance.memwal.ShardingSpec;
-import org.lance.namespace.LanceNamespace;
 import org.lance.operation.Append;
 import org.lance.operation.Operation;
 import org.lance.operation.Overwrite;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
+import org.lance.spark.internal.ExecutorNamespace;
 import org.lance.spark.utils.BlobSourceContext;
 import org.lance.spark.utils.Utils;
 
@@ -207,7 +207,10 @@ public class LanceBatchWrite implements BatchWrite {
                   "ref must be set (resolved in LanceBatchWrite constructor)")
               .getVersionNumber()
               .get();
-      try (Dataset ds = Utils.openDatasetBuilder(writeOptions).build()) {
+      try (ExecutorNamespace commitNamespace =
+              ExecutorNamespace.connect(
+                  managedVersioning ? namespaceImpl : null, namespaceProperties);
+          Dataset ds = Utils.openDatasetBuilder(writeOptions).build()) {
         Operation operation;
         if (isOverwrite()) {
           operation = Overwrite.builder().fragments(fragments).schema(arrowSchema).build();
@@ -231,10 +234,8 @@ public class LanceBatchWrite implements BatchWrite {
           commitBuilder.useStableRowIds(enableStableRowIds);
         }
         if (managedVersioning) {
-          LanceNamespace namespace =
-              LanceRuntime.getOrCreateNamespace(namespaceImpl, namespaceProperties);
           commitBuilder
-              .namespaceClient(namespace)
+              .namespaceClient(commitNamespace.getNamespace())
               .tableId(tableId)
               .namespaceClientManagedVersioning(true);
         }

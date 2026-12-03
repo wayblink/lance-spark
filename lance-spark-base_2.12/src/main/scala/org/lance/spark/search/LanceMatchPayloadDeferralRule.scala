@@ -23,7 +23,7 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.lance.ipc.FullTextQuery
-import org.lance.spark.{LanceConstant, LanceDataset, LanceSparkReadOptions}
+import org.lance.spark.{LanceConstant, LanceDataset, LanceSparkReadOptions, TypedOptions}
 import org.lance.spark.internal.DatasetLeaseSettings
 import org.lance.spark.utils.FullTextQueryUtils
 
@@ -114,9 +114,11 @@ class LanceMatchPayloadDeferralRule extends Rule[LogicalPlan] {
     // Check coverage before narrowing the relation. A fallback scan cannot publish the snapshot
     // the fetch needs. Pin a successful check onto the relation too: an append between this rule
     // and scan planning must not invalidate the coverage decision.
-    val query = FullTextQueryUtils.stringToFullTextQuery(
-      relation.options.get(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY))
-      .asInstanceOf[FullTextQuery.MatchQuery]
+    val query = fullTextQueryOption(relation) match {
+      case Some(json) =>
+        FullTextQueryUtils.stringToFullTextQuery(json).asInstanceOf[FullTextQuery.MatchQuery]
+      case None => return None
+    }
     val coverage = relation.getTagValue(coverageTag).getOrElse {
       val checked = LanceDistributedFtsScan.coverage(
         dataset.readOptions(),
@@ -256,6 +258,16 @@ class LanceMatchPayloadDeferralRule extends Rule[LogicalPlan] {
   }
 
   /**
+   * The full-text query a relation carries, reading the typed option through its canonical key so
+   * every accepted spelling ({@code fullTextQuery}, {@code full_text_query}, any case) resolves the
+   * same way the scan's own {@link LanceSparkReadOptions} does.
+   */
+  private def fullTextQueryOption(relation: DataSourceV2Relation): Option[String] =
+    Option(
+      new CaseInsensitiveStringMap(TypedOptions.lookup(relation.options.asCaseSensitiveMap()))
+        .get(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY))
+
+  /**
    * Whether this scan runs the segment-parallel full-text search, from what the plan and the read
    * options say: one simple match on one column, pushed from a WHERE clause, with no fuzziness
    * (the driver computes the corpus statistics from the query text), top-k pushdown enabled, and
@@ -278,7 +290,7 @@ class LanceMatchPayloadDeferralRule extends Rule[LogicalPlan] {
     if (ref != null && ref.isBranchOrTag) {
       return false
     }
-    Option(relation.options.get(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY))
+    fullTextQueryOption(relation)
       .flatMap(json => Option(FullTextQueryUtils.stringToFullTextQuery(json))) match {
       case Some(matchQuery: FullTextQuery.MatchQuery) =>
         val column = matchQuery.getColumn

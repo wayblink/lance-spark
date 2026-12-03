@@ -14,6 +14,7 @@
 package org.lance.spark;
 
 import org.lance.ipc.FullTextQuery;
+import org.lance.spark.utils.FullTextQueryUtils;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -30,6 +31,69 @@ import java.util.Map;
 import java.util.Optional;
 
 public class LanceSparkReadOptionsSerializationTest {
+
+  @Test
+  public void testTypedReadOptionsIgnoreCaseAndPreserveStorageKeys() {
+    Map<String, String> input = new HashMap<>();
+    input.put("PATH", "s3://bucket/path");
+    input.put("BATCH_SIZE", "31");
+    input.put("PUSHDOWNFILTERS", "false");
+    input.put("PUSH_DOWN_FUNCTION_PREDICATES", "false");
+    input.put("TOP_N_PUSH_DOWN", "false");
+    input.put(
+        "FULL_TEXT_QUERY",
+        FullTextQueryUtils.fullTextQueryToString(FullTextQuery.match("term", "body")));
+    input.put("CustomStorageKey", "KeepCase");
+    LanceSparkReadOptions options = LanceSparkReadOptions.from(input);
+    Assertions.assertEquals(31, options.getBatchSize());
+    Assertions.assertFalse(options.isPushDownFilters());
+    Assertions.assertFalse(options.isPushDownFunctionPredicates());
+    Assertions.assertFalse(options.isTopNPushDown());
+    Assertions.assertNotNull(options.getFullTextQuery());
+    Assertions.assertEquals(input, options.getStorageOptions());
+  }
+
+  @Test
+  public void testReadAliasesOverrideCatalogDefaultsInEitherBuilderOrder() {
+    Map<String, String> defaults = new HashMap<>();
+    defaults.put("pushDownFilters", "false");
+    defaults.put("batch_size", "13");
+    Map<String, String> input = new HashMap<>();
+    input.put("PUSH_DOWN_FILTERS", "true");
+    input.put("BATCH_SIZE", "31");
+    LanceSparkCatalogConfig config =
+        LanceSparkCatalogConfig.builder().storageOptions(defaults).build();
+    for (boolean catalogFirst : Arrays.asList(true, false)) {
+      LanceSparkReadOptions.Builder builder =
+          LanceSparkReadOptions.builder().datasetUri("s3://bucket/path");
+      if (catalogFirst) {
+        builder.withCatalogDefaults(config).fromOptions(input);
+      } else {
+        builder.fromOptions(input).withCatalogDefaults(config);
+      }
+      Assertions.assertTrue(builder.build().isPushDownFilters());
+      Assertions.assertEquals(31, builder.build().getBatchSize());
+    }
+  }
+
+  @Test
+  public void testConflictingReadAliasesAreRejected() {
+    Map<String, String> input = new HashMap<>();
+    input.put("pushDownFilters", "false");
+    input.put("PUSH_DOWN_FILTERS", "true");
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () -> LanceSparkReadOptions.from(input, "s3://bucket/path"));
+  }
+
+  @Test
+  public void testUppercaseNearestStillFailsFast() {
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            LanceSparkReadOptions.from(
+                Collections.singletonMap("NEAREST", "{}"), "s3://bucket/path"));
+  }
 
   @Test
   public void testFullTextQuerySerializationRoundTrip() throws IOException, ClassNotFoundException {

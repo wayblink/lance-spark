@@ -19,6 +19,10 @@ import org.lance.FragmentMetadata;
 import org.lance.WriteParams;
 import org.lance.WriteParams.WriteMode;
 import org.lance.fragment.DataFile;
+import org.lance.namespace.DirectoryNamespace;
+import org.lance.namespace.LanceNamespace;
+import org.lance.namespace.model.DescribeTableRequest;
+import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.schema.LanceField;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
@@ -58,6 +62,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -69,6 +74,145 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class LanceBatchWriteTest {
   @TempDir static Path tempDir;
+
+  public static class RecordingManagedNamespace implements LanceNamespace, AutoCloseable {
+    static final AtomicInteger initialized = new AtomicInteger();
+    static final AtomicInteger closed = new AtomicInteger();
+    private String location;
+
+    @Override
+    public void initialize(Map<String, String> properties, BufferAllocator allocator) {
+      initialized.incrementAndGet();
+      location = properties.get("location");
+    }
+
+    @Override
+    public String namespaceId() {
+      return "recording-managed";
+    }
+
+    @Override
+    public DescribeTableResponse describeTable(DescribeTableRequest request) {
+      return new DescribeTableResponse().location(location);
+    }
+
+    @Override
+    public void close() {
+      closed.incrementAndGet();
+    }
+  }
+
+  /** A real directory namespace that counts clients, so a successful commit is observable. */
+  public static class RecordingManagedDirectoryNamespace extends DirectoryNamespace {
+    static final AtomicInteger initialized = new AtomicInteger();
+    static final AtomicInteger closed = new AtomicInteger();
+
+    @Override
+    public void initialize(Map<String, String> properties, BufferAllocator allocator) {
+      initialized.incrementAndGet();
+      super.initialize(properties, allocator);
+    }
+
+    @Override
+    public void close() {
+      closed.incrementAndGet();
+      super.close();
+    }
+  }
+
+  @Test
+  public void testManagedCommitClosesTemporaryNamespaceOnFailure() throws Exception {
+    String uri = tempDir.resolve("managed-close.lance").toString();
+    StructType schema = new StructType().add("id", DataTypes.IntegerType);
+    LanceSparkWriteOptions options = LanceSparkWriteOptions.from(uri);
+    Dataset.write()
+        .allocator(LanceRuntime.allocator())
+        .uri(uri)
+        .schema(LanceArrowUtils.toArrowSchema(schema, "UTC", false))
+        .execute()
+        .close();
+    LanceDataWriter.WriterFactory factory =
+        new LanceDataWriter.WriterFactory(schema, options, null, null, null, null);
+    WriterCommitMessage message;
+    try (DataWriter<InternalRow> writer = factory.createWriter(0, 0)) {
+      writer.write(new GenericInternalRow(new Object[] {9}));
+      message = writer.commit();
+    }
+    RecordingManagedNamespace.initialized.set(0);
+    RecordingManagedNamespace.closed.set(0);
+    LanceBatchWrite write =
+        new LanceBatchWrite(
+            schema,
+            options,
+            false,
+            null,
+            RecordingManagedNamespace.class.getName(),
+            Collections.singletonMap("location", uri),
+            Collections.singletonList("table"),
+            true,
+            null);
+    // This namespace intentionally has no managed-version commit API. Failure must close it too.
+    assertThrows(Exception.class, () -> write.commit(new WriterCommitMessage[] {message}));
+    assertEquals(1, RecordingManagedNamespace.initialized.get());
+    assertEquals(1, RecordingManagedNamespace.closed.get());
+  }
+
+  @Test
+  public void testManagedCommitClosesTemporaryNamespaceOnSuccess() throws Exception {
+    Path root = tempDir.resolve("managed-success");
+    List<String> tableId = Collections.singletonList("managed-close-success");
+    Map<String, String> namespaceProperties = new HashMap<>();
+    namespaceProperties.put("root", root.toString());
+    namespaceProperties.put("table_version_tracking_enabled", "true");
+    StructType schema = new StructType().add("id", DataTypes.IntegerType);
+    String uri;
+    try (DirectoryNamespace namespace =
+            (DirectoryNamespace)
+                LanceNamespace.connect("dir", namespaceProperties, LanceRuntime.allocator());
+        Dataset dataset =
+            Dataset.write()
+                .allocator(LanceRuntime.allocator())
+                .namespaceClient(namespace)
+                .tableId(tableId)
+                .schema(LanceArrowUtils.toArrowSchema(schema, "UTC", false))
+                .mode(WriteParams.WriteMode.CREATE)
+                .execute()) {
+      uri = dataset.uri();
+      DescribeTableRequest request = new DescribeTableRequest();
+      tableId.forEach(request::addIdItem);
+      assertTrue(
+          Boolean.TRUE.equals(namespace.describeTable(request).getManagedVersioning()),
+          "the directory namespace must track table versions for this test");
+    }
+    LanceSparkWriteOptions options = LanceSparkWriteOptions.from(uri);
+    LanceDataWriter.WriterFactory factory =
+        new LanceDataWriter.WriterFactory(schema, options, null, null, null, null);
+    WriterCommitMessage message;
+    try (DataWriter<InternalRow> writer = factory.createWriter(0, 0)) {
+      writer.write(new GenericInternalRow(new Object[] {11}));
+      message = writer.commit();
+    }
+    RecordingManagedDirectoryNamespace.initialized.set(0);
+    RecordingManagedDirectoryNamespace.closed.set(0);
+    LanceBatchWrite write =
+        new LanceBatchWrite(
+            schema,
+            options,
+            false,
+            null,
+            RecordingManagedDirectoryNamespace.class.getName(),
+            namespaceProperties,
+            tableId,
+            true,
+            null);
+    write.commit(new WriterCommitMessage[] {message});
+    assertEquals(1, RecordingManagedDirectoryNamespace.initialized.get());
+    assertEquals(1, RecordingManagedDirectoryNamespace.closed.get());
+    try (Dataset dataset = Dataset.open().uri(uri).allocator(LanceRuntime.allocator()).build()) {
+      assertEquals(1, dataset.countRows());
+      assertEquals(2, dataset.version());
+    }
+  }
 
   /** An empty immediate-commit write is a noop: no new version and no rows. */
   @Test

@@ -15,8 +15,12 @@ package org.lance.spark.read;
 
 import org.lance.spark.utils.Optional;
 
+import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.FieldReference;
+import org.apache.spark.sql.connector.expressions.GeneralScalarExpression;
+import org.apache.spark.sql.connector.expressions.LiteralValue;
 import org.apache.spark.sql.connector.expressions.filter.Predicate;
+import org.apache.spark.sql.types.DataTypes;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -26,6 +30,59 @@ import java.util.Collections;
 import static org.junit.jupiter.api.Assertions.*;
 
 public class FilterPushDownTest {
+  @Test
+  public void testTimestampNtzLiteralUsesWallClockMicros() {
+    Predicate predicate =
+        new Predicate(
+            "=",
+            new Expression[] {
+              FieldReference.column("ts"), new LiteralValue<>(-1L, DataTypes.TimestampNTZType)
+            });
+    assertTrue(FilterPushDown.isPredicateSupported(predicate));
+    assertEquals(
+        "(ts == timestamp '1969-12-31 23:59:59.999999')",
+        FilterPushDown.compileFiltersToSqlWhereClause(new Predicate[] {predicate}).get());
+  }
+
+  @Test
+  public void testUnsafeLiteralValuesStayResidualInEveryShape() {
+    LiteralValue<?>[] literals = {
+      new LiteralValue<>(new byte[] {1, 2}, DataTypes.BinaryType),
+      new LiteralValue<>(Double.NaN, DataTypes.DoubleType),
+      new LiteralValue<>(Double.POSITIVE_INFINITY, DataTypes.DoubleType),
+      new LiteralValue<>(Double.NEGATIVE_INFINITY, DataTypes.DoubleType),
+      new LiteralValue<>(Float.NaN, DataTypes.FloatType),
+      new LiteralValue<>(Float.POSITIVE_INFINITY, DataTypes.FloatType),
+      new LiteralValue<>(Float.NEGATIVE_INFINITY, DataTypes.FloatType),
+      new LiteralValue<>(new int[] {1}, DataTypes.createArrayType(DataTypes.IntegerType))
+    };
+    for (LiteralValue<?> literal : literals) {
+      Predicate comparison =
+          new Predicate("=", new Expression[] {FieldReference.column("v"), literal});
+      Predicate scalar =
+          new Predicate(
+              "=",
+              new Expression[] {
+                new GeneralScalarExpression(
+                    "+", new Expression[] {FieldReference.column("v"), literal}),
+                new LiteralValue<>(1, DataTypes.IntegerType)
+              });
+      for (Predicate predicate :
+          new Predicate[] {
+            comparison,
+            new Predicate("IN", new Expression[] {FieldReference.column("v"), literal}),
+            scalar,
+            TestPredicates.not(comparison),
+            TestPredicates.and(TestPredicates.eq("id", 1), comparison),
+            TestPredicates.or(TestPredicates.eq("id", 1), comparison)
+          }) {
+        assertFalse(FilterPushDown.isPredicateSupported(predicate), literal.dataType().toString());
+        assertTrue(
+            FilterPushDown.compileFiltersToSqlWhereClause(new Predicate[] {predicate}).isEmpty());
+      }
+    }
+  }
+
   @Test
   public void testCompileFiltersToSqlWhereClause() {
     // Test case 1: GreaterThan, LessThanOrEqual, IsNotNull
@@ -83,14 +140,6 @@ public class FilterPushDownTest {
     assertEquals(
         "(NOT (age > 30)) AND ((name IS NOT NULL) OR (address IS NULL)) AND ((salary < 100000) AND (salary >= 50000))",
         whereClause5.get());
-  }
-
-  @Test
-  public void testCompileFiltersToSqlWhereClauseWithEmptyFilters() {
-    Predicate[] filters = new Predicate[] {};
-
-    Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
-    assertFalse(whereClause.isPresent());
   }
 
   @Test

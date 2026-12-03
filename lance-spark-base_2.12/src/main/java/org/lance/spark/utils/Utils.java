@@ -125,8 +125,8 @@ public class Utils {
    */
   public static class OpenDatasetBuilder {
     private final String uri;
-    private final LanceNamespace namespace;
-    private final List<String> tableId;
+    private LanceNamespace namespace;
+    private List<String> tableId;
     private final Map<String, String> storageOptions;
     private final String catalogName;
     private final String indexCacheBackend;
@@ -172,6 +172,13 @@ public class Utils {
     /** Sets initial storage options from {@code describeTable()}. */
     public OpenDatasetBuilder initialStorageOptions(Map<String, String> initialStorageOptions) {
       this.initialStorageOptions = initialStorageOptions;
+      return this;
+    }
+
+    /** Uses a client whose owner must outlive the returned dataset. */
+    public OpenDatasetBuilder namespaceClient(LanceNamespace client, List<String> tableId) {
+      this.namespace = client;
+      this.tableId = tableId;
       return this;
     }
 

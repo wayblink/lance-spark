@@ -277,6 +277,83 @@ class LeaseRegistryTest {
     assertEquals(2, closes.get());
   }
 
+  @Test
+  void releasingConcurrentEntriesRestoresTheCacheBound() {
+    AtomicInteger closes = new AtomicInteger();
+    LeaseRegistry<Resource> registry = new LeaseRegistry<>(1, 0, 0);
+    List<LeaseRegistry.Handle<Resource>> handles = new ArrayList<>();
+    try {
+      for (int i = 0; i < 3; i++) {
+        handles.add(registry.acquire(key("main@" + i), () -> new Resource(closes, "r")));
+      }
+      assertEquals(0, closes.get(), "in-use resources must remain open");
+      for (LeaseRegistry.Handle<Resource> handle : handles) {
+        handle.close();
+      }
+      assertEquals(1, registry.stats().cachedEntries());
+      assertEquals(2, closes.get());
+    } finally {
+      handles.forEach(LeaseRegistry.Handle::close);
+      registry.close();
+    }
+    assertEquals(3, closes.get(), "each opened resource must close exactly once");
+    assertEquals(closes.get(), registry.stats().closes());
+  }
+
+  @Test
+  void aCacheHitClosesOtherExpiredIdleEntries() throws Exception {
+    AtomicInteger idleCloses = new AtomicInteger();
+    AtomicInteger activeCloses = new AtomicInteger();
+    LeaseRegistry<Resource> registry = new LeaseRegistry<>(8, 0, 200);
+    registry.acquire(key("main@1"), () -> new Resource(idleCloses, "idle")).close();
+    LeaseRegistry.Handle<Resource> active =
+        registry.acquire(key("main@2"), () -> new Resource(activeCloses, "active"));
+    List<LeaseRegistry.Handle<Resource>> hits = new ArrayList<>();
+    try {
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      // Refresh the active entry while the other entry becomes idle. The acquire that removes
+      // the idle entry must still close it even when it returns a cache hit.
+      while (registry.size() == 2 && System.nanoTime() < deadline) {
+        LeaseRegistry.Handle<Resource> hit =
+            registry.acquire(key("main@2"), () -> new Resource(activeCloses, "private"));
+        hits.add(hit);
+        assertTrue(hit.reused());
+        Thread.sleep(5);
+      }
+      assertEquals(1, registry.size(), "the idle entry must have been evicted");
+      assertEquals(1, idleCloses.get(), "eviction must actually close the resource");
+      assertEquals(0, activeCloses.get(), "a consumer still holds the active resource");
+    } finally {
+      hits.forEach(LeaseRegistry.Handle::close);
+      active.close();
+      registry.close();
+    }
+    assertEquals(1, idleCloses.get());
+    assertEquals(1, activeCloses.get());
+    assertEquals(2, registry.stats().closes());
+  }
+
+  @Test
+  void loweringTheBoundAndClosingWaitForActiveConsumers() {
+    AtomicInteger closes = new AtomicInteger();
+    LeaseRegistry<Resource> registry = new LeaseRegistry<>(2, 0, 0);
+    LeaseRegistry.Handle<Resource> one =
+        registry.acquire(key("main@1"), () -> new Resource(closes, "one"));
+    LeaseRegistry.Handle<Resource> two =
+        registry.acquire(key("main@2"), () -> new Resource(closes, "two"));
+    registry.configure(0, 0, 0);
+    assertEquals(0, closes.get());
+    registry.close();
+    assertEquals(0, closes.get());
+    one.close();
+    two.close();
+    one.close();
+    two.close();
+    assertEquals(2, closes.get());
+    assertEquals(0, registry.size());
+    assertEquals(2, registry.stats().closes());
+  }
+
   private static void sleep(long millis) {
     try {
       Thread.sleep(millis);

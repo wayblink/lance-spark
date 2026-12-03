@@ -18,6 +18,7 @@ import org.lance.WriteParams;
 import org.lance.memwal.ShardingSpec;
 import org.lance.schema.LanceSchema;
 import org.lance.spark.LanceSparkWriteOptions;
+import org.lance.spark.internal.ExecutorNamespace;
 import org.lance.spark.sharding.SparkLanceShardingUtils;
 import org.lance.spark.utils.BlobSourceContext;
 import org.lance.spark.utils.Utils;
@@ -111,11 +112,13 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
       if (stagedCommit != null || !SparkLanceShardingUtils.isEmpty(initialShardingSpec)) {
         cachedShardingSpec = initialShardingSpec;
       } else {
-        try (Dataset dataset =
-            Utils.openDatasetBuilder(writeOptions)
-                .initialStorageOptions(initialStorageOptions)
-                .runtimeNamespace(namespaceImpl, namespaceProperties, tableId)
-                .build()) {
+        try (ExecutorNamespace namespace =
+                ExecutorNamespace.acquireWrite(namespaceImpl, namespaceProperties);
+            Dataset dataset =
+                Utils.openDatasetBuilder(writeOptions)
+                    .initialStorageOptions(initialStorageOptions)
+                    .namespaceClient(namespace.getNamespace(), tableId)
+                    .build()) {
           cachedLanceSchema = dataset.getLanceSchema();
           cachedShardingSpec = SparkLanceShardingUtils.firstShardingSpec(dataset);
         }

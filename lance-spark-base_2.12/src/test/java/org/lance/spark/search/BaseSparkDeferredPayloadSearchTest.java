@@ -13,12 +13,24 @@
  */
 package org.lance.spark.search;
 
+import org.lance.spark.LanceDataset;
+import org.lance.spark.LanceRef;
+import org.lance.spark.LanceRuntime;
+import org.lance.spark.internal.DatasetLease;
+import org.lance.spark.internal.DatasetLeaseSettings;
+import org.lance.spark.utils.Utils;
+
 import org.apache.spark.api.java.JavaRDD;
+import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.execution.datasources.v2.LanceFetchPayloadExec;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -31,6 +43,9 @@ import scala.reflect.ClassTag$;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -94,6 +109,138 @@ public abstract class BaseSparkDeferredPayloadSearchTest {
     Assumptions.assumeFalse(
         spark.version().startsWith("3.4."),
         "Spark 3.4 table-valued functions do not support named arguments");
+  }
+
+  @Test
+  void closingAnUnconsumedFetchReleasesReaderAndLease() throws Exception {
+    LancePayloadFetcher fetcher = lifecycleFetcher("explicit_close");
+    DatasetLease.resetForTest();
+    long before = LanceRuntime.allocator().getAllocatedMemory();
+    Iterator<ColumnarBatch> batches = fetcher.fetch(new long[] {0L}, new float[] {0f}, new int[0]);
+    try {
+      assertTrue(batches instanceof AutoCloseable, "a fetch must support early close");
+      assertTrue(batches.hasNext(), "prepare an Arrow reader without consuming the batch");
+      ((AutoCloseable) batches).close();
+      ((AutoCloseable) batches).close();
+      assertFalse(batches.hasNext());
+      assertEquals(0, DatasetLease.stats().cachedEntries());
+      assertEquals(1L, DatasetLease.stats().closes());
+      assertEquals(before, LanceRuntime.allocator().getAllocatedMemory());
+    } finally {
+      if (batches instanceof AutoCloseable) {
+        ((AutoCloseable) batches).close();
+      } else {
+        while (batches.hasNext()) batches.next().close();
+      }
+      DatasetLease.resetForTest();
+    }
+  }
+
+  @Test
+  void failedTakeRowsReleasesTheDatasetLease() throws Exception {
+    LancePayloadFetcher fetcher = lifecycleFetcher("failed_fetch");
+    DatasetLease.resetForTest();
+    try {
+      assertThrows(
+          RuntimeException.class,
+          () -> {
+            Iterator<ColumnarBatch> batches =
+                fetcher.fetch(new long[] {Long.MAX_VALUE}, new float[] {0f}, new int[0]);
+            while (batches.hasNext()) batches.next().close();
+          });
+      assertEquals(
+          0, DatasetLease.stats().cachedEntries(), "failed requests must release their lease");
+      assertEquals(1L, DatasetLease.stats().closes());
+    } finally {
+      DatasetLease.resetForTest();
+    }
+  }
+
+  @Test
+  void taskCompletionClosesAnAbandonedFetch() throws Exception {
+    LancePayloadFetcher fetcher = lifecycleFetcher("task_completion");
+    DatasetLease.resetForTest();
+    long before = LanceRuntime.allocator().getAllocatedMemory();
+    try {
+      List<Integer> result =
+          JavaSparkContext.fromSparkContext(spark.sparkContext())
+              .parallelize(Collections.singletonList(1), 1)
+              .mapPartitions(
+                  input -> {
+                    Iterator<ColumnarBatch> batches =
+                        fetcher.fetch(new long[] {0L}, new float[] {0f}, new int[0]);
+                    batches.next();
+                    // Simulate a downstream LIMIT: neither exhaust nor explicitly close the fetch.
+                    return Collections.singletonList(1).iterator();
+                  })
+              .collect();
+      assertEquals(Collections.singletonList(1), result);
+      assertEquals(0, DatasetLease.stats().cachedEntries());
+      assertEquals(1L, DatasetLease.stats().closes());
+      assertEquals(before, LanceRuntime.allocator().getAllocatedMemory());
+    } finally {
+      DatasetLease.resetForTest();
+    }
+  }
+
+  @Test
+  void failedTaskClosesAnAbandonedFetch() throws Exception {
+    LancePayloadFetcher fetcher = lifecycleFetcher("task_failure");
+    DatasetLease.resetForTest();
+    long before = LanceRuntime.allocator().getAllocatedMemory();
+    try {
+      assertThrows(
+          Exception.class,
+          () ->
+              JavaSparkContext.fromSparkContext(spark.sparkContext())
+                  .parallelize(Collections.singletonList(1), 1)
+                  .mapPartitions(
+                      input -> {
+                        fetcher.fetch(new long[] {0L}, new float[] {0f}, new int[0]).next();
+                        throw new IllegalStateException("injected downstream task failure");
+                      })
+                  .collect());
+      assertEquals(0, DatasetLease.stats().cachedEntries());
+      assertEquals(DatasetLease.stats().opens(), DatasetLease.stats().closes());
+      assertEquals(before, LanceRuntime.allocator().getAllocatedMemory());
+    } finally {
+      DatasetLease.resetForTest();
+    }
+  }
+
+  private LancePayloadFetcher lifecycleFetcher(String suffix) throws Exception {
+    String name = "lifecycle_" + suffix;
+    String table = createTable(name, 1);
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(CATALOG_NAME);
+    LanceDataset dataset =
+        (LanceDataset) catalog.loadTable(Identifier.of(new String[] {"default"}, name));
+    long version;
+    try (var opened = Utils.openDatasetBuilder(dataset.readOptions()).build()) {
+      version = opened.version();
+    }
+    assertEquals(
+        0L, spark.sql("SELECT _rowid FROM " + table + " ORDER BY id LIMIT 1").first().getLong(0));
+    LanceFetchPayloadSource source =
+        new LanceFetchPayloadSource(
+            dataset.readOptions().withRef(LanceRef.ofMain(version)),
+            dataset.getInitialStorageOptions(),
+            dataset.getNamespaceImpl(),
+            dataset.getNamespaceProperties(),
+            new DatasetLeaseSettings(true, 0, 0, 0));
+    StructType schema =
+        new StructType()
+            .add("id", DataTypes.IntegerType)
+            .add("_rowid", DataTypes.LongType)
+            .add("_distance", DataTypes.FloatType);
+    return new LancePayloadFetcher(
+        source,
+        schema,
+        Collections.singletonList("id"),
+        Arrays.asList("_rowid", "_distance"),
+        "_distance",
+        2,
+        null);
   }
 
   @Test

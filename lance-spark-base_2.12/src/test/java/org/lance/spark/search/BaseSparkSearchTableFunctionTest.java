@@ -483,6 +483,138 @@ public abstract class BaseSparkSearchTableFunctionTest {
     assertTrue(searchRowId.getLong(2) >= 0);
   }
 
+  @Test
+  public void testSearchIntegerArgumentsRejectLossyValues() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createVectorTable();
+    String[] invalid = {
+      "k => 1.5",
+      "k => 4294967297L",
+      "k => 2147483648",
+      "k => 99999999999999999999999999",
+      "k => 0",
+      "k => -1",
+      "k => NULL",
+      "k => '1'",
+      "offset => 0.5",
+      "offset => -1",
+      "offset => 4294967296L",
+      "version => 1.5",
+      "version => 0",
+      "version => -1",
+      "version => 9223372036854775808",
+      "nprobes => 1.5",
+      "nprobes => 0",
+      "ef => -1",
+      "refine_factor => 0",
+      "query_parallelism => -2",
+      "query_parallelism => 0.5",
+      "k => CAST('NaN' AS DOUBLE)"
+    };
+    for (String argument : invalid) {
+      assertPlanningFailure(
+          "VECTOR_SEARCH(table => '"
+              + table
+              + "', query_vector => array(0.0, 0.0, 0.0, 0.0), "
+              + argument
+              + ")",
+          argument.substring(0, argument.indexOf(" =>")));
+    }
+    assertPlanningFailure(
+        "VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 2147483647, offset => 1)",
+        "k + offset");
+    assertPlanningFailure(
+        "SEARCH(table => '"
+            + table
+            + "', query => 'lance', search_columns => array('id'), k => 1.5)",
+        "k");
+    assertPlanningFailure(
+        "HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), query => 'lance',"
+            + " k => 2147483647, offset => 1)",
+        "k + offset");
+    assertPlanningFailure(
+        "HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), query => 'lance',"
+            + " candidates => 1.5)",
+        "candidates");
+  }
+
+  @Test
+  public void testSearchNamedArgumentContract() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createVectorTable();
+    String vector =
+        "VECTOR_SEARCH(table => '" + table + "', query_vector => array(0.0, 0.0, 0.0, 0.0), ";
+    assertPlanningFailure(vector + "filtre => 'id > 0')", "filtre");
+    assertPlanningFailure(vector + "k => 1, K => 2)", "k");
+    assertPlanningFailure(vector + "k => 1, limit => 2)", "limit");
+    assertPlanningFailure(vector + "k => 1, num_results => 2)", "num_results");
+    assertPlanningFailure(vector + "index => 'a', index_name => 'b')", "index_name");
+    assertPlanningFailure(vector + "query => 'lance')", "query");
+    assertPlanningFailure(
+        "SEARCH(table => '"
+            + table
+            + "', query => 'a', search_query => 'b',"
+            + " search_columns => array('id'))",
+        "search_query");
+    assertPlanningFailure(
+        "SEARCH(table => '"
+            + table
+            + "', query => 'a',"
+            + " search_columns => array('id'), offset => 1)",
+        "offset");
+    assertPlanningFailure(
+        "HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), query => 'a',"
+            + " candidates => 1, num_candidates => 2)",
+        "num_candidates");
+    assertPlanningFailure(
+        "HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), query => 'a',"
+            + " candidates => 1, num_candidates => 2, candidate_count => 3)",
+        "candidate_count");
+    assertPlanningFailure(
+        "HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), query => 'a',"
+            + " index_name => 'unused')",
+        "index_name");
+  }
+
+  @Test
+  public void testVectorSearchExactIntegralAliasesRemainSupported() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createVectorTable();
+    for (String alias : Arrays.asList("k", "limit", "num_results")) {
+      List<Row> rows =
+          spark
+              .sql(
+                  "SELECT id FROM VECTOR_SEARCH(table => '"
+                      + table
+                      + "', query_vector => array(0.0, 0.0, 0.0, 0.0), "
+                      + alias
+                      + " => 1.0, offset => 0.0)")
+              .collectAsList();
+      assertEquals(1, rows.size());
+      assertEquals(0, rows.get(0).getInt(0));
+    }
+  }
+
+  private void assertPlanningFailure(String function, String parameter) {
+    Exception failure =
+        assertThrows(
+            Exception.class,
+            () -> spark.sql("SELECT * FROM " + function).queryExecution().analyzed());
+    assertTrue(getDeepMessage(failure).contains(parameter), getDeepMessage(failure));
+  }
+
   private List<Integer> idsOf(Dataset<Row> rows) {
     return rows.collectAsList().stream().map(row -> row.getInt(0)).collect(Collectors.toList());
   }

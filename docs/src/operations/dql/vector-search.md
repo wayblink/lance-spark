@@ -74,13 +74,24 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `columns` | Array string literal | No | Output table columns. `_distance` is always included. Use `array('*')` or omit this argument for all table columns. |
 | `filter` | String | No | SQL filter expression evaluated by Lance. |
 | `offset` | Integer | No | Number of results to skip. Lance Spark requests `num_results + offset` rows from Lance before applying the offset. Not supported with a batch search. |
-| `version` | Long | No | Lance table version to search. |
+| `version` | Long | No | Positive Lance table version to search. |
 | `nprobes`, `ef` | Integer | No | Vector index search tuning parameters. Raise `nprobes` to probe more IVF partitions, which is what recovers recall lost to an approximate search. |
 | `index` or `index_name` | String | No | Name of the vector index to search. Required when metric-based implicit selection remains ambiguous. Distributed execution only; the namespace path rejects it and explains how to enable distributed search. |
 | `refine_factor` | Integer | No | Over-fetch `num_results * refine_factor` candidates from the index, then re-score them against the original vectors and keep the best `num_results`. Improves accuracy for quantized indexes such as IVF_PQ, at the cost of reading the vectors back. |
 | `query_parallelism` | Integer | No | Partitions searched in parallel inside one query. `-1` uses the CPU pool size, `0` keeps the automatic policy (a single worker for IVF indexes), and a positive value caps the parallelism. The namespace `queryTable` request cannot carry this hint, so namespace execution ignores it with a warning. |
 | `lower_bound`, `upper_bound` | Float | No | Distance bounds. |
 | `bypass_vector_index`, `fast_search`, `prefilter`, `with_row_id` | Boolean | No | Lance query options. `with_row_id` adds `_rowid` to the output. `bypass_vector_index` and `fast_search` cannot both be true. |
+
+Named argument names are case-insensitive. Unknown names, repeated names, and multiple
+aliases for the same argument (for example, `k => 5, limit => 10`) fail during planning.
+Use either named arguments or positional arguments in one call.
+
+Integer arguments accept only exact, finite integer values within their declared range;
+fractional values and overflow fail during planning with the argument name. `k` (including
+`limit` and `num_results`) and `version` must be positive.
+`offset` must be nonnegative, and `k + offset` must fit in a signed 32-bit integer.
+`nprobes`, `ef`, and `refine_factor` must be positive.
+`query_parallelism` accepts `-1`, `0`, or a positive integer.
 
 ## Output
 

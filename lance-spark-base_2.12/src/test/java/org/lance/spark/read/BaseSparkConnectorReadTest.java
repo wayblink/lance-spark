@@ -18,6 +18,7 @@ import org.lance.spark.LanceDataSource;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
+import org.lance.spark.utils.Utils;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
@@ -38,6 +39,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -91,6 +93,135 @@ public abstract class BaseSparkConnectorReadTest {
         assertEquals(expectedValue, actualValue, "Mismatch at row " + i + " column " + j);
       }
     }
+  }
+
+  @Test
+  public void nestedTopNMatchesSparkWhenOneFragmentContainsBothCandidates() {
+    String uri = tempDir.resolve("nested_topn.lance").toString();
+    StructType schema =
+        new StructType()
+            .add("id", DataTypes.IntegerType)
+            .add(
+                "payload",
+                new StructType()
+                    .add("name", DataTypes.StringType)
+                    .add("rank", DataTypes.IntegerType));
+    spark
+        .createDataFrame(
+            Arrays.asList(
+                RowFactory.create(1, RowFactory.create("a", 20)),
+                RowFactory.create(2, RowFactory.create("b", 10))),
+            schema)
+        .coalesce(1)
+        .write()
+        .format("lance")
+        .save(uri);
+    try (var dataset = Utils.openDatasetBuilder(LanceSparkReadOptions.from(uri)).build()) {
+      assertEquals(1, dataset.getFragments().size(), "both candidates must be in one fragment");
+    }
+    List<Row> expected = Arrays.asList(RowFactory.create(4, RowFactory.create("b", 10)));
+    for (boolean pushdown : new boolean[] {false, true}) {
+      spark
+          .read()
+          .format("lance")
+          .option(LanceSparkReadOptions.CONFIG_TOP_N_PUSH_DOWN, String.valueOf(pushdown))
+          .load(uri)
+          .createOrReplaceTempView("nested_topn");
+      assertEquals(
+          expected,
+          spark
+              .sql("SELECT id * 2 AS a, payload FROM nested_topn ORDER BY payload.rank LIMIT 1")
+              .collectAsList(),
+          "nested Top-N pushdown=" + pushdown);
+    }
+  }
+
+  @Test
+  public void binaryAndNonFinitePredicatesMatchSpark() {
+    String uri = tempDir.resolve("special_literals.lance").toString();
+    StructType schema =
+        new StructType()
+            .add("id", DataTypes.IntegerType)
+            .add("b", DataTypes.BinaryType)
+            .add("d", DataTypes.DoubleType)
+            .add("f", DataTypes.FloatType);
+    spark
+        .createDataFrame(
+            Arrays.asList(
+                RowFactory.create(1, new byte[] {1, 2}, Double.NaN, Float.NaN),
+                RowFactory.create(
+                    2, new byte[] {3, 4}, Double.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+                RowFactory.create(
+                    3, new byte[] {5, 6}, Double.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY),
+                RowFactory.create(4, new byte[] {7, 8}, 1.0d, 1.0f)),
+            schema)
+        .coalesce(1)
+        .write()
+        .format("lance")
+        .save(uri);
+    for (String predicate :
+        Arrays.asList(
+            "b = X'0102'", "b IN (X'0102', X'0304')",
+            "d = CAST('NaN' AS DOUBLE)", "d >= CAST('Infinity' AS DOUBLE)",
+            "d <= CAST('-Infinity' AS DOUBLE)", "f = CAST('NaN' AS FLOAT)")) {
+      List<Row> expected =
+          spark
+              .read()
+              .format("lance")
+              .option("pushDownFilters", "false")
+              .load(uri)
+              .filter(predicate)
+              .select("id")
+              .orderBy("id")
+              .collectAsList();
+      assertEquals(
+          expected,
+          spark
+              .read()
+              .format("lance")
+              .load(uri)
+              .filter(predicate)
+              .select("id")
+              .orderBy("id")
+              .collectAsList(),
+          predicate);
+    }
+  }
+
+  @Test
+  public void canonicalReadOptionsOverrideLegacyCatalogDefaults() {
+    String catalog = "case_read_options";
+    spark.conf().set("spark.sql.catalog." + catalog, "org.lance.spark.LanceNamespaceSparkCatalog");
+    spark.conf().set("spark.sql.catalog." + catalog + ".impl", "dir");
+    spark.conf().set("spark.sql.catalog." + catalog + ".root", tempDir.resolve(catalog).toString());
+    spark.conf().set("spark.sql.catalog." + catalog + ".single_level_ns", "true");
+    spark.conf().set("spark.sql.catalog." + catalog + ".pushDownFilters", "false");
+    String table = catalog + ".default.probe";
+    spark.sql("CREATE TABLE " + table + " (id INT) USING lance");
+    spark.sql("INSERT INTO " + table + " VALUES (1), (2)");
+    Dataset<Row> residual = spark.table(table).filter("id > 1");
+    assertTrue(
+        residual
+            .queryExecution()
+            .executedPlan()
+            .toString()
+            .lines()
+            .anyMatch(line -> line.matches(".*\\bFilter\\s.*")));
+    Dataset<Row> pushed =
+        spark.read().option("PUSH_DOWN_FILTERS", "true").table(table).filter("id > 1");
+    assertEquals(residual.collectAsList(), pushed.collectAsList());
+    assertFalse(
+        pushed
+            .queryExecution()
+            .executedPlan()
+            .toString()
+            .lines()
+            .anyMatch(line -> line.matches(".*\\bFilter\\s.*")));
+    Exception error =
+        assertThrows(
+            Exception.class,
+            () -> spark.read().option("BATCH_SIZE", "0").table(table).collectAsList());
+    assertTrue(error.toString().contains("batch_size"), error.toString());
   }
 
   @Test

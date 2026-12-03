@@ -91,6 +91,37 @@ public class SparkPositionDeltaWriteTest {
               new Field("value", FieldType.nullable(new ArrowType.Int(32, true)), null)));
 
   @Test
+  public void deltaFragmentWriteUsesAndClosesExecutorNamespace(TestInfo testInfo) throws Exception {
+    String uri = createDataset(testInfo, false);
+    var namespace = LanceDataWriterTest.RecordingWriteNamespace.class;
+    LanceDataWriterTest.RecordingWriteNamespace.initialized.set(0);
+    LanceDataWriterTest.RecordingWriteNamespace.closed.set(0);
+    SparkPositionDeltaWrite write =
+        new SparkPositionDeltaWrite(
+            LanceArrowUtils.fromArrowSchema(ARROW_SCHEMA),
+            LanceSparkWriteOptions.from(uri),
+            Collections.emptyMap(),
+            namespace.getName(),
+            Collections.singletonMap("location", uri),
+            false,
+            Collections.singletonList("table"),
+            Collections.emptyMap());
+    DeltaBatchWrite batch = write.toBatch();
+    WriterCommitMessage message;
+    try (DeltaWriter<InternalRow> writer =
+        batch.createBatchWriterFactory(() -> 1).createWriter(0, 0)) {
+      writer.insert(new GenericInternalRow(new Object[] {99, 990}));
+      message = writer.commit();
+    }
+    assertEquals(1, LanceDataWriterTest.RecordingWriteNamespace.initialized.get());
+    assertEquals(1, LanceDataWriterTest.RecordingWriteNamespace.closed.get());
+    batch.commit(new WriterCommitMessage[] {message});
+    try (Dataset dataset = Utils.openDatasetBuilder(LanceSparkReadOptions.from(uri)).build()) {
+      assertEquals(11L, dataset.countRows());
+    }
+  }
+
+  @Test
   public void deleteParallelismUsesExecutorCores() {
     SparkConf conf = new SparkConf(false);
     assertEquals(2, SparkPositionDeltaWrite.deleteParallelism(100, conf));

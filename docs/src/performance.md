@@ -364,6 +364,10 @@ Lance Spark implements two levels of caching:
 
 ### Session sharing
 
+For canonical read/write option names, units and override rules, see the
+[option reference](config.md#read-and-write-options). Legacy option names in the
+examples remain supported.
+
 Every table open in a Lance catalog shares that catalog's session, so one executor reuses the index
 and metadata caches and the object store clients across the tasks it runs. This covers tables opened
 by URI as well as tables opened through a namespace: `dir` and `rest` namespaces are implemented in

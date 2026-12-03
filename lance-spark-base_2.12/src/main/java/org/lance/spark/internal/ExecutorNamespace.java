@@ -62,11 +62,30 @@ public final class ExecutorNamespace implements AutoCloseable {
     return new ExecutorNamespace(readOptions, namespace);
   }
 
+  /** Creates an independently owned client for a write task or managed driver commit. */
+  public static ExecutorNamespace connect(
+      String namespaceImpl, Map<String, String> namespaceProperties) {
+    return new ExecutorNamespace(
+        null, LanceRuntime.getOrCreateNamespace(namespaceImpl, namespaceProperties));
+  }
+
+  /** Creates a write-task client only for namespace implementations supporting worker refresh. */
+  public static ExecutorNamespace acquireWrite(
+      String namespaceImpl, Map<String, String> namespaceProperties) {
+    return namespaceImpl != null && LanceRuntime.useNamespaceOnWorkers(namespaceImpl)
+        ? connect(namespaceImpl, namespaceProperties)
+        : new ExecutorNamespace(null, null);
+  }
+
+  public LanceNamespace getNamespace() {
+    return namespace;
+  }
+
   @Override
   public void close() {
     LanceNamespace toClose = namespace;
     namespace = null;
-    if (toClose != null && readOptions.getNamespace() == toClose) {
+    if (toClose != null && readOptions != null && readOptions.getNamespace() == toClose) {
       readOptions.setNamespace(null);
     }
     if (toClose instanceof AutoCloseable) {

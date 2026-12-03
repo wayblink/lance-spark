@@ -22,6 +22,7 @@ import org.lance.memwal.ShardingField;
 import org.lance.memwal.ShardingSpec;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
+import org.lance.spark.internal.ExecutorNamespace;
 import org.lance.spark.sharding.SparkLanceShardingUtils;
 import org.lance.spark.utils.BlobReferenceResolver;
 import org.lance.spark.utils.BlobSourceContext;
@@ -319,13 +320,17 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
       final ArrowBatchWriteBuffer bufferRef = writeBuffer;
       Callable<List<FragmentMetadata>> fragmentCreator =
           () -> {
-            try (ArrowArrayStream arrowStream =
-                ArrowArrayStream.allocateNew(LanceRuntime.allocator())) {
+            try (ExecutorNamespace namespace =
+                    ExecutorNamespace.acquireWrite(namespaceImpl, namespaceProperties);
+                ArrowArrayStream arrowStream =
+                    ArrowArrayStream.allocateNew(LanceRuntime.allocator())) {
               Data.exportArrayStream(LanceRuntime.allocator(), bufferRef, arrowStream);
               return Fragment.write()
                   .datasetUri(writeOptions.getDatasetUri())
                   .data(arrowStream)
                   .writeParams(params)
+                  .namespaceClient(namespace.getNamespace())
+                  .tableId(namespace.getNamespace() == null ? null : tableId)
                   .execute();
             }
           };
@@ -360,14 +365,17 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
     }
 
     private ShardingBatchKeyEvaluator.ShardingBinding shardingBinding() {
-      try (Dataset dataset =
-          Utils.openDatasetBuilder(
-                  writeOptions.toBuilder()
-                      .storageOptions(
-                          LanceRuntime.mergeStorageOptions(
-                              writeOptions.getStorageOptions(), initialStorageOptions))
-                      .build())
-              .build()) {
+      try (ExecutorNamespace namespace =
+              ExecutorNamespace.acquireWrite(namespaceImpl, namespaceProperties);
+          Dataset dataset =
+              Utils.openDatasetBuilder(
+                      writeOptions.toBuilder()
+                          .storageOptions(
+                              LanceRuntime.mergeStorageOptions(
+                                  writeOptions.getStorageOptions(), initialStorageOptions))
+                          .build())
+                  .namespaceClient(namespace.getNamespace(), tableId)
+                  .build()) {
         Optional<MemWalIndexDetails> details = dataset.memWalIndexDetails();
         if (details.isPresent() && !details.get().shardingSpecs().isEmpty()) {
           return new ShardingBatchKeyEvaluator.ShardingBinding(

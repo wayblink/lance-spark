@@ -21,7 +21,6 @@ import org.lance.LockManager;
 import org.lance.Transaction;
 import org.lance.WriteParams;
 import org.lance.fragment.RowIdMeta;
-import org.lance.namespace.LanceNamespace;
 import org.lance.operation.Update;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceRef;
@@ -264,7 +263,10 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
                   "ref must be set (resolved in SparkPositionDeltaWrite constructor)")
               .getVersionNumber()
               .get();
-      try (Dataset dataset = Utils.openDatasetBuilder(writeOptions).build()) {
+      try (ExecutorNamespace commitNamespace =
+              ExecutorNamespace.connect(
+                  managedVersioning ? namespaceImpl : null, namespaceProperties);
+          Dataset dataset = Utils.openDatasetBuilder(writeOptions).build()) {
         List<Map.Entry<Integer, FragmentMetadata>> deletionResults =
             aggregatedDeletions.entrySet().parallelStream()
                 .filter(entry -> !entry.getValue().isEmpty())
@@ -300,10 +302,8 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
           commitBuilder.useStableRowIds(true);
         }
         if (managedVersioning) {
-          LanceNamespace namespace =
-              LanceRuntime.getOrCreateNamespace(namespaceImpl, namespaceProperties);
           commitBuilder
-              .namespaceClient(namespace)
+              .namespaceClient(commitNamespace.getNamespace())
               .tableId(tableId)
               .namespaceClientManagedVersioning(true);
         }
@@ -504,13 +504,17 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
       // Create fragment in background thread
       Callable<List<FragmentMetadata>> fragmentCreator =
           () -> {
-            try (ArrowArrayStream arrowStream =
-                ArrowArrayStream.allocateNew(LanceRuntime.allocator())) {
+            try (ExecutorNamespace namespace =
+                    ExecutorNamespace.acquireWrite(namespaceImpl, namespaceProperties);
+                ArrowArrayStream arrowStream =
+                    ArrowArrayStream.allocateNew(LanceRuntime.allocator())) {
               Data.exportArrayStream(LanceRuntime.allocator(), writeBuffer, arrowStream);
               return Fragment.write()
                   .datasetUri(writeOptions.getDatasetUri())
                   .data(arrowStream)
                   .writeParams(params)
+                  .namespaceClient(namespace.getNamespace())
+                  .tableId(namespace.getNamespace() == null ? null : tableId)
                   .execute();
             }
           };

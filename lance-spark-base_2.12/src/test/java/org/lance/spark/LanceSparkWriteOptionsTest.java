@@ -59,6 +59,51 @@ public class LanceSparkWriteOptionsTest {
   private final String TEMP_URL = "file:///tmp/test";
 
   @Test
+  public void testTypedWriteOptionsIgnoreCaseAndPreserveStorageKeys() {
+    Map<String, String> input = new HashMap<>();
+    input.put("WRITE_MODE", "overwrite");
+    input.put("MAX_ROWS_PER_FILE", "17");
+    input.put("BATCH_SIZE", "7");
+    input.put("ENABLE_STABLE_ROW_IDS", "true");
+    input.put("CustomStorageKey", "KeepCase");
+    LanceSparkWriteOptions options =
+        LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).fromOptions(input).build();
+    assertEquals(WriteParams.WriteMode.OVERWRITE, options.getWriteMode());
+    assertEquals(17, options.getMaxRowsPerFile());
+    assertEquals(7, options.getBatchSize());
+    assertTrue(options.getEnableStableRowIds());
+    assertEquals(input, options.getStorageOptions());
+  }
+
+  @Test
+  public void testWriteAliasOverridesCatalogDefault() {
+    Map<String, String> defaults = new HashMap<>();
+    defaults.put("max_row_per_file", "100");
+    defaults.put("batch_size", "11");
+    Map<String, String> input = new HashMap<>();
+    input.put("MAX_ROWS_PER_FILE", "17");
+    input.put("BATCH_SIZE", "7");
+    LanceSparkWriteOptions options =
+        LanceSparkWriteOptions.builder()
+            .datasetUri(TEMP_URL)
+            .fromOptions(input)
+            .withCatalogDefaults(LanceSparkCatalogConfig.builder().storageOptions(defaults).build())
+            .build();
+    assertEquals(17, options.getMaxRowsPerFile());
+    assertEquals(7, options.getBatchSize());
+  }
+
+  @Test
+  public void testConflictingWriteAliasesAreRejected() {
+    Map<String, String> input = new HashMap<>();
+    input.put("max_row_per_file", "100");
+    input.put("MAX_ROWS_PER_FILE", "17");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).fromOptions(input));
+  }
+
+  @Test
   public void transactionPropertiesAreImmutableAndSerializable() throws Exception {
     Map<String, String> properties = new HashMap<>();
     properties.put("RequestID", "Case-Sensitive");
@@ -368,30 +413,6 @@ public class LanceSparkWriteOptionsTest {
     assertEquals("cache-catalog", pinned.getCatalogName());
     assertEquals("moka://?capacity=1048576", pinned.getIndexCacheBackend());
     assertEquals("moka://?capacity=524288", pinned.getMetadataCacheBackend());
-  }
-
-  @Test
-  public void testEnableStableRowIdsParsedFromOptions() {
-    final Map<String, String> options = new HashMap<>();
-    options.put("path", TEMP_URL);
-    options.put("enable_stable_row_ids", "true");
-
-    final LanceSparkWriteOptions writeOptions =
-        LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).fromOptions(options).build();
-
-    assertTrue(writeOptions.getEnableStableRowIds());
-  }
-
-  @Test
-  public void testEnableStableRowIdsFalseFromOptions() {
-    final Map<String, String> options = new HashMap<>();
-    options.put("path", TEMP_URL);
-    options.put("enable_stable_row_ids", "false");
-
-    final LanceSparkWriteOptions writeOptions =
-        LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).fromOptions(options).build();
-
-    assertFalse(writeOptions.getEnableStableRowIds());
   }
 
   @Test

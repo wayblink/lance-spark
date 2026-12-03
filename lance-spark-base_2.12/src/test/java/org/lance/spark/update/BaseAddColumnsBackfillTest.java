@@ -13,15 +13,20 @@
  */
 package org.lance.spark.update;
 
+import org.lance.Fragment;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceDataset;
+import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSpark;
 import org.lance.spark.LanceSparkWriteOptions;
 import org.lance.spark.TestUtils;
 import org.lance.spark.utils.Utils;
+import org.lance.spark.write.AbstractBackfillWriter;
 import org.lance.spark.write.AddColumnsBackfillBatchWrite;
 import org.lance.spark.write.LanceBatchWrite;
+import org.lance.spark.write.UpdateColumnsBackfillBatchWrite;
 
+import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
@@ -46,6 +51,7 @@ import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.LanceArrowUtils;
+import org.apache.spark.unsafe.types.UTF8String;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -54,13 +60,19 @@ import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -146,6 +158,247 @@ public abstract class BaseAddColumnsBackfillTest {
         Collections.singletonMap("request", "add-columns"),
         TestUtils.readTransactionProperties(table.readOptions()));
     assertEquals(4500, spark.sql("SELECT SUM(derived) FROM " + fullTable).first().getLong(0));
+  }
+
+  @Test
+  public void testBackfillStreamsMultipleBatchesForAddAndUpdate() throws Exception {
+    prepareDataset();
+    spark.sql("INSERT INTO " + fullTable + " VALUES (10, 'text_10')");
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
+    LanceDataset table =
+        (LanceDataset) catalog.loadTable(Identifier.of(new String[] {"default"}, tableName));
+    LanceSparkWriteOptions options =
+        LanceSparkWriteOptions.from(table.readOptions().getDatasetUri()).toBuilder()
+            .batchSize(2)
+            .maxBatchBytes(32768)
+            .build();
+    StructType schema =
+        new StructType()
+            .add(LanceConstant.ROW_ADDRESS, DataTypes.LongType, false)
+            .add(LanceConstant.FRAGMENT_ID, DataTypes.IntegerType, false)
+            .add("derived", DataTypes.IntegerType, true);
+    List<Row> rows =
+        spark
+            .sql("SELECT _rowaddr, _fragid, id FROM " + fullTable + " ORDER BY id DESC")
+            .collectAsList();
+    Collections.swap(rows, 0, 1);
+    AddColumnsBackfillBatchWrite add =
+        new AddColumnsBackfillBatchWrite(
+            schema, options, Collections.singletonList("derived"), null, null, null, null, false);
+    WriterCommitMessage message;
+    try (DataWriter<InternalRow> writer =
+        add.createBatchWriterFactory(() -> 1).createWriter(0, 0)) {
+      for (Row row : rows) {
+        writer.write(
+            new GenericInternalRow(
+                new Object[] {row.getLong(0), row.getInt(1), row.getInt(2) * 10}));
+      }
+      message = writer.commit();
+    }
+    add.commit(new WriterCommitMessage[] {message});
+    spark.catalog().refreshTable(fullTable);
+    assertEquals(550, spark.sql("SELECT SUM(derived) FROM " + fullTable).first().getLong(0));
+    UpdateColumnsBackfillBatchWrite update =
+        new UpdateColumnsBackfillBatchWrite(
+            schema, options, Collections.singletonList("derived"), null, null, null, null, false);
+    try (DataWriter<InternalRow> writer =
+        update.createBatchWriterFactory(() -> 1).createWriter(0, 0)) {
+      for (Row row : rows) {
+        if (row.getInt(2) % 2 == 0) {
+          writer.write(
+              new GenericInternalRow(new Object[] {row.getLong(0), row.getInt(1), -row.getInt(2)}));
+        }
+      }
+      message = writer.commit();
+    }
+    update.commit(new WriterCommitMessage[] {message});
+    spark.catalog().refreshTable(fullTable);
+    assertEquals(11, spark.table(fullTable).count());
+    assertEquals(220, spark.sql("SELECT SUM(derived) FROM " + fullTable).first().getLong(0));
+  }
+
+  @Test
+  public void testBackfillCloseRetriesSpoolDeletion() throws Exception {
+    prepareDataset();
+    AddColumnsBackfillBatchWrite.AddColumnsWriter writer = newFailureTestWriter();
+    writeFirstBackfillRow(writer);
+    Path spool = spoolDirectory(writer);
+    Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(spool);
+    try {
+      Files.setPosixFilePermissions(
+          spool, EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE));
+      assertThrows(IOException.class, writer::close);
+      assertTrue(Files.exists(spool));
+      Files.setPosixFilePermissions(spool, permissions);
+      writer.close();
+      assertFalse(Files.exists(spool), "close must retry files left by a previous cleanup failure");
+    } finally {
+      removeSpool(spool, permissions);
+    }
+  }
+
+  @Test
+  public void testBackfillPreservesProcessFailureWhenCleanupFails() throws Exception {
+    prepareDataset();
+    IllegalStateException primary = new IllegalStateException("fragment processing failed");
+    AddColumnsBackfillBatchWrite.AddColumnsWriter writer =
+        new AddColumnsBackfillBatchWrite.AddColumnsWriter(
+            failureTestOptions(),
+            failureTestSchema(),
+            Collections.singletonList("derived"),
+            null,
+            null,
+            null,
+            null) {
+          @Override
+          protected void processFragment(Fragment fragment, ArrowArrayStream stream) {
+            try {
+              Files.setPosixFilePermissions(
+                  spoolDirectory(this),
+                  EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE));
+            } catch (Exception e) {
+              throw new IllegalStateException(e);
+            }
+            throw primary;
+          }
+        };
+    writeFirstBackfillRow(writer);
+    Path spool = spoolDirectory(writer);
+    Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(spool);
+    try {
+      IllegalStateException failure = assertThrows(IllegalStateException.class, writer::commit);
+      assertSame(primary, failure);
+      assertTrue(failure.getSuppressed().length > 0);
+      assertTrue(failure.getSuppressed()[0] instanceof IOException);
+      Files.setPosixFilePermissions(spool, permissions);
+      writer.close();
+      assertFalse(Files.exists(spool));
+    } finally {
+      removeSpool(spool, permissions);
+    }
+  }
+
+  private LanceSparkWriteOptions failureTestOptions() throws Exception {
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
+    LanceDataset table =
+        (LanceDataset) catalog.loadTable(Identifier.of(new String[] {"default"}, tableName));
+    return LanceSparkWriteOptions.from(table.readOptions().getDatasetUri()).toBuilder()
+        .batchSize(1)
+        .build();
+  }
+
+  private StructType failureTestSchema() {
+    return new StructType()
+        .add(LanceConstant.ROW_ADDRESS, DataTypes.LongType, false)
+        .add(LanceConstant.FRAGMENT_ID, DataTypes.IntegerType, false)
+        .add("derived", DataTypes.IntegerType, true);
+  }
+
+  private AddColumnsBackfillBatchWrite.AddColumnsWriter newFailureTestWriter() throws Exception {
+    return new AddColumnsBackfillBatchWrite.AddColumnsWriter(
+        failureTestOptions(),
+        failureTestSchema(),
+        Collections.singletonList("derived"),
+        null,
+        null,
+        null,
+        null);
+  }
+
+  private void writeFirstBackfillRow(DataWriter<InternalRow> writer) throws IOException {
+    Row row = spark.table(fullTable).select("_rowaddr", "_fragid").first();
+    writer.write(new GenericInternalRow(new Object[] {row.getLong(0), row.getInt(1), 10}));
+  }
+
+  private static Path spoolDirectory(DataWriter<InternalRow> writer) throws Exception {
+    var field = AbstractBackfillWriter.class.getDeclaredField("temporaryDirectory");
+    field.setAccessible(true);
+    return (Path) field.get(writer);
+  }
+
+  private static void removeSpool(Path spool, Set<PosixFilePermission> permissions)
+      throws IOException {
+    if (Files.exists(spool)) {
+      Files.setPosixFilePermissions(spool, permissions);
+      try (var files = Files.list(spool)) {
+        for (Path path : files.collect(Collectors.toList())) {
+          Files.deleteIfExists(path);
+        }
+      }
+      Files.deleteIfExists(spool);
+    }
+  }
+
+  @Test
+  public void testSingleFragmentBackfillBoundsArrowMemory() throws Exception {
+    prepareDataset();
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
+    LanceDataset table =
+        (LanceDataset) catalog.loadTable(Identifier.of(new String[] {"default"}, tableName));
+    StructType schema =
+        new StructType()
+            .add(LanceConstant.ROW_ADDRESS, DataTypes.LongType, false)
+            .add(LanceConstant.FRAGMENT_ID, DataTypes.IntegerType, false)
+            .add("derived", DataTypes.StringType, true);
+    LanceSparkWriteOptions options =
+        LanceSparkWriteOptions.from(table.readOptions().getDatasetUri()).toBuilder()
+            .batchSize(4)
+            .maxBatchBytes(32768)
+            .build();
+    long before = LanceRuntime.allocator().getAllocatedMemory();
+    String payload = String.join("", Collections.nCopies(8192, "x"));
+    Path spool;
+    long peak = 0;
+    try (DataWriter<InternalRow> writer =
+        new AddColumnsBackfillBatchWrite.AddColumnsWriter(
+            options, schema, Collections.singletonList("derived"), null, null, null, null)) {
+      // A large single fragment must not retain every Arrow row.
+      for (int i = 0; i < 2000; i++) {
+        writer.write(
+            new GenericInternalRow(new Object[] {(long) i, 0, UTF8String.fromString(payload)}));
+        peak = Math.max(peak, LanceRuntime.allocator().getAllocatedMemory() - before);
+      }
+      spool = spoolDirectory(writer);
+      assertTrue(peak < 1048576, "backfill retained more than one bounded Arrow batch");
+      writer.abort();
+    }
+    assertEquals(before, LanceRuntime.allocator().getAllocatedMemory());
+    assertFalse(Files.exists(spool), "abort and close must remove all temporary files");
+  }
+
+  @Test
+  public void testEmptyTargetStillAddsColumns() {
+    spark.sql("CREATE TABLE " + fullTable + " (id INT, text STRING) USING lance");
+    spark.sql(
+        "CREATE TEMPORARY VIEW empty_backfill AS SELECT _rowaddr, _fragid, "
+            + "CAST(id * 100 AS INT) AS derived FROM "
+            + fullTable);
+    spark.sql("ALTER TABLE " + fullTable + " ADD COLUMNS derived FROM empty_backfill");
+    assertEquals(
+        DataTypes.IntegerType, spark.table(fullTable).schema().apply("derived").dataType());
+    assertEquals(0, spark.table(fullTable).count());
+    spark.sql("INSERT INTO " + fullTable + " VALUES (7, 'after_backfill', 14)");
+    assertEquals(14, spark.sql("SELECT derived FROM " + fullTable).first().getInt(0));
+  }
+
+  @Test
+  public void testEmptySourceAddsNullColumnAndPreservesTargetRows() {
+    prepareDataset();
+    List<Row> before =
+        spark.sql("SELECT id, text FROM " + fullTable + " ORDER BY id").collectAsList();
+    spark.sql(
+        "CREATE TEMPORARY VIEW empty_backfill AS SELECT _rowaddr, _fragid, "
+            + "CAST(1 AS INT) AS derived FROM "
+            + fullTable
+            + " WHERE false");
+    spark.sql("ALTER TABLE " + fullTable + " ADD COLUMNS derived FROM empty_backfill");
+    assertEquals(
+        before, spark.sql("SELECT id, text FROM " + fullTable + " ORDER BY id").collectAsList());
+    assertEquals(
+        10, spark.sql("SELECT derived FROM " + fullTable + " WHERE derived IS NULL").count());
   }
 
   @Test

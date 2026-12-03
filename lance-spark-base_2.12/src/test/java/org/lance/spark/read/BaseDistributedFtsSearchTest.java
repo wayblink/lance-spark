@@ -196,6 +196,68 @@ public abstract class BaseDistributedFtsSearchTest {
     }
   }
 
+  @Test
+  void canonicalFullTextOptionSupportsPredicateReplacement() {
+    String table = "dist_fts_canonical_option";
+    createTextTable(table);
+    String view = "canonical_fts_input";
+    spark
+        .read()
+        .option(
+            "FULL_TEXT_QUERY",
+            FullTextQueryUtils.fullTextQueryToString(FullTextQuery.match("unmatchedtoken", "body")))
+        .table(table)
+        .createOrReplaceTempView(view);
+    try {
+      List<Row> expected =
+          spark
+              .sql("SELECT id FROM " + table + " WHERE lance_match(body, 'alpha beta') ORDER BY id")
+              .collectAsList();
+      List<Row> actual =
+          spark
+              .sql("SELECT id FROM " + view + " WHERE lance_match(body, 'alpha beta') ORDER BY id")
+              .collectAsList();
+      assertFalse(expected.isEmpty());
+      assertEquals(expected, actual);
+    } finally {
+      spark.catalog().dropTempView(view);
+    }
+  }
+
+  @Test
+  void canonicalFullTextOptionIsRecognizedByPayloadDeferral() {
+    String table = "dist_fts_canonical_defer";
+    createTextTable(table);
+    String view = "canonical_fts_defer_input";
+    spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
+    spark.conf().set(DEFERRAL_CONF, "force");
+    try {
+      spark
+          .read()
+          .option(
+              "full_text_query",
+              FullTextQueryUtils.fullTextQueryToString(FullTextQuery.match("alpha beta", "body")))
+          // Reproduce the relation marker the predicate rule supplies before payload planning.
+          .option(LanceSparkReadOptions.CONFIG_FTS_PREDICATE_PUSHDOWN, "true")
+          .table(table)
+          .selectExpr("id", "body", "`_score`")
+          .createOrReplaceTempView(view);
+      String query = "SELECT id, `_score` FROM " + view + " ORDER BY `_score` DESC LIMIT 3";
+      assertTrue(
+          spark
+              .sql(query)
+              .queryExecution()
+              .executedPlan()
+              .toString()
+              .contains("LanceFetchPayload"));
+      assertFalse(spark.sql(query).collectAsList().isEmpty());
+    } finally {
+      spark.catalog().dropTempView(view);
+      spark.conf().set(DEFERRAL_CONF, "off");
+      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+    }
+  }
+
   /** The switch that selects the deferred payload plan. */
   private static final String DEFERRAL_CONF = "spark.sql.lance.search.payload.deferral.mode";
 

@@ -145,6 +145,75 @@ and namespace-specific options:
 | `spark.sql.catalog.{name}.parent`           | String | ✗        | Parent prefix for multi-level namespaces. See [Note on Namespace Levels](#note-on-namespace-levels).                             |
 | `spark.sql.catalog.{name}.parent_delimiter` | String | ✗        | Delimiter for parent prefix (default: `.`). See [Note on Namespace Levels](#note-on-namespace-levels).                           |
 
+## Read and Write Options
+
+Connector option names are case-insensitive. Use the snake_case names below in
+new applications. These historical spellings remain supported:
+
+| Recommended name | Compatibility alias | Scope |
+| --- | --- | --- |
+| `push_down_filters` | `pushDownFilters` | Read |
+| `push_down_function_predicates` | `pushDownFunctionPredicates` | Read |
+| `top_n_push_down` | `topN_push_down` | Read |
+| `full_text_query` | `fullTextQuery` | Read |
+| `max_rows_per_file` | `max_row_per_file` | Write |
+
+A per-read or per-write option overrides the corresponding catalog default,
+including when their case or alias differs. Conflicting values for two spellings
+of the same option within one scope are rejected. Storage option keys and values
+retain their original spelling.
+
+Set connector defaults using `spark.sql.catalog.<name>.storage.<option>`; override
+them on an individual operation:
+
+```python
+spark.conf.set("spark.sql.catalog.lance.storage.push_down_filters", "false")
+df = spark.read.option("push_down_filters", "true").table("lance.default.events")
+df.writeTo("lance.default.copy").option("max_rows_per_file", "1000000").append()
+```
+
+| Read option | Default | Unit / accepted values |
+| --- | --- | --- |
+| `push_down_filters` | `true` | Boolean; push supported filters into Lance. |
+| `push_down_function_predicates` | `true` | Boolean; allow supported scalar-function predicates. |
+| `top_n_push_down` | `true` | Boolean; push supported ordering and limit into Lance. |
+| `full_text_query` | Unset | JSON-encoded Lance full-text query. See [full-text search](operations/dql/fts.md). |
+| `batch_size` | `8192` | Positive integer, rows per native batch. |
+| `use_scalar_index` | `true` | Boolean. |
+| `runtime_filter_max_keys` | `100000` | Positive integer, maximum runtime-filter keys. |
+| `runtime_filter_max_bytes` | `4194304` | Positive integer, maximum encoded runtime-filter bytes. |
+| `block_size` | Native default | Integer, read block size in bytes. |
+| `index_cache_size` | Catalog session | Legacy integer, 20 MiB units; does not resize the shared catalog cache. |
+| `metadata_cache_size` | Catalog session | Legacy integer, 4 MiB units; does not resize the shared catalog cache. |
+| `executor_credential_refresh` | `true` | Boolean; refresh namespace credentials on executors. |
+| `arrow_batch_reads` | `false` | Boolean; see [Arrow Batch Reads](#arrow-batch-reads). |
+| `version`, `branch`, `tag` | Latest snapshot | Mutually exclusive references; see [Branch and Tag Read Options](#branch-and-tag-read-options). |
+
+| Write option | Default | Unit / accepted values |
+| --- | --- | --- |
+| `write_mode` | `append` | `append`, `create`, `overwrite`; case-insensitive. Spark writer APIs also select the operation mode. |
+| `max_rows_per_file` | Native default | Integer, rows per file. |
+| `max_rows_per_group` | Native default | Integer, rows per group. |
+| `max_bytes_per_file` | Native default | Long integer, bytes per file. |
+| `batch_size` | `8192` | Positive integer, rows per batch. |
+| `max_batch_bytes` | `268435456` | Positive long integer, bytes per batch; flushes when either batch limit is reached. |
+| `use_queued_write_buffer` | `false` | Boolean. |
+| `queue_depth` | `8` | Integer, queued batches. |
+| `use_large_var_types` | `false` | Boolean; use Arrow large variable-width types. |
+| `enable_stable_row_ids` | Inherited/native default | Boolean. |
+| `file_format_version` | Inherited/native default | Format version or release selector; see [Blob v2 Writes](#blob-v2-writes). |
+| `blob_pack_file_size_threshold` | Native default | Positive long integer, bytes. |
+
+Integer options use signed 32-bit values; long integer options use signed 64-bit
+values. Native Lance validates file, group, block and cache limits. Transaction
+properties are operation-only and do not inherit catalog defaults; see
+[Per-write Transaction Properties](#per-write-transaction-properties).
+
+The shared catalog `Session` owns cache capacity. Configure `index_cache_backend`
+and `metadata_cache_backend` on the catalog, or the corresponding environment
+settings, rather than the legacy read-level cache sizes. See
+[session sharing](performance.md#session-sharing) for precedence and isolation.
+
 ## Distributed Vector Search
 
 Set `spark.sql.lance.search.distributed.enabled=true` to execute `VECTOR_SEARCH` with Spark tasks

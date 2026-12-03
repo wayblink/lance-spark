@@ -54,8 +54,16 @@ See [CREATE INDEX](../ddl/create-index.md#full-text-search-index) for FTS index 
 | `num_results`, `limit`, or `k` | Integer | No | Number of results. Defaults to `10`. |
 | `columns` | Array string literal | No | Output table columns. `_score` is always included. Use `array('*')` or omit this argument for all table columns. |
 | `filter` | String | No | SQL filter expression evaluated by Lance. |
-| `version` | Long | No | Lance table version to search. |
+| `version` | Long | No | Positive Lance table version to search. |
 | `with_row_id` | Boolean | No | Include Lance row ids in the result as `_rowid`. |
+
+Named argument names are case-insensitive. Unknown names, repeated names, and multiple
+aliases for the same argument (for example, `k => 5, limit => 10`) fail during planning.
+Use either named arguments or positional arguments in one call.
+
+Integer arguments accept only exact, finite integer values within their declared range;
+fractional values and overflow fail during planning with the argument name. `k` (including
+`limit` and `num_results`) and `version` must be positive.
 
 ## Output
 

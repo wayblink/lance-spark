@@ -352,6 +352,9 @@ Use `TIMESTAMP AS OF` to query the table as it existed at a specific point in ti
 
 These options control how data is read from Lance datasets. They can be set using the `.option()` method when reading data.
 
+See the [canonical option names and precedence](../../config.md#read-and-write-options).
+The legacy spellings below remain supported as case-insensitive aliases.
+
 | Option                | Type    | Default | Description                                                                                                       |
 |-----------------------|---------|---------|-------------------------------------------------------------------------------------------------------------------|
 | `batch_size`          | Integer | `8192`  | Number of rows to read per batch during scanning. Larger values may improve throughput but increase memory usage. |
@@ -394,6 +397,15 @@ Arithmetic predicates deserve one caution: pushdown only happens with `spark.sql
 (non-ANSI Spark hands them to the connector as non-predicate expressions) and integer overflow
 behaviour is not exercised by the equivalence tests, so a filter that overflows an integral type
 may behave differently between Spark and the plan.
+
+On Spark 3.5, predicates on nanosecond timestamps, millisecond dates, unsigned 64-bit integers,
+and Arrow time columns stay in Spark because their stored values differ from Spark's representation.
+Compatible zonemap statistics can still prune fragments. Binary literals and non-finite floating-point
+literals (`NaN`, positive or negative infinity) also stay in Spark. Microsecond `TIMESTAMP_NTZ`
+comparisons use wall-clock values independently of the session time zone.
+
+An `ORDER BY` on a nested field, such as `ORDER BY payload.rank LIMIT 10`, is evaluated in Spark
+without native Top-N truncation. Top-level column sorting remains eligible for Top-N pushdown.
 
 ```sql
 -- Pushed: startsWith is rewritten to LIKE 'abc%' ESCAPE '\'

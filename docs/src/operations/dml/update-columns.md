@@ -17,6 +17,10 @@ which preserves `_rowaddr` and `_fragid` (no row rewrite) and has lower write am
 ALTER TABLE <table> UPDATE COLUMNS <col1>, <col2>, ... FROM <source_view>;
 ```
 
+Backfill tasks spool Arrow batches to temporary executor disk and stream each fragment to Lance.
+The write options `batch_size` and `max_batch_bytes` bound the buffered batch; a single row may
+exceed the byte limit. Ensure executors have temporary disk space for their assigned source rows.
+
 ## Usage
 
 First, create a temporary view containing the updated column values along with `_rowaddr` and `_fragid`:

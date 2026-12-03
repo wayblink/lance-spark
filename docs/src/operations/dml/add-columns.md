@@ -31,6 +31,13 @@ No table rewrite, no data movement—just a new column that is instantly queryab
     Because we use `_rowaddr` and `_fragid` to address the target dataset's rows for the new column's data,
     the temporary view should contain `_rowaddr` and `_fragid`.
 
+New columns are added even when the source or target is empty. With an empty source, existing
+rows are preserved and the new columns contain nulls.
+
+Backfill tasks spool Arrow batches to temporary executor disk and stream each fragment to Lance.
+The write options `batch_size` and `max_batch_bytes` bound the buffered batch; a single row may
+exceed the byte limit. Ensure executors have temporary disk space for their assigned source rows.
+
 ## Adding nullable Float32 vectors
 
 Keep missing embeddings as null vectors. Set the dense vector's dimension before adding it; an

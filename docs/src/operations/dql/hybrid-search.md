@@ -60,7 +60,7 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `filter` | String | No | SQL filter expression evaluated by Lance on both side queries. |
 | `prefilter` | Boolean | No | Apply `filter` before candidate selection on both the vector and full-text sides when `true`, or after selection when `false`. If omitted, Lance uses its default. |
 | `offset` | Integer | No | Number of reranked results to skip after fusion. Defaults to `0`. |
-| `version` | Long | No | Lance table version to search. |
+| `version` | Long | No | Positive Lance table version to search. |
 | `distance_type` | String | No | Distance metric: `l2` (`euclidean`), `cosine`, `dot` (`ip`, `inner_product`), or `hamming`. Aliases are normalized to the canonical name. |
 | `nprobes`, `ef`, `refine_factor` | Integer | No | Vector index search tuning parameters. |
 | `lower_bound`, `upper_bound` | Float | No | Distance bounds. |
@@ -78,6 +78,17 @@ _relevance_score = sum(1.0 / (rank + rrf_k))
 ```
 
 Ranks are zero-based in each side's result set. `candidates` controls how many rows are fetched from each side before reranking.
+
+Named argument names are case-insensitive. Unknown names, repeated names, and multiple
+aliases for the same argument (for example, `k => 5, limit => 10`) fail during planning.
+Use either named arguments or positional arguments in one call.
+
+Integer arguments accept only exact, finite integer values within their declared range;
+fractional values and overflow fail during planning with the argument name. `k` (including
+`limit` and `num_results`) and `version` must be positive.
+`offset` must be nonnegative, and `k + offset` must fit in a signed 32-bit integer.
+`nprobes`, `ef`, and `refine_factor` must be positive.
+`candidates` (including its aliases) must be positive.
 
 ## Output
 

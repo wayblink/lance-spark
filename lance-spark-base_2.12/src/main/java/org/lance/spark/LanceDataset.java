@@ -357,7 +357,7 @@ public class LanceDataset
                 key.equalsIgnoreCase(LanceSparkReadOptions.CONFIG_VERSION)
                     || key.equalsIgnoreCase(LanceSparkReadOptions.CONFIG_BRANCH)
                     || key.equalsIgnoreCase(LanceSparkReadOptions.CONFIG_TAG));
-    merged.putAll(scanMap.asCaseSensitiveMap());
+    merged = TypedOptions.merge(merged, scanMap.asCaseSensitiveMap());
     LanceSparkReadOptions scanOptions =
         LanceSparkReadOptions.builder()
             .datasetUri(readOptions.getDatasetUri())
@@ -453,8 +453,8 @@ public class LanceDataset
     CaseInsensitiveStringMap sparkWriteOptions = logicalWriteInfo.options();
     Map<String, BlobSourceContext> blobSourceContexts =
         BlobSourceContext.decodeFromWriteOptions(sparkWriteOptions);
-    Map<String, String> mergedOptions = new HashMap<>(readOptions.getStorageOptions());
-    mergedOptions.putAll(sparkWriteOptions.asCaseSensitiveMap());
+    Map<String, String> mergedOptions =
+        TypedOptions.merge(readOptions.getStorageOptions(), sparkWriteOptions.asCaseSensitiveMap());
     // Internal-only option (see LanceBlobSourceContextRule); never forward it as a storage option.
     mergedOptions.remove(LanceConstant.BLOB_SOURCE_CONTEXTS_KEY);
 
@@ -468,11 +468,13 @@ public class LanceDataset
             .metadataCacheBackend(readOptions.getMetadataCacheBackend())
             .fromOptions(mergedOptions);
     // Use table's file format version if not explicitly set in write options
-    if (!mergedOptions.containsKey(LanceSparkWriteOptions.CONFIG_FILE_FORMAT_VERSION)
+    CaseInsensitiveStringMap typedWriteOptions =
+        new CaseInsensitiveStringMap(TypedOptions.lookup(mergedOptions));
+    if (!typedWriteOptions.containsKey(LanceSparkWriteOptions.CONFIG_FILE_FORMAT_VERSION)
         && fileFormatVersion != null) {
       writeOptionsBuilder.fallbackFileFormatVersion(sparkSchema, fileFormatVersion);
     }
-    if (!mergedOptions.containsKey(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS)
+    if (!typedWriteOptions.containsKey(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS)
         && tableProperties.containsKey(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)) {
       writeOptionsBuilder.enableStableRowIds(
           Boolean.parseBoolean(

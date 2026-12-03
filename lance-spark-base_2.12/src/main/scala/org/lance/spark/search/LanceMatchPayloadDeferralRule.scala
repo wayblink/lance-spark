@@ -20,8 +20,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{GlobalLimit, Limit, LocalLim
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.lance.ipc.FullTextQuery
-import org.lance.spark.{LanceConstant, LanceDataset, LanceSparkReadOptions}
+import org.lance.spark.{LanceConstant, LanceDataset, LanceSparkReadOptions, TypedOptions}
 import org.lance.spark.internal.DatasetLeaseSettings
 import org.lance.spark.utils.FullTextQueryUtils
 
@@ -243,7 +244,9 @@ class LanceMatchPayloadDeferralRule extends Rule[LogicalPlan] {
     if (ref != null && ref.isBranchOrTag) {
       return false
     }
-    Option(relation.options.get(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY))
+    val typedOptions = new CaseInsensitiveStringMap(
+      TypedOptions.lookup(relation.options.asCaseSensitiveMap()))
+    Option(typedOptions.get(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY))
       .flatMap(json => Option(FullTextQueryUtils.stringToFullTextQuery(json))) match {
       case Some(matchQuery: FullTextQuery.MatchQuery) =>
         val column = matchQuery.getColumn

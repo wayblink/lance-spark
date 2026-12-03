@@ -22,7 +22,7 @@ import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.lance.ipc.FullTextQuery
 import org.lance.ipc.FullTextQuery.Operator
-import org.lance.spark.LanceSparkReadOptions
+import org.lance.spark.{LanceSparkReadOptions, TypedOptions}
 import org.lance.spark.function.{LanceMatchFunction, LanceMultiMatchFunction, LancePhraseFunction}
 import org.lance.spark.utils.FullTextQueryUtils
 
@@ -84,12 +84,13 @@ class LanceFtsPredicateRule extends Rule[LogicalPlan] {
         val ftsQuery = buildFullTextQuery(ftsExpr)
         val ftsJson = FullTextQueryUtils.fullTextQueryToString(ftsQuery)
 
-        val newOptionsMap = new HashMap[String, String](rel.options.asCaseSensitiveMap())
+        val newOptionsMap = new HashMap[String, String]()
         newOptionsMap.put(LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY, ftsJson)
         // Marks the plan as one this rule produces, which is what the deferred-payload rewrite
         // looks for: a relation a table function planned itself must keep its own decision.
         newOptionsMap.put(LanceSparkReadOptions.CONFIG_FTS_PREDICATE_PUSHDOWN, "true")
-        val newOptions = new CaseInsensitiveStringMap(newOptionsMap)
+        val newOptions = new CaseInsensitiveStringMap(
+          TypedOptions.merge(rel.options.asCaseSensitiveMap(), newOptionsMap))
 
         val newRel = rel.withArg(_.options)(newOptions)
 

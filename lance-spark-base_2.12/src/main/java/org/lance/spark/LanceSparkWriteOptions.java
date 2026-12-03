@@ -56,7 +56,10 @@ public class LanceSparkWriteOptions implements Serializable {
   public static final String CONFIG_DATASET_URI = "path";
   public static final String CONFIG_WRITE_MODE = "write_mode";
   public static final String CONFIG_TRANSACTION_PROPERTIES = "transaction_properties";
+
+  /** Compatibility spelling; new applications may use {@code max_rows_per_file}. */
   public static final String CONFIG_MAX_ROWS_PER_FILE = "max_row_per_file";
+
   public static final String CONFIG_MAX_ROWS_PER_GROUP = "max_rows_per_group";
   public static final String CONFIG_MAX_BYTES_PER_FILE = "max_bytes_per_file";
   public static final String CONFIG_FILE_FORMAT_VERSION = "file_format_version";
@@ -596,7 +599,8 @@ public class LanceSparkWriteOptions implements Serializable {
      * @return this builder
      */
     public Builder fromOptions(Map<String, String> options) {
-      CaseInsensitiveStringMap references = new CaseInsensitiveStringMap(options);
+      CaseInsensitiveStringMap references =
+          new CaseInsensitiveStringMap(TypedOptions.lookup(options));
       Preconditions.checkArgument(
           !references.containsKey(LanceSparkReadOptions.CONFIG_BRANCH),
           "The branch option is read-only");
@@ -606,46 +610,48 @@ public class LanceSparkWriteOptions implements Serializable {
       this.storageOptions.keySet().removeIf(TransactionProperties::isOption);
       this.transactionProperties = Collections.emptyMap();
       this.transactionProperties = TransactionProperties.fromOptions(options);
-      if (options.containsKey(CONFIG_WRITE_MODE)) {
-        this.writeMode = WriteMode.valueOf(options.get(CONFIG_WRITE_MODE).toUpperCase(Locale.ROOT));
+      if (references.containsKey(CONFIG_WRITE_MODE)) {
+        this.writeMode =
+            WriteMode.valueOf(references.get(CONFIG_WRITE_MODE).toUpperCase(Locale.ROOT));
       }
-      if (options.containsKey(CONFIG_MAX_ROWS_PER_FILE)) {
-        this.maxRowsPerFile = Integer.parseInt(options.get(CONFIG_MAX_ROWS_PER_FILE));
+      if (references.containsKey(CONFIG_MAX_ROWS_PER_FILE)) {
+        this.maxRowsPerFile = Integer.parseInt(references.get(CONFIG_MAX_ROWS_PER_FILE));
       }
-      if (options.containsKey(CONFIG_MAX_ROWS_PER_GROUP)) {
-        this.maxRowsPerGroup = Integer.parseInt(options.get(CONFIG_MAX_ROWS_PER_GROUP));
+      if (references.containsKey(CONFIG_MAX_ROWS_PER_GROUP)) {
+        this.maxRowsPerGroup = Integer.parseInt(references.get(CONFIG_MAX_ROWS_PER_GROUP));
       }
-      if (options.containsKey(CONFIG_MAX_BYTES_PER_FILE)) {
-        this.maxBytesPerFile = Long.parseLong(options.get(CONFIG_MAX_BYTES_PER_FILE));
+      if (references.containsKey(CONFIG_MAX_BYTES_PER_FILE)) {
+        this.maxBytesPerFile = Long.parseLong(references.get(CONFIG_MAX_BYTES_PER_FILE));
       }
-      if (options.containsKey(CONFIG_FILE_FORMAT_VERSION)) {
-        this.fileFormatVersion = options.get(CONFIG_FILE_FORMAT_VERSION);
+      if (references.containsKey(CONFIG_FILE_FORMAT_VERSION)) {
+        this.fileFormatVersion = references.get(CONFIG_FILE_FORMAT_VERSION);
       }
-      if (options.containsKey(CONFIG_USE_QUEUED_WRITE_BUFFER)) {
+      if (references.containsKey(CONFIG_USE_QUEUED_WRITE_BUFFER)) {
         this.useQueuedWriteBuffer =
-            Boolean.parseBoolean(options.get(CONFIG_USE_QUEUED_WRITE_BUFFER));
+            Boolean.parseBoolean(references.get(CONFIG_USE_QUEUED_WRITE_BUFFER));
       }
-      if (options.containsKey(CONFIG_QUEUE_DEPTH)) {
-        this.queueDepth = Integer.parseInt(options.get(CONFIG_QUEUE_DEPTH));
+      if (references.containsKey(CONFIG_QUEUE_DEPTH)) {
+        this.queueDepth = Integer.parseInt(references.get(CONFIG_QUEUE_DEPTH));
       }
-      if (options.containsKey(CONFIG_BATCH_SIZE)) {
-        int parsedBatchSize = Integer.parseInt(options.get(CONFIG_BATCH_SIZE));
+      if (references.containsKey(CONFIG_BATCH_SIZE)) {
+        int parsedBatchSize = Integer.parseInt(references.get(CONFIG_BATCH_SIZE));
         Preconditions.checkArgument(parsedBatchSize > 0, "batch_size must be positive");
         this.batchSize = parsedBatchSize;
       }
-      if (options.containsKey(CONFIG_ENABLE_STABLE_ROW_IDS)) {
-        this.enableStableRowIds = Boolean.parseBoolean(options.get(CONFIG_ENABLE_STABLE_ROW_IDS));
+      if (references.containsKey(CONFIG_ENABLE_STABLE_ROW_IDS)) {
+        this.enableStableRowIds =
+            Boolean.parseBoolean(references.get(CONFIG_ENABLE_STABLE_ROW_IDS));
       }
-      if (options.containsKey(CONFIG_USE_LARGE_VAR_TYPES)) {
-        this.useLargeVarTypes = Boolean.parseBoolean(options.get(CONFIG_USE_LARGE_VAR_TYPES));
+      if (references.containsKey(CONFIG_USE_LARGE_VAR_TYPES)) {
+        this.useLargeVarTypes = Boolean.parseBoolean(references.get(CONFIG_USE_LARGE_VAR_TYPES));
       }
-      if (options.containsKey(CONFIG_MAX_BATCH_BYTES)) {
-        long parsedMaxBatchBytes = Long.parseLong(options.get(CONFIG_MAX_BATCH_BYTES));
+      if (references.containsKey(CONFIG_MAX_BATCH_BYTES)) {
+        long parsedMaxBatchBytes = Long.parseLong(references.get(CONFIG_MAX_BATCH_BYTES));
         Preconditions.checkArgument(parsedMaxBatchBytes > 0, "max_batch_bytes must be positive");
         this.maxBatchBytes = parsedMaxBatchBytes;
       }
-      if (options.containsKey(CONFIG_BLOB_PACK_FILE_SIZE_THRESHOLD)) {
-        long parsed = Long.parseLong(options.get(CONFIG_BLOB_PACK_FILE_SIZE_THRESHOLD));
+      if (references.containsKey(CONFIG_BLOB_PACK_FILE_SIZE_THRESHOLD)) {
+        long parsed = Long.parseLong(references.get(CONFIG_BLOB_PACK_FILE_SIZE_THRESHOLD));
         Preconditions.checkArgument(parsed > 0, "blob_pack_file_size_threshold must be positive");
         this.blobPackFileSizeThreshold = parsed;
       }
@@ -670,9 +676,9 @@ public class LanceSparkWriteOptions implements Serializable {
      */
     public Builder withCatalogDefaults(LanceSparkCatalogConfig catalogConfig) {
       // Merge storage options: catalog options are defaults, current options override
-      Map<String, String> merged = new HashMap<>(catalogConfig.getStorageOptions());
-      merged.keySet().removeIf(TransactionProperties::isOption);
-      merged.putAll(this.storageOptions);
+      Map<String, String> defaults = new HashMap<>(catalogConfig.getStorageOptions());
+      defaults.keySet().removeIf(TransactionProperties::isOption);
+      Map<String, String> merged = TypedOptions.merge(defaults, this.storageOptions);
       this.indexCacheBackend = catalogConfig.getIndexCacheBackend();
       this.metadataCacheBackend = catalogConfig.getMetadataCacheBackend();
       Map<String, String> operationProperties = this.transactionProperties;

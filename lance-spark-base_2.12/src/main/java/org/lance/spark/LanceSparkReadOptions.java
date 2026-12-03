@@ -51,8 +51,13 @@ public class LanceSparkReadOptions implements Serializable {
   private static final long serialVersionUID = 5L;
 
   public static final String CONFIG_DATASET_URI = "path";
+
+  /** Compatibility spelling; new applications may use {@code push_down_filters}. */
   public static final String CONFIG_PUSH_DOWN_FILTERS = "pushDownFilters";
+
+  /** Compatibility spelling; new applications may use {@code push_down_function_predicates}. */
   public static final String CONFIG_PUSH_DOWN_FUNCTION_PREDICATES = "pushDownFunctionPredicates";
+
   public static final String CONFIG_BLOCK_SIZE = "block_size";
   public static final String CONFIG_VERSION = "version";
   public static final String CONFIG_BRANCH = "branch";
@@ -63,8 +68,13 @@ public class LanceSparkReadOptions implements Serializable {
   public static final String CONFIG_USE_SCALAR_INDEX = "use_scalar_index";
   public static final String CONFIG_RUNTIME_FILTER_MAX_KEYS = "runtime_filter_max_keys";
   public static final String CONFIG_RUNTIME_FILTER_MAX_BYTES = "runtime_filter_max_bytes";
+
+  /** Compatibility spelling; new applications may use {@code top_n_push_down}. */
   public static final String CONFIG_TOP_N_PUSH_DOWN = "topN_push_down";
+
   public static final String CONFIG_NEAREST = "nearest";
+
+  /** Compatibility spelling; new applications may use {@code full_text_query}. */
   public static final String CONFIG_FULL_TEXT_QUERY = "fullTextQuery";
 
   /**
@@ -203,7 +213,7 @@ public class LanceSparkReadOptions implements Serializable {
    * @return a new LanceSparkReadOptions
    */
   public static LanceSparkReadOptions from(Map<String, String> properties) {
-    String datasetUri = properties.get(CONFIG_DATASET_URI);
+    String datasetUri = TypedOptions.lookup(properties).get(CONFIG_DATASET_URI);
     if (datasetUri == null) {
       throw new IllegalArgumentException("Missing required option: " + CONFIG_DATASET_URI);
     }
@@ -662,8 +672,8 @@ public class LanceSparkReadOptions implements Serializable {
      */
     public Builder withCatalogDefaults(LanceSparkCatalogConfig catalogConfig) {
       // Merge storage options: catalog options are defaults, current options override
-      Map<String, String> merged = new HashMap<>(catalogConfig.getStorageOptions());
-      merged.putAll(this.storageOptions);
+      Map<String, String> merged =
+          TypedOptions.merge(catalogConfig.getStorageOptions(), this.storageOptions);
       this.indexCacheBackend = catalogConfig.getIndexCacheBackend();
       this.metadataCacheBackend = catalogConfig.getMetadataCacheBackend();
       return fromOptions(merged);
@@ -675,9 +685,9 @@ public class LanceSparkReadOptions implements Serializable {
      * both call sites stay in sync and catalog-level configs reach the typed fields.
      */
     private void parseTypedFlags(Map<String, String> opts) {
-      CaseInsensitiveStringMap references = new CaseInsensitiveStringMap(opts);
+      CaseInsensitiveStringMap references = new CaseInsensitiveStringMap(TypedOptions.lookup(opts));
       Preconditions.checkArgument(
-          !opts.containsKey(CONFIG_NEAREST),
+          !references.containsKey(CONFIG_NEAREST),
           "The nearest read option is no longer supported; use VECTOR_SEARCH table function");
       Preconditions.checkArgument(
           (references.containsKey(CONFIG_VERSION) ? 1 : 0)
@@ -685,15 +695,15 @@ public class LanceSparkReadOptions implements Serializable {
                   + (references.containsKey(CONFIG_TAG) ? 1 : 0)
               <= 1,
           "Specify only one of branch, tag, or version");
-      if (opts.containsKey(CONFIG_PUSH_DOWN_FILTERS)) {
-        this.pushDownFilters = Boolean.parseBoolean(opts.get(CONFIG_PUSH_DOWN_FILTERS));
+      if (references.containsKey(CONFIG_PUSH_DOWN_FILTERS)) {
+        this.pushDownFilters = Boolean.parseBoolean(references.get(CONFIG_PUSH_DOWN_FILTERS));
       }
-      if (opts.containsKey(CONFIG_PUSH_DOWN_FUNCTION_PREDICATES)) {
+      if (references.containsKey(CONFIG_PUSH_DOWN_FUNCTION_PREDICATES)) {
         this.pushDownFunctionPredicates =
-            Boolean.parseBoolean(opts.get(CONFIG_PUSH_DOWN_FUNCTION_PREDICATES));
+            Boolean.parseBoolean(references.get(CONFIG_PUSH_DOWN_FUNCTION_PREDICATES));
       }
-      if (opts.containsKey(CONFIG_BLOCK_SIZE)) {
-        this.blockSize = Integer.parseInt(opts.get(CONFIG_BLOCK_SIZE));
+      if (references.containsKey(CONFIG_BLOCK_SIZE)) {
+        this.blockSize = Integer.parseInt(references.get(CONFIG_BLOCK_SIZE));
       }
       if (references.containsKey(CONFIG_VERSION)) {
         this.ref = LanceRef.ofMain(Long.parseLong(references.get(CONFIG_VERSION)));
@@ -702,39 +712,39 @@ public class LanceSparkReadOptions implements Serializable {
       } else if (references.containsKey(CONFIG_TAG)) {
         this.ref = LanceRef.ofTag(references.get(CONFIG_TAG));
       }
-      if (opts.containsKey(CONFIG_INDEX_CACHE_SIZE)) {
-        this.indexCacheSize = Integer.parseInt(opts.get(CONFIG_INDEX_CACHE_SIZE));
+      if (references.containsKey(CONFIG_INDEX_CACHE_SIZE)) {
+        this.indexCacheSize = Integer.parseInt(references.get(CONFIG_INDEX_CACHE_SIZE));
       }
-      if (opts.containsKey(CONFIG_METADATA_CACHE_SIZE)) {
-        this.metadataCacheSize = Integer.parseInt(opts.get(CONFIG_METADATA_CACHE_SIZE));
+      if (references.containsKey(CONFIG_METADATA_CACHE_SIZE)) {
+        this.metadataCacheSize = Integer.parseInt(references.get(CONFIG_METADATA_CACHE_SIZE));
       }
-      if (opts.containsKey(CONFIG_BATCH_SIZE)) {
-        int parsedBatchSize = Integer.parseInt(opts.get(CONFIG_BATCH_SIZE));
+      if (references.containsKey(CONFIG_BATCH_SIZE)) {
+        int parsedBatchSize = Integer.parseInt(references.get(CONFIG_BATCH_SIZE));
         Preconditions.checkArgument(parsedBatchSize > 0, "batch_size must be positive");
         this.batchSize = parsedBatchSize;
       }
-      if (opts.containsKey(CONFIG_TOP_N_PUSH_DOWN)) {
-        this.topNPushDown = Boolean.parseBoolean(opts.get(CONFIG_TOP_N_PUSH_DOWN));
+      if (references.containsKey(CONFIG_TOP_N_PUSH_DOWN)) {
+        this.topNPushDown = Boolean.parseBoolean(references.get(CONFIG_TOP_N_PUSH_DOWN));
       }
-      if (opts.containsKey(CONFIG_FULL_TEXT_QUERY)) {
-        String json = opts.get(CONFIG_FULL_TEXT_QUERY);
+      if (references.containsKey(CONFIG_FULL_TEXT_QUERY)) {
+        String json = references.get(CONFIG_FULL_TEXT_QUERY);
         this.fullTextQuery = FullTextQueryUtils.stringToFullTextQuery(json);
       }
-      if (opts.containsKey(CONFIG_USE_SCALAR_INDEX)) {
-        this.useScalarIndex = Boolean.parseBoolean(opts.get(CONFIG_USE_SCALAR_INDEX));
+      if (references.containsKey(CONFIG_USE_SCALAR_INDEX)) {
+        this.useScalarIndex = Boolean.parseBoolean(references.get(CONFIG_USE_SCALAR_INDEX));
       }
-      if (opts.containsKey(CONFIG_RUNTIME_FILTER_MAX_KEYS)) {
-        runtimeFilterMaxKeys(Integer.parseInt(opts.get(CONFIG_RUNTIME_FILTER_MAX_KEYS)));
+      if (references.containsKey(CONFIG_RUNTIME_FILTER_MAX_KEYS)) {
+        runtimeFilterMaxKeys(Integer.parseInt(references.get(CONFIG_RUNTIME_FILTER_MAX_KEYS)));
       }
-      if (opts.containsKey(CONFIG_RUNTIME_FILTER_MAX_BYTES)) {
-        runtimeFilterMaxBytes(Integer.parseInt(opts.get(CONFIG_RUNTIME_FILTER_MAX_BYTES)));
+      if (references.containsKey(CONFIG_RUNTIME_FILTER_MAX_BYTES)) {
+        runtimeFilterMaxBytes(Integer.parseInt(references.get(CONFIG_RUNTIME_FILTER_MAX_BYTES)));
       }
-      if (opts.containsKey(CONFIG_EXECUTOR_CREDENTIAL_REFRESH)) {
+      if (references.containsKey(CONFIG_EXECUTOR_CREDENTIAL_REFRESH)) {
         this.executorCredentialRefresh =
-            Boolean.parseBoolean(opts.get(CONFIG_EXECUTOR_CREDENTIAL_REFRESH));
+            Boolean.parseBoolean(references.get(CONFIG_EXECUTOR_CREDENTIAL_REFRESH));
       }
-      if (opts.containsKey(CONFIG_ARROW_BATCH_READS)) {
-        this.arrowBatchReads = Boolean.parseBoolean(opts.get(CONFIG_ARROW_BATCH_READS));
+      if (references.containsKey(CONFIG_ARROW_BATCH_READS)) {
+        this.arrowBatchReads = Boolean.parseBoolean(references.get(CONFIG_ARROW_BATCH_READS));
       }
     }
 

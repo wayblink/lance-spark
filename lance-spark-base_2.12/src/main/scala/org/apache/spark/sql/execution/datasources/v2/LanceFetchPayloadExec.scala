@@ -13,6 +13,7 @@
  */
 package org.apache.spark.sql.execution.datasources.v2
 
+import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
@@ -232,6 +233,11 @@ case class LanceFetchPayloadExec(
             batch.close()
             batch = null
           }
+        }
+
+        private val context = TaskContext.get()
+        if (context != null) {
+          context.addTaskCompletionListener[Unit](_ => releaseBatch())
         }
 
         override def hasNext: Boolean = {

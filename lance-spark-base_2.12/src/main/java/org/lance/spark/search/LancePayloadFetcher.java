@@ -26,11 +26,13 @@ import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.spark.TaskContext;
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnVector;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
+import org.apache.spark.util.TaskCompletionListener;
 
 import java.io.IOException;
 import java.io.Serializable;
@@ -71,6 +73,27 @@ import java.util.NoSuchElementException;
  */
 public final class LancePayloadFetcher implements Serializable {
   private static final long serialVersionUID = 748193927461839271L;
+
+  private interface BatchIterator extends Iterator<ColumnarBatch>, AutoCloseable {
+    @Override
+    void close();
+  }
+
+  private static BatchIterator closeOnTaskCompletion(BatchIterator iterator) {
+    TaskContext context = TaskContext.get();
+    if (context != null) {
+      context.addTaskCompletionListener((TaskCompletionListener) task -> iterator.close());
+    }
+    return iterator;
+  }
+
+  private static void closeAfterFailure(BatchIterator iterator, Throwable failure) {
+    try {
+      iterator.close();
+    } catch (RuntimeException | Error closeFailure) {
+      failure.addSuppressed(closeFailure);
+    }
+  }
 
   /** The column {@link #fetch} asks for in addition to the payload, to verify the mapping. */
   public static final String ROW_ID_COLUMN = "_rowid";
@@ -242,7 +265,7 @@ public final class LancePayloadFetcher implements Serializable {
     if (!hasPayload()) {
       // A plan whose payload columns were all pruned away still needs the narrow columns, and
       // opening the dataset again would only add an unnecessary snapshot read.
-      return narrowOnly(rowIds, distances, queryIndexes);
+      return closeOnTaskCompletion(narrowOnly(rowIds, distances, queryIndexes));
     }
 
     requirePinnedVersion(source.readOptions());
@@ -270,50 +293,87 @@ public final class LancePayloadFetcher implements Serializable {
           e);
     }
 
-    final int requests = rowsPerRequest(dataset.getSchema(), payloadColumns, maxRowsPerRequest);
+    final int requests;
+    try {
+      requests = rowsPerRequest(dataset.getSchema(), payloadColumns, maxRowsPerRequest);
+    } catch (RuntimeException | Error e) {
+      try {
+        lease.close();
+      } catch (RuntimeException | Error closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
+    }
     final List<String> requestedColumns = requestedColumns();
 
-    return new Iterator<ColumnarBatch>() {
-      private int windowStart;
-      private Iterator<ColumnarBatch> window = Collections.emptyIterator();
-      private boolean closed;
+    return closeOnTaskCompletion(
+        new BatchIterator() {
+          private int windowStart;
+          private BatchIterator window;
+          private boolean closed;
 
-      @Override
-      public boolean hasNext() {
-        while (!window.hasNext()) {
-          if (windowStart >= rowIds.length) {
-            close();
-            return false;
+          @Override
+          public boolean hasNext() {
+            if (closed) {
+              return false;
+            }
+            try {
+              while (window == null || !window.hasNext()) {
+                if (window != null) {
+                  window.close();
+                  window = null;
+                }
+                if (windowStart >= rowIds.length) {
+                  close();
+                  return false;
+                }
+                int count = Math.min(requests, rowIds.length - windowStart);
+                window =
+                    request(
+                        rowIds,
+                        distances,
+                        queryIndexes,
+                        windowStart,
+                        count,
+                        requestedColumns,
+                        dataset);
+                windowStart += count;
+              }
+              return true;
+            } catch (RuntimeException | Error e) {
+              closeAfterFailure(this, e);
+              throw e;
+            }
           }
-          int count = Math.min(requests, rowIds.length - windowStart);
-          window =
-              request(
-                  rowIds, distances, queryIndexes, windowStart, count, requestedColumns, dataset);
-          windowStart += count;
-        }
-        return true;
-      }
 
-      @Override
-      public ColumnarBatch next() {
-        if (!hasNext()) {
-          throw new NoSuchElementException("no more deferred search payload batches");
-        }
-        return window.next();
-      }
+          @Override
+          public ColumnarBatch next() {
+            if (!hasNext()) {
+              throw new NoSuchElementException("no more deferred search payload batches");
+            }
+            return window.next();
+          }
 
-      private void close() {
-        if (closed) {
-          return;
-        }
-        closed = true;
-        lease.close();
-      }
-    };
+          @Override
+          public void close() {
+            if (closed) {
+              return;
+            }
+            closed = true;
+            try {
+              if (window != null) {
+                window.close();
+                window = null;
+              }
+            } finally {
+              lease.close();
+            }
+          }
+        });
   }
 
   /** One {@code takeRows} request: reads {@code count} row ids starting at {@code start}. */
-  private Iterator<ColumnarBatch> request(
+  private BatchIterator request(
       final long[] rowIds,
       final float[] distances,
       final int[] queryIndexes,
@@ -333,26 +393,46 @@ public final class LancePayloadFetcher implements Serializable {
           "Failed to read deferred search payload for " + count + " row ids starting at " + start,
           e);
     }
-    if (metrics != null) {
-      metrics.add(1, 0L, 0L);
+    try {
+      if (metrics != null) {
+        metrics.add(1, 0L, 0L);
+      }
+    } catch (RuntimeException | Error e) {
+      try {
+        reader.close();
+      } catch (IOException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
     }
-    return new Iterator<ColumnarBatch>() {
+    return new BatchIterator() {
       private int position;
       private ColumnarBatch next;
+      private ColumnarBatch current;
       private boolean closed;
 
       @Override
       public boolean hasNext() {
+        if (closed) {
+          return false;
+        }
         if (next != null) {
           return true;
         }
         try {
+          if (current != null) {
+            current.close();
+            current = null;
+          }
           while (next == null && reader.loadNextBatch()) {
             next = toColumnarBatch(reader.getVectorSchemaRoot());
           }
         } catch (IOException e) {
-          close();
+          closeAfterFailure(this, e);
           throw new IllegalStateException("Failed to read deferred search payload", e);
+        } catch (RuntimeException | Error e) {
+          closeAfterFailure(this, e);
+          throw e;
         }
         if (next == null) {
           if (position != count) {
@@ -378,6 +458,7 @@ public final class LancePayloadFetcher implements Serializable {
         }
         ColumnarBatch batch = next;
         next = null;
+        current = batch;
         return batch;
       }
 
@@ -431,62 +512,82 @@ public final class LancePayloadFetcher implements Serializable {
         }
 
         OnHeapColumnVector[] narrow = OnHeapColumnVector.allocateColumns(rows, narrowFields);
-        for (int i = 0; i < narrow.length; i++) {
-          String name = narrowFields[i].name();
-          if (name.equals(rankingColumn)) {
-            for (int row = 0; row < rows; row++) {
-              narrow[i].putFloat(row, distances[start + position + row]);
+        try {
+          for (int i = 0; i < narrow.length; i++) {
+            String name = narrowFields[i].name();
+            if (name.equals(rankingColumn)) {
+              for (int row = 0; row < rows; row++) {
+                narrow[i].putFloat(row, distances[start + position + row]);
+              }
+            } else if (ROW_ID_COLUMN.equals(name)) {
+              for (int row = 0; row < rows; row++) {
+                narrow[i].putLong(row, rowIds[start + position + row]);
+              }
+            } else if (LanceSearchProjection.QUERY_INDEX.equals(name)) {
+              for (int row = 0; row < rows; row++) {
+                narrow[i].putInt(row, queryIndexes[start + position + row]);
+              }
+            } else {
+              close();
+              throw new IllegalStateException(
+                  "Column '" + name + "' is not a narrow search column");
             }
-          } else if (ROW_ID_COLUMN.equals(name)) {
-            for (int row = 0; row < rows; row++) {
-              narrow[i].putLong(row, rowIds[start + position + row]);
-            }
-          } else if (LanceSearchProjection.QUERY_INDEX.equals(name)) {
-            for (int row = 0; row < rows; row++) {
-              narrow[i].putInt(row, queryIndexes[start + position + row]);
-            }
-          } else {
-            close();
-            throw new IllegalStateException("Column '" + name + "' is not a narrow search column");
           }
-        }
 
-        StructField[] fields = schema.fields();
-        ColumnVector[] vectors = new ColumnVector[fields.length];
-        for (int i = 0; i < narrow.length; i++) {
-          vectors[narrowPositions[i]] = narrow[i];
-        }
-        for (int column = 0; column < fields.length; column++) {
-          if (vectors[column] != null) {
-            continue;
+          StructField[] fields = schema.fields();
+          ColumnVector[] vectors = new ColumnVector[fields.length];
+          for (int i = 0; i < narrow.length; i++) {
+            vectors[narrowPositions[i]] = narrow[i];
           }
-          String name = fields[column].name();
-          FieldVector field = payloadFields.get(name);
-          if (field == null) {
-            close();
-            throw new IllegalStateException(
-                "Deferred payload fetch did not return column '" + name + "'");
+          for (int column = 0; column < fields.length; column++) {
+            if (vectors[column] != null) {
+              continue;
+            }
+            String name = fields[column].name();
+            FieldVector field = payloadFields.get(name);
+            if (field == null) {
+              close();
+              throw new IllegalStateException(
+                  "Deferred payload fetch did not return column '" + name + "'");
+            }
+            decodedBytes += field.getBufferSize();
+            vectors[column] = new LanceArrowColumnVector(field, false);
           }
-          decodedBytes += field.getBufferSize();
-          vectors[column] = new LanceArrowColumnVector(field, false);
+          ColumnarBatch sparkBatch = new ColumnarBatch(vectors, rows);
+          position += rows;
+          if (metrics != null) {
+            metrics.add(0, rows, decodedBytes);
+          }
+          return sparkBatch;
+        } catch (RuntimeException | Error e) {
+          for (OnHeapColumnVector vector : narrow) {
+            vector.close();
+          }
+          throw e;
         }
-        ColumnarBatch sparkBatch = new ColumnarBatch(vectors, rows);
-        position += rows;
-        if (metrics != null) {
-          metrics.add(0, rows, decodedBytes);
-        }
-        return sparkBatch;
       }
 
-      private void close() {
+      @Override
+      public void close() {
         if (closed) {
           return;
         }
         closed = true;
         try {
-          reader.close();
-        } catch (IOException ignored) {
-          // best effort: the response bytes are already in memory
+          if (next != null) {
+            next.close();
+            next = null;
+          }
+          if (current != null) {
+            current.close();
+            current = null;
+          }
+        } finally {
+          try {
+            reader.close();
+          } catch (IOException ignored) {
+            // best effort: preserve the original task failure
+          }
         }
       }
     };
@@ -526,7 +627,7 @@ public final class LancePayloadFetcher implements Serializable {
   }
 
   /** Emits only the narrow columns, for a plan whose payload columns were all pruned away. */
-  private Iterator<ColumnarBatch> narrowOnly(
+  private BatchIterator narrowOnly(
       final long[] rowIds, final float[] distances, final int[] queryIndexes) {
     final int rows = rowIds.length;
     final StructField[] fields = schema.fields();
@@ -552,8 +653,9 @@ public final class LancePayloadFetcher implements Serializable {
       vectors[narrowPositions[i]] = narrow[i];
     }
     final ColumnarBatch batch = new ColumnarBatch(vectors, rows);
-    return new Iterator<ColumnarBatch>() {
+    return new BatchIterator() {
       private boolean consumed;
+      private boolean closed;
 
       @Override
       public boolean hasNext() {
@@ -567,6 +669,15 @@ public final class LancePayloadFetcher implements Serializable {
         }
         consumed = true;
         return batch;
+      }
+
+      @Override
+      public void close() {
+        if (!closed) {
+          closed = true;
+          consumed = true;
+          batch.close();
+        }
       }
     };
   }

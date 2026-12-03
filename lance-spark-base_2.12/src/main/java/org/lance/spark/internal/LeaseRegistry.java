@@ -310,7 +310,7 @@ public final class LeaseRegistry<T extends AutoCloseable> {
     List<T> victims = new ArrayList<>();
     Entry<T> owned = null;
     Entry<T> join = null;
-    T uncached = null;
+    Handle<T> cached = null;
     boolean openUncached = false;
 
     synchronized (lock) {
@@ -329,9 +329,8 @@ public final class LeaseRegistry<T extends AutoCloseable> {
             entry.lastUsedNanos = now;
             hits++;
             T value = entry.value;
-            return new Handle<>(value, () -> release(entry), true, false);
-          }
-          if (entry.refs == 0) {
+            cached = new Handle<>(value, () -> release(entry), true, false);
+          } else if (entry.refs == 0) {
             // Aged out: drop it and open a fresh one, which rebuilds the namespace client.
             entries.remove(key);
             evictLocked(entry, victims);
@@ -352,6 +351,10 @@ public final class LeaseRegistry<T extends AutoCloseable> {
       }
     }
     closeAll(victims);
+
+    if (cached != null) {
+      return cached;
+    }
 
     if (openUncached) {
       T value = opener.open();
@@ -427,6 +430,7 @@ public final class LeaseRegistry<T extends AutoCloseable> {
           entries.remove(entry.key, entry);
           evictLocked(entry, victims);
         }
+        trimLocked(now, victims);
       }
     }
     closeAll(victims);

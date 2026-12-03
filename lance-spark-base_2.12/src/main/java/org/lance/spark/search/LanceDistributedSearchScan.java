@@ -592,7 +592,17 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     List<LanceDistributedSearchInputPartition> units = new ArrayList<>();
     DatasetLeaseSettings leaseSettings = DatasetLeaseSettings.fromActiveSession();
     List<String> hosts = preferredHosts();
-    if (shouldGroupSegments(indexedQuery, liveSegments, hosts)) {
+    boolean grouped = shouldGroupSegments(indexedQuery, liveSegments, hosts);
+    if (!grouped) {
+      LOG.info(
+          "Distributed vector search keeps one task per segment: hosts={}, segments={}, batch={}, "
+              + "groupingEnabled={}",
+          hosts.size(),
+          liveSegments.size(),
+          indexedQuery.isBatch(),
+          groupingEnabled());
+    }
+    if (grouped) {
       units.addAll(
           groupedIndexUnits(indexedQuery, liveSegments, segmentBytes, hosts, leaseSettings));
     } else {
@@ -664,11 +674,12 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
 
   /** Whether grouping is switched on, read from the active session like the affinity switch. */
   private boolean groupingEnabled() {
-    try {
-      return SegmentAffinity.groupingEnabled(SparkSession.active());
-    } catch (RuntimeException e) {
+    SparkSession spark = planningSession();
+    if (spark == null) {
+      LOG.warn("Distributed vector search cannot read the grouping switch without a session");
       return false;
     }
+    return SegmentAffinity.groupingEnabled(spark);
   }
 
   /**
@@ -757,16 +768,46 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     if (affinityHostsOverride != null) {
       return affinityHostsOverride;
     }
-    try {
-      SparkSession spark = SparkSession.active();
-      if (!SegmentAffinity.enabled(spark)) {
-        return Collections.emptyList();
-      }
-      return SegmentAffinity.executorHosts(spark.sparkContext());
-    } catch (RuntimeException e) {
-      // Planning outside an active session (unit tests) simply leaves placement to Spark.
+    SparkSession spark = planningSession();
+    if (spark == null) {
+      // Planning can run on a thread that never bound a session; silently dropping the placement
+      // would turn grouping off without saying so.
+      LOG.warn("Distributed vector search plans without an active session: units are unplaced");
       return Collections.emptyList();
     }
+    try {
+      // Grouping is affinity plus a chunk budget: it cannot place a task without the host. Asking
+      // for grouping and then doing nothing because the separate affinity switch is off is the one
+      // outcome a caller cannot see, so grouping implies affinity.
+      if (!SegmentAffinity.enabled(spark) && !groupingEnabled()) {
+        LOG.info(
+            "Distributed vector search plans unplaced: neither segment affinity nor segment "
+                + "grouping is on");
+        return Collections.emptyList();
+      }
+      List<String> hosts = SegmentAffinity.executorHosts(spark.sparkContext());
+      if (hosts.isEmpty()) {
+        LOG.warn("Distributed vector search plans unplaced: no executor host is visible yet");
+      }
+      return hosts;
+    } catch (RuntimeException e) {
+      LOG.warn("Distributed vector search plans unplaced: cannot resolve executor hosts", e);
+      return Collections.emptyList();
+    }
+  }
+
+  /**
+   * The session planning should read its conf and SparkContext from. {@code active()} is a thread
+   * local and returns nothing when Spark itself drives the call, so fall back to the default
+   * session instead of silently planning unplaced.
+   */
+  private static SparkSession planningSession() {
+    scala.Option<SparkSession> active = SparkSession.getActiveSession();
+    if (active.isDefined()) {
+      return active.get();
+    }
+    scala.Option<SparkSession> fallback = SparkSession.getDefaultSession();
+    return fallback.isDefined() ? fallback.get() : null;
   }
 
   /**

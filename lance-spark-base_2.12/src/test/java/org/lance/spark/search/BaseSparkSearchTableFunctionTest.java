@@ -285,10 +285,16 @@ public abstract class BaseSparkSearchTableFunctionTest {
       spark.sql(
           "INSERT INTO "
               + table
+              // Distinct term frequencies keep every BM25 score unique: with all nine rows tied,
+              // each plan is free to pick a different two and the row-by-row comparison would be
+              // checking an arbitrary tie-break rather than the index segment handling.
               + " SELECT /*+ COALESCE(1) */ * FROM VALUES "
-              + "(" + base + ", 'alpha beta', array_repeat(CAST(" + base + " AS FLOAT),8)), "
-              + "(" + (base + 1) + ", 'alpha beta', array_repeat(CAST(" + (base + 1) + " AS FLOAT),8)), "
-              + "(" + (base + 2) + ", 'alpha beta', array_repeat(CAST(" + (base + 2) + " AS FLOAT),8)) "
+              + "(" + base + ", '" + repeated("alpha", 3 * base + 1) + " beta', "
+              + "array_repeat(CAST(" + base + " AS FLOAT),8)), "
+              + "(" + (base + 1) + ", '" + repeated("alpha", 3 * base + 2) + " beta', "
+              + "array_repeat(CAST(" + (base + 1) + " AS FLOAT),8)), "
+              + "(" + (base + 2) + ", '" + repeated("alpha", 3 * base + 3) + " beta', "
+              + "array_repeat(CAST(" + (base + 2) + " AS FLOAT),8)) "
               + "AS t(id,body,vector)");
     }
     spark.sql(
@@ -985,6 +991,17 @@ public abstract class BaseSparkSearchTableFunctionTest {
 
   private List<Integer> idsOf(Dataset<Row> rows) {
     return rows.collectAsList().stream().map(row -> row.getInt(0)).collect(Collectors.toList());
+  }
+
+  private static String repeated(String token, int count) {
+    StringBuilder text = new StringBuilder();
+    for (int i = 0; i < count; i++) {
+      if (i > 0) {
+        text.append(' ');
+      }
+      text.append(token);
+    }
+    return text.toString();
   }
 
   private String createVectorTable() {

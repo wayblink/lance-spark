@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
 import org.apache.spark.unsafe.types.UTF8String;
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
@@ -683,6 +684,7 @@ public final class LancePayloadFetcher implements Serializable {
     };
   }
 
+
   private OnHeapColumnVector[] narrowVectors(InternalRow[] winners, int start, int count) {
     OnHeapColumnVector[] vectors = OnHeapColumnVector.allocateColumns(count, narrowFields);
     try {
@@ -726,6 +728,25 @@ public final class LancePayloadFetcher implements Serializable {
       }
       throw failure;
     }
+  }
+
+  /**
+   * Candidate rows are reused between iterations, and a string or binary value read from one is a
+   * view over that row's bytes. Both hybrid stages outlive the current row - the merge retains
+   * payload for the winners and the final fetch collects the ranked rows before running - so a
+   * retained view would show the last row's bytes. Copy variable-length values first.
+   */
+  public static Object copyVariableLengthValue(Object value, DataType type) {
+    if (value == null) {
+      return null;
+    }
+    if (DataTypes.StringType.equals(type)) {
+      return ((UTF8String) value).copy();
+    }
+    if (DataTypes.BinaryType.equals(type)) {
+      return ((byte[]) value).clone();
+    }
+    return value;
   }
 
   List<String> getPayloadColumns() {

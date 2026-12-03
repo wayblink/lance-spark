@@ -616,7 +616,9 @@ object LanceSearchTableFunctions {
       .readOptions(pinned)
       .initialStorageOptions(resolved.table.getInitialStorageOptions)
       .version(pinned.getRef.getVersionNumber.get)
-      .outputColumns((Seq(RowIdColumn) ++ carried.map(_.name)).asJava)
+      // `_rowid` is a virtual column: it comes from withRowId, never from the projection. Asking
+      // for it as a data column too returns a second, per-fragment row id in the same response.
+      .outputColumns(carried.map(_.name).toSeq.asJava)
       .withRowId(true).build()
     val vectorSchema = StructType(Seq(
       StructField(RowIdColumn, DataTypes.LongType, nullable = false),

@@ -19,8 +19,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow,
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, Distribution, Partitioning, SinglePartition}
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.types.{BinaryType, DataType, StringType, StructField, StructType}
-import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.sql.types.{StructField, StructType}
 
 /**
  * Both raw scan branches feed one shuffle stage through Union. A single reduce task consumes
@@ -75,7 +74,7 @@ case class LanceHybridRrfExec(
         val value = if (row.isNullAt(metricPosition)) None else Some(row.getFloat(metricPosition))
         val carried = payloadPositions.zip(payloadTypes).map { case (position, dataType) =>
           if (row.isNullAt(position)) null
-          else copyVariableLength(row.get(position, dataType), dataType)
+          else LancePayloadFetcher.copyVariableLengthValue(row.get(position, dataType), dataType)
         }
         row.getInt(sidePosition) match {
           case 0 => merge.addVector(id, value, carried)
@@ -96,18 +95,6 @@ case class LanceHybridRrfExec(
         project(new GenericInternalRow(values)).copy()
       }
     }
-  }
-
-  /**
-   * The candidate row Spark hands to this node is reused between iterations, and a string or
-   * binary value read from it is a view over that row's bytes. The merge keeps values for the
-   * final winners, so a retained view would show the last candidate's bytes instead of its own.
-   * Copy the variable-length payload before storing it.
-   */
-  private def copyVariableLength(value: Any, dataType: DataType): Any = dataType match {
-    case StringType => value.asInstanceOf[UTF8String].copy()
-    case BinaryType => value.asInstanceOf[Array[Byte]].clone()
-    case _ => value
   }
 
   override protected def withNewChildInternal(newChild: SparkPlan): LanceHybridRrfExec =

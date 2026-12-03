@@ -162,8 +162,11 @@ case class LanceFetchPayloadExec(
         Some(
           child.execute().mapPartitions { rows =>
             rows.map { row =>
+              // The child reuses its row between iterations, so a string or binary value is a view
+              // over that row's bytes. These winners outlive the iteration, so copy them.
               val values = narrowIndexes.zipWithIndex.map { case (position, index) =>
-                if (row.isNullAt(position)) null else row.get(position, narrowTypes(index))
+                if (row.isNullAt(position)) null
+                else LancePayloadFetcher.copyVariableLengthValue(row.get(position, narrowTypes(index)), narrowTypes(index))
               }.toArray[Any]
               new GenericInternalRow(values): InternalRow
             }

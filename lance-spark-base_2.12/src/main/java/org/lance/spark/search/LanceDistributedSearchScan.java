@@ -92,6 +92,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   private final String scanId = UUID.randomUUID().toString();
   private transient long driverPlanningTimeNs;
   private transient long driverIndexDiscoveryTimeNs;
+  private transient boolean metadataCacheHit;
   private transient String resolvedSelection;
 
   /** Tests only: plan against this host list instead of the session's executors. */
@@ -170,6 +171,11 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     return this;
   }
 
+  /** Tests only: whether task partitions have already been planned and cached. */
+  boolean hasPlannedPartitionsForTest() {
+    return plannedPartitions != null;
+  }
+
   /** Tests only: plans against {@code hosts} instead of the session's executors. */
   void pinToHostsForTest(List<String> hosts) {
     this.affinityHostsOverride = hosts == null ? null : new ArrayList<>(hosts);
@@ -227,6 +233,23 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     };
   }
 
+  /**
+   * Validates index/column/metric selection without planning or caching task partitions.
+   *
+   * <p>Hybrid planning uses this before it commits to distributed execution. Partition planning must
+   * stay lazy until Spark schedules the scan, when executor hosts are visible; otherwise an early
+   * {@code EXPLAIN} can freeze an empty affinity list for every later execution.
+   */
+  public void validateSelection() {
+    try (Dataset dataset =
+        Utils.openDatasetBuilder(query.getReadOptions())
+            .initialStorageOptions(query.getInitialStorageOptions())
+            .build()) {
+      LanceRef pinnedRef = Utils.pinOpenedRef(dataset, query.getReadOptions().getRef());
+      loadSnapshot(dataset, pinnedRef);
+    }
+  }
+
   @Override
   public synchronized InputPartition[] planInputPartitions() {
     if (plannedPartitions == null) {
@@ -276,31 +299,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     try {
       LanceRef pinnedRef = Utils.pinOpenedRef(dataset, query.getReadOptions().getRef());
       LanceSparkReadOptions pinnedOptions = query.getReadOptions().withRef(pinnedRef);
-      SearchPlanCache<PlanSnapshot> cache = metadataCache();
-      SearchPlanCache.Key cacheKey = cacheKey(pinnedRef);
-      PlanSnapshot snapshot = cache == null ? null : cache.get(cacheKey);
-      boolean metadataHit = snapshot != null;
-      if (snapshot == null) {
-        snapshot = discover(dataset);
-        // A discovery that fell back to flat KNN because the index listing failed is not a fact
-        // about this version: caching it would keep searching flat until eviction.
-        if (cache != null && !snapshot.discoveryFailed) {
-          cache.put(cacheKey, snapshot);
-        }
-      }
-      resolvedSelection = snapshot.liveSegments.isEmpty() ? "exact-flat" : snapshot.indexName;
-      if (snapshot.liveSegments.isEmpty()
-          && !snapshot.fragments.isEmpty()
-          && query.getDistanceType() != null
-          && !Boolean.TRUE.equals(query.getBypassVectorIndex())
-          && query.getIndexName() == null) {
-        LOG.warn(
-            "Vector search uses exact flat fallback: no usable index for distance_type '{}'; "
-                + "snapshot={}, metadataCacheHit={}",
-            query.getDistanceType(),
-            pinnedRef,
-            metadataHit);
-      }
+      PlanSnapshot snapshot = loadSnapshot(dataset, pinnedRef);
       if (snapshot.fragments.isEmpty()) {
         LOG.info("Lance distributed vector search: empty dataset, returning empty result");
         return new InputPartition[0];
@@ -359,12 +358,42 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
           indexedCount,
           units.size() - indexedCount,
           resolvedQuery.getK(),
-          metadataHit);
+          metadataCacheHit);
 
       return units.toArray(new InputPartition[0]);
     } finally {
       dataset.close();
     }
+  }
+
+  /** Loads and caches version-scoped discovery without creating task partitions. */
+  private PlanSnapshot loadSnapshot(Dataset dataset, LanceRef pinnedRef) {
+    SearchPlanCache<PlanSnapshot> cache = metadataCache();
+    SearchPlanCache.Key key = cacheKey(pinnedRef);
+    PlanSnapshot snapshot = cache == null ? null : cache.get(key);
+    metadataCacheHit = snapshot != null;
+    if (snapshot == null) {
+      snapshot = discover(dataset);
+      // A discovery that fell back to flat KNN because the index listing failed is not a fact
+      // about this version: caching it would keep searching flat until eviction.
+      if (cache != null && !snapshot.discoveryFailed) {
+        cache.put(key, snapshot);
+      }
+    }
+    resolvedSelection = snapshot.liveSegments.isEmpty() ? "exact-flat" : snapshot.indexName;
+    if (snapshot.liveSegments.isEmpty()
+        && !snapshot.fragments.isEmpty()
+        && query.getDistanceType() != null
+        && !Boolean.TRUE.equals(query.getBypassVectorIndex())
+        && query.getIndexName() == null) {
+      LOG.warn(
+          "Vector search uses exact flat fallback: no usable index for distance_type '{}'; "
+              + "snapshot={}, metadataCacheHit={}",
+          query.getDistanceType(),
+          pinnedRef,
+          metadataCacheHit);
+    }
+    return snapshot;
   }
 
   /**

@@ -179,8 +179,8 @@ correct native partial-coverage BM25: scores and rankings can still change after
 or a rebuild, as described above. Use a fully indexed snapshot for corpus-relative ranking.
 
 Scores and ordering are the same as the default path for fully covered snapshots when scores do
-not tie. The distributed merge orders tied scores on `_score` alone, so which tied row survives
-the global limit is not defined.
+not tie. When the query orders by `_score DESC` alone, the distributed merge has no secondary key,
+so which tied row survives the global limit is not defined.
 Use `ORDER BY _score DESC, _rowid ASC` when a stable total order is required; that multi-key sort
 also supports distributed top-k: each segment breaks score ties by row id before truncation, and
 Spark applies the same global ordering. Other secondary keys, descending row ids, and additional

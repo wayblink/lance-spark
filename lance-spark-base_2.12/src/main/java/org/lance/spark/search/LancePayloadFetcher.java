@@ -29,6 +29,7 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.TaskContext;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
+import org.apache.spark.unsafe.types.UTF8String;
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
@@ -692,10 +693,24 @@ public final class LancePayloadFetcher implements Serializable {
             vectors[column].putNull(row);
           } else if (narrowFields[column].dataType().equals(DataTypes.FloatType)) {
             vectors[column].putFloat(row, winner.getFloat(column));
-          } else if (narrowFields[column].dataType().equals(DataTypes.LongType)) {
+          } else if (narrowFields[column].dataType().equals(DataTypes.LongType) ||
+              narrowFields[column].dataType().equals(DataTypes.TimestampType)) {
             vectors[column].putLong(row, winner.getLong(column));
-          } else if (narrowFields[column].dataType().equals(DataTypes.IntegerType)) {
+          } else if (narrowFields[column].dataType().equals(DataTypes.IntegerType) ||
+              narrowFields[column].dataType().equals(DataTypes.DateType)) {
             vectors[column].putInt(row, winner.getInt(column));
+          } else if (narrowFields[column].dataType().equals(DataTypes.DoubleType)) {
+            vectors[column].putDouble(row, winner.getDouble(column));
+          } else if (narrowFields[column].dataType().equals(DataTypes.BooleanType)) {
+            vectors[column].putBoolean(row, winner.getBoolean(column));
+          } else if (narrowFields[column].dataType().equals(DataTypes.ByteType)) {
+            vectors[column].putByte(row, winner.getByte(column));
+          } else if (narrowFields[column].dataType().equals(DataTypes.ShortType)) {
+            vectors[column].putShort(row, winner.getShort(column));
+          } else if (narrowFields[column].dataType().equals(DataTypes.StringType)) {
+            vectors[column].putString(row, (UTF8String) winner.get(column, DataTypes.StringType));
+          } else if (narrowFields[column].dataType().equals(DataTypes.BinaryType)) {
+            vectors[column].putBytes(row, (byte[]) winner.get(column, DataTypes.BinaryType));
           } else {
             throw new IllegalStateException(
                 "Unsupported narrow search type: " + narrowFields[column].dataType());

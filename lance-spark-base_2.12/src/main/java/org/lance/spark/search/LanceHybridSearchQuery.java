@@ -67,8 +67,8 @@ public class LanceHybridSearchQuery implements Serializable {
     if (offset != null && offset < 0) {
       throw new IllegalArgumentException("offset must be non-negative");
     }
-    if (rrfK == null || rrfK <= 0.0f) {
-      throw new IllegalArgumentException("rrf_k must be positive");
+    if (rrfK == null || !Float.isFinite(rrfK) || rrfK <= 0.0f) {
+      throw new IllegalArgumentException("rrf_k must be finite and positive");
     }
     this.vectorQuery = vectorQuery;
     this.fullTextQuery = fullTextQuery;

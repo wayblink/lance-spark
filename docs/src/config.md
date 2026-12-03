@@ -224,7 +224,9 @@ on executors.
 `HYBRID_SEARCH` uses distributed execution only when both this switch and
 `spark.sql.lance.search.fts.distributed.enabled` are enabled and its query is eligible. Its payload
 policy is independent of `spark.sql.lance.search.payload.deferral.mode`; chunk-row and fetch-task
-settings still apply to the final fetch. See [hybrid execution](operations/dql/hybrid-search.md#execution).
+settings still apply to the final fetch. The namespace fallback keeps the `queryTable` path and does
+not require driver object-store access; pass `version` explicitly when both fallback searches must
+read the same snapshot. See [hybrid execution](operations/dql/hybrid-search.md#execution).
 
 Distributed search opens the Lance dataset from executors, so each executor must have network
 access to the backing object store. Storage credentials may come from the configured namespace;

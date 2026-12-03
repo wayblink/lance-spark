@@ -75,6 +75,15 @@ class LanceDistributedSearchScanTest {
   }
 
   @Test
+  void selectionValidationDoesNotFreezeTaskPartitions() {
+    LanceDistributedSearchScan scan = scanForPlanning(TestUtils.TestTable1Config.datasetUri);
+    scan.validateSelection();
+    assertFalse(scan.hasPlannedPartitionsForTest(), "validation must not cache task partitions");
+    scan.planInputPartitions();
+    assertTrue(scan.hasPlannedPartitionsForTest());
+  }
+
+  @Test
   void driverPlanningMetricsAreSnapshotsRatherThanRepeatedAccumulation() {
     // Planning needs only this real fixture's manifest/schema/index listing; no nearest scan runs.
     LanceDistributedSearchScan scan = scanForPlanning(TestUtils.TestTable1Config.datasetUri);

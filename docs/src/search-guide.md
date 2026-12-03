@@ -522,11 +522,11 @@ FROM HYBRID_SEARCH(
 ORDER BY _relevance_score DESC;
 ```
 
-`candidates` 是每侧参与融合的候选数，默认 `num_results + offset`；显式值小于该下限时会被提升到 `num_results + offset`。`rrf_k` 默认 `60.0` 且必须大于 0。
+`candidates` 是每侧参与融合的候选数，默认 `num_results + offset`；显式值小于该下限时会被提升到 `num_results + offset`。`rrf_k` 默认 `60.0` 且必须为有限正数。
 
-两侧分布式开关同时开启、恰好一个显式 `search_columns`、无 `filter`、FTS 索引覆盖全部 fragment 时，`HYBRID_SEARCH` 走分布式执行：向量段任务和文本段任务经一次 Union/exchange 进入全局 `LanceHybridRrf`，每侧先保留全局 `candidates` 个不同 row id，再计算 RRF；窄的定长列随候选返回，宽列只对最终赢家回表。两侧使用同一个数字快照，`index` 或 `index_name` 可指定向量索引，名字、列和 metric 在搜索任务开始前校验。
+两侧分布式开关同时开启、恰好一个显式 `search_columns`、无 `filter`、FTS 索引覆盖全部 fragment 时，`HYBRID_SEARCH` 走分布式执行：向量段任务和文本段任务经一次 Union/exchange 进入全局 `LanceHybridRrf`，每侧先保留全局 `candidates` 个不同 row id，再计算 RRF。payload 按列处理：数值、日期时间和标识符类字符串在合计名义宽度不超过 64 字节时随候选返回，FTS 文本列本身不随候选返回，其余列只对最终赢家回表；例如 `array('id','uniq_id','body')` 会携带两个标识列、只回表 `body`。两侧使用同一个数字快照，`index` 或 `index_name` 可指定向量索引，名字、列和 metric 在搜索任务开始前校验。
 
-不满足条件时回退到单任务 namespace `queryTable` 路径，`EXPLAIN` 会显示 `LanceHybridSearchScan [fallback: ...]` 及原因；显式指定的向量索引无法被 namespace API 保留，因此不会静默回退。分段近似向量搜索的候选可能与整索引查询不同，`candidates` 不变并不能保证 ANN 结果逐行一致。详见 [HYBRID_SEARCH](operations/dql/hybrid-search.md#execution)。
+不满足条件时回退到单任务 namespace `queryTable` 路径，`EXPLAIN` 会显示 `LanceHybridSearchScan [fallback: ...]` 及原因；回退不要求 driver 直连对象存储，但只有显式传入 `version` 才能保证两次查询读取同一快照。显式指定的向量索引无法被 namespace API 保留，因此不会静默回退。分段近似向量搜索的候选可能与整索引查询不同，`candidates` 不变并不能保证 ANN 结果逐行一致。详见 [HYBRID_SEARCH](operations/dql/hybrid-search.md#execution)。
 
 ## 7. 索引维护命令
 

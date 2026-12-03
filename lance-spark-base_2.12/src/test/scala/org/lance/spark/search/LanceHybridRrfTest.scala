@@ -86,6 +86,19 @@ class LanceHybridRrfTest {
   }
 
   @Test
+  def keepsNullMetricsAfterNonNullOnEachSide(): Unit = {
+    val merge = new LanceHybridRrf(3, 4, 0, 60.0f)
+    merge.addVector(1L, None)
+    merge.addVector(2L, Some(1.0f))
+    merge.addFullText(3L, None)
+    merge.addFullText(4L, Some(2.0f))
+    val rows = merge.result()
+    assertEquals(Seq(2L, 4L, 1L, 3L), rows.map(_.rowId))
+    assertTrue(rows.find(_.rowId == 1L).get.distance.isEmpty)
+    assertTrue(rows.find(_.rowId == 3L).get.score.isEmpty)
+  }
+
+  @Test
   def duplicateIdentitiesContributeOnlyOncePerSide(): Unit = {
     val merge = new LanceHybridRrf(2, 2, 0, 60.0f)
     merge.addVector(1L, 5.0f)

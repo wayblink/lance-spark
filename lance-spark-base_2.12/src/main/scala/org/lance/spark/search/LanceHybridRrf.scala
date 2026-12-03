@@ -24,8 +24,10 @@ import scala.collection.mutable
  * Inputs are segment candidates in any arrival order. Each side retains at most `candidates`
  * distinct row ids, ordered by its metric and then row id. Only those global winners receive
  * ranks: a segment-local rank or a discarded candidate must never contribute to fusion. Duplicate
- * ids keep the best metric and contribute once per side. Both the ordered set and its identity
- * index are bounded; there are no stale heap entries as candidates are replaced.
+ * ids keep the best metric and contribute once per side. Null metrics sort after non-null metrics
+ * on their side and still receive a rank, matching the old reader's nullable-score contract.
+ * Both the ordered set and its identity index are bounded; there are no stale heap entries as
+ * candidates are replaced.
  *
  * The caller must use one snapshot and ensure each segment truncates by the same metric/row-id
  * order. This merger cannot recover tied candidates already discarded by a segment reader.
@@ -42,9 +44,15 @@ final private[spark] class LanceHybridRrf(candidates: Int, k: Int, offset: Int, 
   private val text = new CandidateSet(descending = true)
 
   def addVector(rowId: Long, distance: Float, payload: Seq[Any] = Seq.empty): Unit =
+    addVector(rowId, Some(distance), payload)
+
+  def addVector(rowId: Long, distance: Option[Float], payload: Seq[Any] = Seq.empty): Unit =
     vector.add(Candidate(rowId, distance, payload))
 
   def addFullText(rowId: Long, score: Float, payload: Seq[Any] = Seq.empty): Unit =
+    addFullText(rowId, Some(score), payload)
+
+  def addFullText(rowId: Long, score: Option[Float], payload: Seq[Any] = Seq.empty): Unit =
     text.add(Candidate(rowId, score, payload))
 
   /** At most twice `candidates`, regardless of the number of segments or input rows. */
@@ -55,13 +63,13 @@ final private[spark] class LanceHybridRrf(candidates: Int, k: Int, offset: Int, 
     val merged = mutable.LongMap.empty[Winner]
     vector.ranked.zipWithIndex.foreach { case (candidate, rank) =>
       val row = merged.getOrElseUpdate(candidate.rowId, new Winner(candidate.rowId))
-      row.distance = Some(candidate.metric)
+      row.distance = candidate.metric
       row.payload = candidate.payload
       row.addRank(rank)
     }
     text.ranked.zipWithIndex.foreach { case (candidate, rank) =>
       val row = merged.getOrElseUpdate(candidate.rowId, new Winner(candidate.rowId))
-      row.score = Some(candidate.metric)
+      row.score = candidate.metric
       if (row.distance.isEmpty) row.payload = candidate.payload
       row.addRank(rank)
     }
@@ -93,9 +101,14 @@ final private[spark] class LanceHybridRrf(candidates: Int, k: Int, offset: Int, 
   final private class CandidateSet(descending: Boolean) {
     private val order = new Comparator[Candidate] {
       override def compare(left: Candidate, right: Candidate): Int = {
-        val metricOrder =
-          if (descending) java.lang.Float.compare(right.metric, left.metric)
-          else java.lang.Float.compare(left.metric, right.metric)
+        val metricOrder = (left.metric, right.metric) match {
+          case (Some(leftValue), Some(rightValue)) =>
+            if (descending) java.lang.Float.compare(rightValue, leftValue)
+            else java.lang.Float.compare(leftValue, rightValue)
+          case (None, None) => 0
+          case (None, _) => 1
+          case (_, None) => -1
+        }
         if (metricOrder != 0) metricOrder
         else java.lang.Long.compare(left.rowId, right.rowId)
       }
@@ -128,7 +141,7 @@ final private[spark] class LanceHybridRrf(candidates: Int, k: Int, offset: Int, 
 }
 
 private[spark] object LanceHybridRrf {
-  private case class Candidate(rowId: Long, metric: Float, payload: Seq[Any])
+  private case class Candidate(rowId: Long, metric: Option[Float], payload: Seq[Any])
 
   case class Result(
       rowId: Long,

@@ -16,6 +16,10 @@ package org.lance.spark.search;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
+import org.lance.spark.LanceDataset;
+import org.lance.spark.utils.Utils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
@@ -197,6 +201,7 @@ public abstract class BaseSparkSearchTableFunctionTest {
     assertTrue(plan.contains("LanceDistributedFtsScan"), plan);
     assertTrue(plan.contains("LanceHybridRrf"), plan);
     assertTrue(plan.contains("LanceFetchPayload"), plan);
+    assertTrue(plan.contains("fetchTasks=1"), plan);
     assertEquals(baseline, distributed.collectAsList());
     String narrowFrom = from.replace("candidates => 3", "columns => array('id'), candidates => 3");
     Dataset<Row> narrow = spark.sql("SELECT id" + narrowFrom + " ORDER BY id");
@@ -210,6 +215,112 @@ public abstract class BaseSparkSearchTableFunctionTest {
             .sql("SELECT _relevance_score AS relevance" + from + " ORDER BY relevance DESC LIMIT 1")
             .first()
             .getFloat(0));
+  }
+
+  @Test
+  public void hybridCarriesIdentifierStringsAndFetchesOnlyWideColumns() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = fullTableName("hybrid_string_payload");
+    spark.sql(
+        "CREATE TABLE "
+            + table
+            + " (id INT, uniq_id STRING, body STRING, vector ARRAY<FLOAT>) USING lance "
+            + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size'='8')");
+    spark.sql(
+        "INSERT INTO "
+            + table
+            + " VALUES (1,'u1','lance vector',array_repeat(0.0,8)), "
+            + "(2,'u2','lance text',array_repeat(1.0,8)), "
+            + "(3,'u3','other',array_repeat(2.0,8))");
+    createFtsIndex(table);
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX hybrid_vec USING ivf_rq (vector) WITH "
+            + "(metric='l2', num_partitions=1, num_bits=1, num_segments=1)");
+    String narrow =
+        "SELECT uniq_id FROM HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0), query => 'lance', "
+            + "search_columns => array('body'), columns => array('uniq_id'), "
+            + "k => 2, candidates => 2, index => 'hybrid_vec')";
+    Dataset<Row> narrowResult = spark.sql(narrow);
+    assertFalse(
+        narrowResult.queryExecution().executedPlan().toString().contains("LanceFetchPayload"));
+    assertEquals(2, narrowResult.collectAsList().size());
+
+    String mixedCall =
+        "SELECT id, uniq_id, body FROM HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0), query => 'lance', "
+            + "search_columns => array('body'), columns => array('id','uniq_id','body'), "
+            + "k => 2, candidates => 2";
+    String order = ") ORDER BY _relevance_score DESC, id";
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+    List<Row> baseline = spark.sql(mixedCall + order).collectAsList();
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    Dataset<Row> distributed = spark.sql(mixedCall + ", index => 'hybrid_vec'" + order);
+    String plan = distributed.queryExecution().executedPlan().toString();
+    assertTrue(plan.contains("LanceFetchPayload"), plan);
+    assertEquals(baseline, distributed.collectAsList());
+  }
+
+  @Test
+  public void distributedHybridMatchesNamespaceAcrossRealIndexSegments() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = fullTableName("hybrid_multi_segment");
+    spark.sql(
+        "CREATE TABLE "
+            + table
+            + " (id INT, body STRING, vector ARRAY<FLOAT>) USING lance "
+            + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size'='8')");
+    for (int fragment = 0; fragment < 3; fragment++) {
+      int base = fragment * 3;
+      spark.sql(
+          "INSERT INTO "
+              + table
+              + " SELECT /*+ COALESCE(1) */ * FROM VALUES "
+              + "(" + base + ", 'alpha beta', array_repeat(CAST(" + base + " AS FLOAT),8)), "
+              + "(" + (base + 1) + ", 'alpha beta', array_repeat(CAST(" + (base + 1) + " AS FLOAT),8)), "
+              + "(" + (base + 2) + ", 'alpha beta', array_repeat(CAST(" + (base + 2) + " AS FLOAT),8)) "
+              + "AS t(id,body,vector)");
+    }
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX body_fts USING fts (body) WITH ("
+            + "base_tokenizer='simple', language='English', max_token_length=40, lower_case=true, "
+            + "stem=false, remove_stop_words=false, ascii_folding=false, with_position=true, "
+            + "num_segments=2)");
+    spark.sql(
+        "ALTER TABLE "
+            + table
+            + " CREATE INDEX hybrid_vec USING ivf_rq (vector) WITH "
+            + "(metric='l2', num_partitions=1, num_bits=1, num_segments=2)");
+    List<Row> indexes = spark.sql("SHOW INDEXES IN " + table).collectAsList();
+    assertTrue(
+        indexes.stream()
+            .anyMatch(row -> row.getString(0).equals("body_fts") && row.getInt(8) >= 2));
+    assertTrue(
+        indexes.stream()
+            .anyMatch(row -> row.getString(0).equals("hybrid_vec") && row.getInt(8) >= 2));
+
+    String call =
+        "SELECT id, _distance, _score, _relevance_score, _rowid FROM HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0), query => 'alpha beta', "
+            + "search_columns => array('body'), columns => array('id'), "
+            + "k => 2, candidates => 2, with_row_id => true";
+    String order = ") ORDER BY _relevance_score DESC, _rowid";
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
+    List<Row> baseline = spark.sql(call + order).collectAsList();
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
+    Dataset<Row> distributed = spark.sql(call + ", index => 'hybrid_vec'" + order);
+    String plan = distributed.queryExecution().executedPlan().toString();
+    assertTrue(plan.contains("LanceDistributedSearchScan"), plan);
+    assertTrue(plan.contains("LanceDistributedFtsScan"), plan);
+    assertTrue(plan.contains("LanceHybridRrf"), plan);
+    assertEquals(baseline, distributed.collectAsList());
   }
 
   @Test
@@ -306,6 +417,21 @@ public abstract class BaseSparkSearchTableFunctionTest {
   }
 
   @Test
+  public void hybridRejectsNonFiniteRrfConstantAtPlanning() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createHybridTable();
+    String call =
+        "SELECT id FROM HYBRID_SEARCH(table => '"
+            + table
+            + "', query_vector => array(0.0,0.0,0.0,0.0), query => 'lance', "
+            + "search_columns => array('body'), columns => array('id'), k => 2, rrf_k => ";
+    for (String value : Arrays.asList("CAST('NaN' AS FLOAT)", "CAST('Infinity' AS FLOAT)")) {
+      Exception error = assertThrows(Exception.class, () -> spark.sql(call + value + ")"));
+      assertTrue(error.toString().contains("finite and positive"), error.toString());
+    }
+  }
+
+  @Test
   public void hybridFallbackExplainsDisabledSidesAndUnsupportedShapes() {
     Assumptions.assumeTrue(supportsNamedArguments());
     String table = createHybridTable();
@@ -339,15 +465,28 @@ public abstract class BaseSparkSearchTableFunctionTest {
   }
 
   @Test
-  public void hybridFallbackKeepsTheResolvedSnapshot() {
+  public void hybridFallbackKeepsAnExplicitVersion() {
     Assumptions.assumeTrue(supportsNamedArguments());
     String table = createHybridTable();
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(CATALOG_NAME);
+    LanceDataset dataset =
+        (LanceDataset)
+            catalog.loadTable(
+                Identifier.of(
+                    new String[] {"default"}, table.substring(table.lastIndexOf('.') + 1)));
+    long version;
+    try (var opened = Utils.openDatasetBuilder(dataset.readOptions()).build()) {
+      version = opened.version();
+    }
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "false");
     String query =
         "SELECT id, _relevance_score FROM HYBRID_SEARCH(table => '"
             + table
             + "', query_vector => array(0.0,0.0,0.0,0.0), query => 'lance', "
-            + "search_columns => array('body'), k => 3) ORDER BY _relevance_score DESC, id";
+            + "search_columns => array('body'), k => 3, version => "
+            + version
+            + ") ORDER BY _relevance_score DESC, id";
     List<Row> expected = spark.sql(query).collectAsList();
     Dataset<Row> planned = spark.sql(query);
     planned.queryExecution().analyzed();

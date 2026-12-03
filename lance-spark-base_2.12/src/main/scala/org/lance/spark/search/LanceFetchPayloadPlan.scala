@@ -58,7 +58,8 @@ private[spark] object LanceFetchPayloadPlan {
       if (payloadNames.contains(field.name)) {
         Alias(
           LancePayloadPlaceholder(field.name, field.dataType, field.nullable),
-          field.name)(): NamedExpression
+          field.name)()
+          .withMetadata(field.metadata): NamedExpression
       } else {
         columnOf(winners, field.name)
       }

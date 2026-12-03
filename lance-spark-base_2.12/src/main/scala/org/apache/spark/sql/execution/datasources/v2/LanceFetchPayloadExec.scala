@@ -21,11 +21,12 @@ import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
-import org.lance.spark.search.{LanceFetchPayloadSource, LancePayloadFetcher, LancePayloadMetrics, LanceSearchVersionPin}
+import org.lance.spark.search.{LanceFetchPayloadSource, LancePayloadFetcher, LancePayloadMetrics, LanceSearchProjection, LanceSearchVersionPin}
 
 import java.util.NoSuchElementException
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable.ArrayBuffer
 
 /**
  * Second phase of a deferred distributed search - vector or full text: the child produced the
@@ -130,19 +131,48 @@ case class LanceFetchPayloadExec(
         "A deferred search needs " + rankingColumn + " and _rowid below the payload fetch, but " +
           "got " + narrow.mkString("[", ", ", "]"))
     }
-    val narrowTypes = narrowIndexes.map(child.output(_).dataType).toArray
-    val winners: Array[InternalRow] =
-      child.execute().mapPartitions { rows =>
-        rows.map { row =>
-          val values = narrowIndexes.zipWithIndex.map { case (position, index) =>
-            if (row.isNullAt(position)) null else row.get(position, narrowTypes(index))
-          }.toArray[Any]
-          new GenericInternalRow(values): InternalRow
-        }
-      }.collect()
+    val hybrid = narrow.contains("_relevance_score")
+    val compactWinners: Option[Array[(Long, Float, Int)]] =
+      if (hybrid) None
+      else {
+        val distancePosition = narrowIndexes(distanceIndex)
+        val rowIdPosition = narrowIndexes(rowIdIndex)
+        val queryIndexIndex = narrow.indexWhere(_ == LanceSearchProjection.QUERY_INDEX)
+        val queryIndexPosition =
+          if (queryIndexIndex >= 0) narrowIndexes(queryIndexIndex) else -1
+        Some(
+          child
+            .execute()
+            .mapPartitions { rows =>
+              val collected = new ArrayBuffer[(Long, Float, Int)]()
+              while (rows.hasNext) {
+                val row = rows.next()
+                val queryIndex =
+                  if (queryIndexPosition >= 0) row.getInt(queryIndexPosition) else -1
+                collected += ((row.getLong(rowIdPosition), row.getFloat(distancePosition), queryIndex))
+              }
+              collected.iterator
+            }
+            .collect())
+      }
+    val genericWinners: Option[Array[InternalRow]] =
+      if (!hybrid) None
+      else {
+        val narrowTypes = narrowIndexes.map(child.output(_).dataType).toArray
+        Some(
+          child.execute().mapPartitions { rows =>
+            rows.map { row =>
+              val values = narrowIndexes.zipWithIndex.map { case (position, index) =>
+                if (row.isNullAt(position)) null else row.get(position, narrowTypes(index))
+              }.toArray[Any]
+              new GenericInternalRow(values): InternalRow
+            }
+          }.collect())
+      }
+    val winnerCount = compactWinners.orElse(genericWinners).map(_.length).getOrElse(0)
 
     val sc = sparkContext
-    if (winners.isEmpty) {
+    if (winnerCount == 0) {
       return sc.emptyRDD[ColumnarBatch]
     }
 
@@ -151,16 +181,16 @@ case class LanceFetchPayloadExec(
     // "latest" - exactly the race the deferred path must not have - so it fails instead.
     val pinned = Option(pin.lookup).getOrElse {
       throw new IllegalStateException(
-        "The deferred VECTOR_SEARCH payload fetch found no pinned snapshot: the search did not " +
+        "The deferred search payload fetch found no pinned snapshot: the search did not " +
           "record the version it ran on. Refusing to read the payload from the latest version, " +
-          "which could mix two snapshots. Disable " +
-          "spark.sql.lance.search.payload.deferral.mode to use the fused plan.")
+          "which could mix two snapshots. Disable the distributed search path or use the fused " +
+          "plan for this query.")
     }
     // The source was built while planning, when no version was known yet, so opening it as-is
     // would read latest. Handing the fetcher a copy with the pinned ref is what puts the payload
     // read on the same snapshot the ranking saw; the fetcher itself refuses an unpinned source.
     val pinnedSource = source.withReadOptions(pinned)
-    val schema = StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable)))
+    val schema = StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable, a.metadata)))
     val fetcher =
       new LancePayloadFetcher(
         pinnedSource,
@@ -176,27 +206,53 @@ case class LanceFetchPayloadExec(
     // several requests, so a single query with winners = k is no longer one serial task just
     // because k <= chunkRows.
     val rowsPerRequest = math.max(chunkRows, 1)
-    val slices: Seq[Array[InternalRow]] =
-      if (rangeGrouping) {
-        // A single full-text query's winners are k rows, which chunkRows alone would keep on one
-        // or two tasks. Split them into up to fetch.tasks contiguous rank slices: concatenating
-        // the partitions in order still yields the ranking order, so no reorder is needed.
-        val partitions = math.max(1, math.min(math.max(fetchTasks, 1), winners.length))
-        val rowsPerTask = math.max(1, (winners.length + partitions - 1) / partitions)
-        winners.grouped(rowsPerTask).toSeq
-      } else {
-        // The vector path keeps the historical split: one request-sized chunk per task. Its
-        // winners can be `k x queries` (a 200k-row batch), so its natural partition count is the
-        // row cap, not the small fetch.tasks cap that fits a single full-text query.
-        winners.grouped(rowsPerRequest).toSeq
-      }
-    sc.parallelize(slices, slices.length).mapPartitions { sliceIterator =>
-      sliceIterator.flatMap { slice =>
-        slice.grouped(rowsPerRequest).flatMap { chunk =>
-          val rowIds = chunk.map(_.getLong(rowIdIndex))
-          fetcher.fetch(rowIds, chunk).asScala
+    compactWinners match {
+      case Some(winners) =>
+        val slices: Seq[Array[(Long, Float, Int)]] =
+          if (rangeGrouping) {
+            val partitions = math.max(1, math.min(math.max(fetchTasks, 1), winners.length))
+            val rowsPerTask = math.max(1, (winners.length + partitions - 1) / partitions)
+            winners.grouped(rowsPerTask).toSeq
+          } else {
+            winners.grouped(rowsPerRequest).toSeq
+          }
+        sc.parallelize(slices, slices.length).mapPartitions { sliceIterator =>
+          sliceIterator.flatMap { slice =>
+            slice.grouped(rowsPerRequest).flatMap { chunk =>
+              val rowIds = new Array[Long](chunk.length)
+              val distances = new Array[Float](chunk.length)
+              val queryIndexes = new Array[Int](chunk.length)
+              var i = 0
+              while (i < chunk.length) {
+                val winner = chunk(i)
+                rowIds(i) = winner._1
+                distances(i) = winner._2
+                queryIndexes(i) = winner._3
+                i += 1
+              }
+              fetcher.fetch(rowIds, distances, queryIndexes).asScala
+            }
+          }
         }
-      }
+      case None =>
+        val winners = genericWinners.get
+        val rowIdIndex = narrow.indexWhere(_ == LancePayloadFetcher.ROW_ID_COLUMN)
+        val slices: Seq[Array[InternalRow]] =
+          if (rangeGrouping) {
+            val partitions = math.max(1, math.min(math.max(fetchTasks, 1), winners.length))
+            val rowsPerTask = math.max(1, (winners.length + partitions - 1) / partitions)
+            winners.grouped(rowsPerTask).toSeq
+          } else {
+            winners.grouped(rowsPerRequest).toSeq
+          }
+        sc.parallelize(slices, slices.length).mapPartitions { sliceIterator =>
+          sliceIterator.flatMap { slice =>
+            slice.grouped(rowsPerRequest).flatMap { chunk =>
+              val rowIds = chunk.map(_.getLong(rowIdIndex))
+              fetcher.fetch(rowIds, chunk).asScala
+            }
+          }
+        }
     }
   }
 

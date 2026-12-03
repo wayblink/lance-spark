@@ -56,7 +56,7 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `search_columns` | Array string literal | No | Text columns to search. When omitted, Lance uses the indexed columns configured for the FTS index. |
 | `num_results`, `limit`, or `k` | Integer | No | Number of final reranked results. Defaults to `10`. |
 | `candidates`, `num_candidates`, or `candidate_count` | Integer | No | Number of rows to fetch from each side before reranking. Defaults to `num_results + offset`. Values below `num_results + offset` are raised to that minimum. |
-| `rrf_k` | Float | No | Reciprocal rank fusion constant. Defaults to `60.0`; must be positive. |
+| `rrf_k` | Float | No | Reciprocal rank fusion constant. Defaults to `60.0`; must be finite and positive. |
 | `columns` | Array string literal | No | Output table columns. `_distance`, `_score`, and `_relevance_score` are always included. Use `array('*')` or omit this argument for all table columns. |
 | `filter` | String | No | SQL filter expression evaluated by Lance on both side queries. |
 | `prefilter` | Boolean | No | Apply `filter` before candidate selection on both the vector and full-text sides when `true`, or after selection when `false`. If omitted, Lance uses its default. |
@@ -108,14 +108,21 @@ Each side orders candidates by its metric, then `_rowid` ascending. Fusion order
 double-precision score descending, best side rank ascending, then row id ascending; the returned
 `_relevance_score` is a float. The default candidate window remains `k + offset`.
 
-Small fixed-width projections, such as `columns => array('id')`, travel with the candidates.
-For wider payload, segment tasks return only row ids and metrics, and `LanceFetchPayload` reads
-only the final winners. Hybrid chooses this payload policy independently of
+Payload is selected per column. Numeric, date/time and identifier-sized string columns can travel
+with the candidates while their combined nominal width stays at or below 64 bytes; the FTS text
+column itself is never carried. Remaining columns are read only for the final winners by
+`LanceFetchPayload`. This keeps projections such as `array('uniq_id')` narrow while allowing a mixed
+projection such as `array('id', 'uniq_id', 'body')` to carry the identifiers and fetch only `body`.
+Hybrid chooses this payload policy independently of
 `spark.sql.lance.search.payload.deferral.mode`; the existing chunk-row and fetch-task settings
-still bound the final fetch. Request only the columns needed by the query.
+still bound the final fetch. Small result sets use at most one fetch task per 256 winners. Request
+only the columns needed by the query.
 
-Main-branch queries resolve one numeric snapshot during analysis. Both searches and any final
-payload fetch use that version, including when the query uses the namespace fallback.
+Eligible distributed queries resolve one numeric snapshot during analysis. Both segment scans and
+any final payload fetch use that version. The namespace fallback does not open the dataset on the
+driver: it keeps the original `queryTable` behavior, so it remains usable when only the namespace
+service can access storage. Pass `version` explicitly when both fallback side queries must read the
+same snapshot.
 
 Disabling either distributed switch, using a filter or multiple/implicit text columns, partial
 FTS coverage, or an unsupported payload shape keeps the single-partition namespace path. It issues

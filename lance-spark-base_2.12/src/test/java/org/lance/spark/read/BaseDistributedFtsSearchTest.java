@@ -169,6 +169,11 @@ public abstract class BaseDistributedFtsSearchTest {
             + FTS_INDEX_OPTIONS
             + ")");
     try {
+      java.util.Optional<String> previousEnabled =
+          spark.conf().getOption(DistributedFtsSettings.ENABLED_CONF);
+      java.util.Optional<String> previousDeferral = spark.conf().getOption(DEFERRAL_MODE_CONF);
+      java.util.Optional<String> previousGrouping =
+          spark.conf().getOption(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF);
       spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
       spark.conf().set(DEFERRAL_MODE_CONF, "off");
       spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
@@ -197,9 +202,18 @@ public abstract class BaseDistributedFtsSearchTest {
             spark.sql(limited).collectAsList());
       }
     } finally {
-      spark.conf().set(DEFERRAL_MODE_CONF, "off");
-      spark.conf().unset(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF);
-      spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "false");
+      restoreConf(spark, DEFERRAL_MODE_CONF, previousDeferral);
+      restoreConf(spark, DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, previousGrouping);
+      restoreConf(spark, DistributedFtsSettings.ENABLED_CONF, previousEnabled);
+    }
+  }
+
+  private static void restoreConf(
+      SparkSession spark, String key, java.util.Optional<String> previous) {
+    if (previous.isPresent()) {
+      spark.conf().set(key, previous.get());
+    } else {
+      spark.conf().unset(key);
     }
   }
 

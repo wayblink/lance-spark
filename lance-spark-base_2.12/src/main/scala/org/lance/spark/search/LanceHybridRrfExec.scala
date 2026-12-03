@@ -54,6 +54,7 @@ case class LanceHybridRrfExec(
       Seq(sidePosition, rowIdPosition, metricPosition).forall(_ >= 0),
       "hybrid candidate columns are missing")
     val payloadPositions = payload.map(a => child.output.indexWhere(_.exprId == a.exprId))
+    require(payloadPositions.forall(_ >= 0), "hybrid candidate payload columns are missing")
     val payloadTypes = payload.map(_.dataType)
     val carriedNames = columns.map(_.name).filterNot(name =>
       Set("_rowid", "_distance", "_score", "_relevance_score").contains(name))
@@ -62,7 +63,7 @@ case class LanceHybridRrfExec(
     val skip = offset
     val constant = rrfK
     val names = columns.map(_.name)
-    val schema = StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable)))
+    val schema = StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable, a.metadata)))
     val inputRows = metrics("numInputRows")
     val outputRows = metrics("numOutputRows")
     child.execute().mapPartitions { rows =>
@@ -70,7 +71,7 @@ case class LanceHybridRrfExec(
       rows.foreach { row =>
         inputRows.add(1)
         val id = row.getLong(rowIdPosition)
-        val value = row.getFloat(metricPosition)
+        val value = if (row.isNullAt(metricPosition)) None else Some(row.getFloat(metricPosition))
         val carried = payloadPositions.zip(payloadTypes).map { case (position, dataType) =>
           if (row.isNullAt(position)) null else row.get(position, dataType)
         }

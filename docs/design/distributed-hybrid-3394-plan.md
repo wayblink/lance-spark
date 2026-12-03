@@ -63,9 +63,14 @@ Files: `LanceSearchTableFunctions.scala`, new `LanceHybridRrfExec.scala`,
 - [x] Run targeted search/read regression suites and Spotless on Spark 3.5 / Scala 2.12 and 2.13.
   The cross-version compile check is scoped to Spark 3.5 by user decision.
 - [x] Update `docs/src/operations/dql/hybrid-search.md` and `docs/src/config.md` as needed.
+- [x] Reuse the existing 100M single-side warm baseline: text k10/k100/k2000 p50 =
+  641.7 / 733.7 / 1033.5 ms (36×4c/96Gi, 15GiB index cache).
 - [ ] Compare 10M candidates, metrics and ordering with explicit identical index/settings.
-- [ ] Separately arrange 100M single-side warm baselines and hybrid runs; record memory, cache,
-  median/p95 latency and task timeline. No latency or OOM claim without those measurements.
+- [ ] Run the 100M hybrid query; record memory, cache, median/p95 latency and task timeline.
+  No latency or OOM claim without those measurements.
+- [x] Fix c4502e0 review findings: namespace-only fallback, nullable metrics, lazy partition
+  planning, compact legacy fetch, per-column payload policy, small-k fetch task cap, finite
+  `rrf_k`, metadata preservation, docs and regression tests.
 
 ## Progress
 

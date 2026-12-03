@@ -64,13 +64,16 @@ final private[spark] class LanceHybridRrf(candidates: Int, k: Int, offset: Int, 
     vector.ranked.zipWithIndex.foreach { case (candidate, rank) =>
       val row = merged.getOrElseUpdate(candidate.rowId, new Winner(candidate.rowId))
       row.distance = candidate.metric
+      // A nullable distance still identifies the row as present on the vector side: presence, not
+      // the metric value, decides which side supplies the payload.
+      row.vectorPresent = true
       row.payload = candidate.payload
       row.addRank(rank)
     }
     text.ranked.zipWithIndex.foreach { case (candidate, rank) =>
       val row = merged.getOrElseUpdate(candidate.rowId, new Winner(candidate.rowId))
       row.score = candidate.metric
-      if (row.distance.isEmpty) row.payload = candidate.payload
+      if (!row.vectorPresent) row.payload = candidate.payload
       row.addRank(rank)
     }
     // Keep double precision until after ordering, matching LanceHybridSearchRowPartitionReader.
@@ -87,6 +90,7 @@ final private[spark] class LanceHybridRrf(candidates: Int, k: Int, offset: Int, 
 
   final private class Winner(val rowId: Long) {
     var payload: Seq[Any] = Seq.empty
+    var vectorPresent: Boolean = false
     var distance: Option[Float] = None
     var score: Option[Float] = None
     var relevance: Double = 0.0d

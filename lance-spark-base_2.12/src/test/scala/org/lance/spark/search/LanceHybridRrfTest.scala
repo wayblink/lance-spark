@@ -86,6 +86,16 @@ class LanceHybridRrfTest {
   }
 
   @Test
+  def aNullVectorDistanceStillMakesTheVectorSideSupplyThePayload(): Unit = {
+    // Presence on a side, not the metric value, decides which side's carrier wins: a null
+    // distance is still a vector hit, and its payload must not be replaced by the text side's.
+    val merge = new LanceHybridRrf(2, 2, 0, 60.0f)
+    merge.addVector(1L, None, Seq("vector"))
+    merge.addFullText(1L, Some(1.0f), Seq("text"))
+    assertEquals(Seq("vector"), merge.result().head.payload)
+  }
+
+  @Test
   def keepsNullMetricsAfterNonNullOnEachSide(): Unit = {
     val merge = new LanceHybridRrf(3, 4, 0, 60.0f)
     merge.addVector(1L, None, Seq.empty)

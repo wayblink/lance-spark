@@ -625,7 +625,8 @@ public final class LancePayloadFetcher implements Serializable {
     throw new IllegalStateException(
         "Refusing to read the deferred search payload from the latest dataset version: the fetch "
             + "was not given the version the search planned on, which could mix two snapshots. "
-            + "Disable spark.sql.lance.search.payload.deferral.mode to use the fused plan.");
+            + "Use the fused plan (spark.sql.lance.search.payload.deferral.mode=off for the vector "
+            + "and text paths) or an explicit version.");
   }
 
   private boolean isNarrow(String name) {

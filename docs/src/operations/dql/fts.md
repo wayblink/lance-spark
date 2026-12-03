@@ -254,7 +254,8 @@ ORDER BY _score DESC
 LIMIT 100;
 ```
 
-`spark.sql.lance.search.payload.deferral.mode` controls every search path and defaults to `auto`.
+`spark.sql.lance.search.payload.deferral.mode` controls the vector and text paths (distributed
+`HYBRID_SEARCH` chooses its own payload policy and is not affected) and defaults to `auto`.
 For the text paths, `auto` chooses by the requested `k`, not by the payload volume. The fused plan
 copies `k` payload rows per segment, while the deferred fetch reads the `k` winners by row id: at
 small `k` the fetch's fixed job overhead is larger than the copies it removes, and at large `k` its
@@ -266,7 +267,7 @@ move the window; `force` always defers and `off` always keeps the fused plan. Fo
 the same `auto` decides with its own `k` window (`...vector.payload.deferral.auto.min.k` /
 `...max.k`, default 50..1000), plus the payload byte threshold as a second trigger - see [deferred
 payload fetch](../../config.md#deferred-payload-fetch) - so `off` is the one-switch rollback for
-every search path.
+the vector and text paths.
 
 The deferred plan runs on the segment-parallel scan only. A `SEARCH` query that cannot use it - a
 `multi_match` over several columns, a pushed filter, a branch or tag read, or the distributed scan

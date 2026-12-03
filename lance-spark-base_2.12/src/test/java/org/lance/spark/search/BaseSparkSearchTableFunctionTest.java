@@ -386,7 +386,9 @@ public abstract class BaseSparkSearchTableFunctionTest {
                 + "', search_columns => array('body'), "
                 + "columns => array('id'), k => 2, offset => 1"
                 + (emptyVector ? ", lower_bound => 1000000.0" : "")
-                + ")";
+                // The hybrid order is only defined by _relevance_score; without this the row order
+                // is whatever the plan produces, and the assertion would be checking nothing.
+                + ") ORDER BY _relevance_score DESC, id";
         Dataset<Row> result = spark.sql(query);
         assertTrue(result.queryExecution().executedPlan().toString().contains("LanceHybridRrf"));
         List<Row> rows = result.collectAsList();

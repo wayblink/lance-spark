@@ -69,8 +69,11 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 
 Distributed hybrid execution requires both `spark.sql.lance.search.distributed.enabled=true` and
 `spark.sql.lance.search.fts.distributed.enabled=true` (their defaults). It also requires exactly one
-explicit `search_columns` entry, no `filter`, and a fully covered FTS index. Branch and tag reads are
-rejected: the namespace fallback cannot preserve their selected reference.
+explicit `search_columns` entry, no `filter`, and a fully covered FTS index. The namespace must
+implement `listTableIndices` and `describeTableVersion` and report the index's indexed and unindexed
+row counts; without them the query falls back, because the driver has no other way to prove coverage
+without opening the table itself. Branch and tag reads are rejected: the namespace fallback cannot
+preserve their selected reference.
 
 ## Reranking
 

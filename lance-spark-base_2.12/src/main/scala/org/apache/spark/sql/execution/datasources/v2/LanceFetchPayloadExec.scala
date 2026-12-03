@@ -78,9 +78,9 @@ case class LanceFetchPayloadExec(
       narrowColumns.mkString("[", ", ", "]"),
       rankingColumn,
       isBatch,
-      chunkRows,
-      fetchTasks,
-      rangeGrouping)
+      s"chunkRows=$chunkRows",
+      s"fetchTasks=$fetchTasks",
+      s"rangeGrouping=$rangeGrouping")
 
   override lazy val metrics: Map[String, SQLMetric] =
     Map(

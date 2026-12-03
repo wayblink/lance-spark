@@ -46,13 +46,13 @@ final private[spark] class LanceHybridRrf(candidates: Int, k: Int, offset: Int, 
   def addVector(rowId: Long, distance: Float, payload: Seq[Any] = Seq.empty): Unit =
     addVector(rowId, Some(distance), payload)
 
-  def addVector(rowId: Long, distance: Option[Float], payload: Seq[Any] = Seq.empty): Unit =
+  def addVector(rowId: Long, distance: Option[Float], payload: Seq[Any]): Unit =
     vector.add(Candidate(rowId, distance, payload))
 
   def addFullText(rowId: Long, score: Float, payload: Seq[Any] = Seq.empty): Unit =
     addFullText(rowId, Some(score), payload)
 
-  def addFullText(rowId: Long, score: Option[Float], payload: Seq[Any] = Seq.empty): Unit =
+  def addFullText(rowId: Long, score: Option[Float], payload: Seq[Any]): Unit =
     text.add(Candidate(rowId, score, payload))
 
   /** At most twice `candidates`, regardless of the number of segments or input rows. */

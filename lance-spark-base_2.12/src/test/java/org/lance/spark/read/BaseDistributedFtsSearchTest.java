@@ -168,12 +168,11 @@ public abstract class BaseDistributedFtsSearchTest {
             + " CREATE INDEX fts_body USING fts (body) WITH ("
             + FTS_INDEX_OPTIONS
             + ")");
+    String previousEnabled = spark.conf().get(DistributedFtsSettings.ENABLED_CONF, null);
+    String previousDeferral = spark.conf().get(DEFERRAL_MODE_CONF, null);
+    String previousGrouping =
+        spark.conf().get(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, null);
     try {
-      java.util.Optional<String> previousEnabled =
-          spark.conf().getOption(DistributedFtsSettings.ENABLED_CONF);
-      java.util.Optional<String> previousDeferral = spark.conf().getOption(DEFERRAL_MODE_CONF);
-      java.util.Optional<String> previousGrouping =
-          spark.conf().getOption(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF);
       spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
       spark.conf().set(DEFERRAL_MODE_CONF, "off");
       spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
@@ -208,10 +207,9 @@ public abstract class BaseDistributedFtsSearchTest {
     }
   }
 
-  private static void restoreConf(
-      SparkSession spark, String key, java.util.Optional<String> previous) {
-    if (previous.isPresent()) {
-      spark.conf().set(key, previous.get());
+  private static void restoreConf(SparkSession spark, String key, String previous) {
+    if (previous != null) {
+      spark.conf().set(key, previous);
     } else {
       spark.conf().unset(key);
     }

@@ -581,7 +581,8 @@ object LanceSearchTableFunctions {
       return Left("the requested nested payload cannot be fetched by row id")
 
     val textColumns = columns.map(_.toLowerCase(Locale.ROOT)).toSet
-    val carryStrings = SparkSession.active.conf.getBoolean(HybridCarryStringsConf, false)
+    val carryStrings = java.lang.Boolean.parseBoolean(
+      SparkSession.active.conf.get(HybridCarryStringsConf, "false"))
     val carriedFields = ArrayBuffer.empty[StructField]
     var carriedWidth = 0L
     payload.foreach { field =>
@@ -596,8 +597,10 @@ object LanceSearchTableFunctions {
     val carried = carriedFields.toArray
     val fetchedFields = payload.filterNot(field => carried.exists(_.name == field.name))
     val namespaceCoverage = namespaceHybridCoverage(vector, columns.head)
-    if (namespaceCoverage.isLeft) return namespaceCoverage
-    val namespaceVersion = namespaceCoverage.right.get
+    val namespaceVersion = namespaceCoverage match {
+      case Left(reason) => return Left(reason)
+      case Right(version) => version
+    }
     val pinnedReadOptions = vector.getReadOptions.withRef(LanceRef.ofMain(namespaceVersion))
     val dataset = Utils.openDatasetBuilder(pinnedReadOptions)
       .initialStorageOptions(resolved.table.getInitialStorageOptions).build()
@@ -718,11 +721,11 @@ object LanceSearchTableFunctions {
       vector.getNamespaceProperties)
     if (namespace == null) return Left("Lance namespace is required for hybrid search")
     try {
-      val requestedVersion = Option(vector.getVersion).orElse(
+      val requestedVersion: Option[Long] = Option(vector.getVersion).map(_.longValue).orElse(
         Option(vector.getReadOptions.getRef).flatMap(ref =>
-          Option(ref.getVersionNumber.orNull).map(_.longValue)))
+          Option(ref.getVersionNumber).filter(_.isPresent).map(_.get.longValue)))
       val request = new ListTableIndicesRequest().id(vector.getTableId)
-      requestedVersion.foreach(request.version)
+      requestedVersion.foreach(value => request.version(java.lang.Long.valueOf(value)))
       val response = namespace.listTableIndices(request)
       if (response == null) return Left("namespace did not return table index metadata")
       val indices = Option(response.getIndexes).map(_.asScala.toSeq).getOrElse(Seq.empty)
@@ -744,13 +747,13 @@ object LanceSearchTableFunctions {
         case _ =>
           return Left("namespace did not report FTS index coverage")
       }
-      val version = requestedVersion.getOrElse {
+      val version: Long = requestedVersion.getOrElse {
         val versionRequest = new DescribeTableVersionRequest().id(vector.getTableId)
         val response = namespace.describeTableVersion(versionRequest)
         if (response == null || response.getVersion == null || response.getVersion.getVersion == null) {
           return Left("namespace did not return a table version")
         }
-        response.getVersion.getVersion
+        response.getVersion.getVersion.longValue()
       }
       Right(version)
     } catch {

@@ -88,10 +88,10 @@ class LanceHybridRrfTest {
   @Test
   def keepsNullMetricsAfterNonNullOnEachSide(): Unit = {
     val merge = new LanceHybridRrf(3, 4, 0, 60.0f)
-    merge.addVector(1L, None)
-    merge.addVector(2L, Some(1.0f))
-    merge.addFullText(3L, None)
-    merge.addFullText(4L, Some(2.0f))
+    merge.addVector(1L, None, Seq.empty)
+    merge.addVector(2L, Some(1.0f), Seq.empty)
+    merge.addFullText(3L, None, Seq.empty)
+    merge.addFullText(4L, Some(2.0f), Seq.empty)
     val rows = merge.result()
     assertEquals(Seq(2L, 4L, 1L, 3L), rows.map(_.rowId))
     assertTrue(rows.find(_.rowId == 1L).get.distance.isEmpty)

@@ -708,9 +708,11 @@ public final class LancePayloadFetcher implements Serializable {
           } else if (narrowFields[column].dataType().equals(DataTypes.ShortType)) {
             vectors[column].putShort(row, winner.getShort(column));
           } else if (narrowFields[column].dataType().equals(DataTypes.StringType)) {
-            vectors[column].putString(row, (UTF8String) winner.get(column, DataTypes.StringType));
+            byte[] bytes = ((UTF8String) winner.get(column, DataTypes.StringType)).getBytes();
+            vectors[column].putByteArray(row, bytes, 0, bytes.length);
           } else if (narrowFields[column].dataType().equals(DataTypes.BinaryType)) {
-            vectors[column].putBytes(row, (byte[]) winner.get(column, DataTypes.BinaryType));
+            byte[] bytes = (byte[]) winner.get(column, DataTypes.BinaryType);
+            vectors[column].putByteArray(row, bytes, 0, bytes.length);
           } else {
             throw new IllegalStateException(
                 "Unsupported narrow search type: " + narrowFields[column].dataType());

@@ -306,10 +306,10 @@ public abstract class BaseSparkSearchTableFunctionTest {
     List<Row> indexes = spark.sql("SHOW INDEXES IN " + table).collectAsList();
     assertTrue(
         indexes.stream()
-            .anyMatch(row -> row.getString(0).equals("body_fts") && row.getInt(8) >= 2));
+            .anyMatch(row -> row.getString(0).equals("body_fts") && segmentsOf(row) >= 2));
     assertTrue(
         indexes.stream()
-            .anyMatch(row -> row.getString(0).equals("hybrid_vec") && row.getInt(8) >= 2));
+            .anyMatch(row -> row.getString(0).equals("hybrid_vec") && segmentsOf(row) >= 2));
 
     String call =
         "SELECT id, _distance, _score, _relevance_score, _rowid FROM HYBRID_SEARCH(table => '"
@@ -471,7 +471,7 @@ public abstract class BaseSparkSearchTableFunctionTest {
   }
 
   @Test
-  public void hybridFallbackKeepsAnExplicitVersion() {
+  public void hybridFallbackKeepsAnExplicitVersion() throws Exception {
     Assumptions.assumeTrue(supportsNamedArguments());
     String table = createHybridTable();
     TableCatalog catalog =
@@ -975,6 +975,12 @@ public abstract class BaseSparkSearchTableFunctionTest {
             Exception.class,
             () -> spark.sql("SELECT * FROM " + function).queryExecution().analyzed());
     assertTrue(getDeepMessage(failure).contains(parameter), getDeepMessage(failure));
+  }
+
+  /** `SHOW INDEXES` reports segment counts as BIGINT on newer lance-core, INT on older ones. */
+  private static int segmentsOf(Row row) {
+    Object value = row.get(8);
+    return value == null ? 0 : ((Number) value).intValue();
   }
 
   private List<Integer> idsOf(Dataset<Row> rows) {

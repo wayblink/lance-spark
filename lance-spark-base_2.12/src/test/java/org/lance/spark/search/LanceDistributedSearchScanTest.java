@@ -86,16 +86,34 @@ class LanceDistributedSearchScanTest {
   @Test
   void driverPlanningMetricsAreSnapshotsRatherThanRepeatedAccumulation() {
     // Planning needs only this real fixture's manifest/schema/index listing; no nearest scan runs.
-    LanceDistributedSearchScan scan = scanForPlanning(TestUtils.TestTable1Config.datasetUri);
-    scan.planInputPartitions();
-    Map<String, Long> first = driverMetrics(scan);
-    assertTrue(first.getOrDefault(LanceCustomMetrics.DRIVER_PLANNING_TIME_NS, 0L) > 0L);
-    assertTrue(first.getOrDefault(LanceCustomMetrics.DRIVER_INDEX_DISCOVERY_TIME_NS, 0L) > 0L);
-    assertTrue(
-        first.get(LanceCustomMetrics.DRIVER_PLANNING_TIME_NS)
-            >= first.get(LanceCustomMetrics.DRIVER_INDEX_DISCOVERY_TIME_NS));
-    scan.planInputPartitions();
-    assertEquals(first, driverMetrics(scan), "cached planning and reporting must not count twice");
+    // The metadata cache is disabled for the first assertion: a hit intentionally skips index
+    // discovery, so a warm cache would report 0ns and hide a regression in the timed path.
+    scala.Option<org.apache.spark.sql.SparkSession> active =
+        org.apache.spark.sql.SparkSession.getActiveSession();
+    String cacheEntries = active.isDefined() ? active.get().conf().get(SearchPlanCache.ENTRIES_CONF, null) : null;
+    if (active.isDefined()) {
+      active.get().conf().set(SearchPlanCache.ENTRIES_CONF, "0");
+    }
+    try {
+      LanceDistributedSearchScan scan = scanForPlanning(TestUtils.TestTable1Config.datasetUri);
+      scan.planInputPartitions();
+      Map<String, Long> first = driverMetrics(scan);
+      assertTrue(first.getOrDefault(LanceCustomMetrics.DRIVER_PLANNING_TIME_NS, 0L) > 0L);
+      assertTrue(first.getOrDefault(LanceCustomMetrics.DRIVER_INDEX_DISCOVERY_TIME_NS, 0L) > 0L);
+      assertTrue(
+          first.get(LanceCustomMetrics.DRIVER_PLANNING_TIME_NS)
+              >= first.get(LanceCustomMetrics.DRIVER_INDEX_DISCOVERY_TIME_NS));
+      scan.planInputPartitions();
+      assertEquals(first, driverMetrics(scan), "cached planning and reporting must not count twice");
+    } finally {
+      if (active.isDefined()) {
+        if (cacheEntries == null) {
+          active.get().conf().unset(SearchPlanCache.ENTRIES_CONF);
+        } else {
+          active.get().conf().set(SearchPlanCache.ENTRIES_CONF, cacheEntries);
+        }
+      }
+    }
   }
 
   private static LanceDistributedSearchScan scanForPlanning(String uri) {

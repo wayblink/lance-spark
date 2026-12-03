@@ -90,7 +90,8 @@ class LanceDistributedSearchScanTest {
     // discovery, so a warm cache would report 0ns and hide a regression in the timed path.
     scala.Option<org.apache.spark.sql.SparkSession> active =
         org.apache.spark.sql.SparkSession.getActiveSession();
-    String cacheEntries = active.isDefined() ? active.get().conf().get(SearchPlanCache.ENTRIES_CONF, null) : null;
+    String cacheEntries =
+        active.isDefined() ? active.get().conf().get(SearchPlanCache.ENTRIES_CONF, null) : null;
     if (active.isDefined()) {
       active.get().conf().set(SearchPlanCache.ENTRIES_CONF, "0");
     }
@@ -104,7 +105,8 @@ class LanceDistributedSearchScanTest {
           first.get(LanceCustomMetrics.DRIVER_PLANNING_TIME_NS)
               >= first.get(LanceCustomMetrics.DRIVER_INDEX_DISCOVERY_TIME_NS));
       scan.planInputPartitions();
-      assertEquals(first, driverMetrics(scan), "cached planning and reporting must not count twice");
+      assertEquals(
+          first, driverMetrics(scan), "cached planning and reporting must not count twice");
     } finally {
       if (active.isDefined()) {
         if (cacheEntries == null) {

@@ -63,7 +63,8 @@ case class LanceHybridRrfExec(
     val skip = offset
     val constant = rrfK
     val names = columns.map(_.name)
-    val schema = StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable, a.metadata)))
+    val schema =
+      StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable, a.metadata)))
     val inputRows = metrics("numInputRows")
     val outputRows = metrics("numOutputRows")
     child.execute().mapPartitions { rows =>

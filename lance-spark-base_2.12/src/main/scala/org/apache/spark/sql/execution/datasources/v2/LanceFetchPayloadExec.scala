@@ -149,7 +149,10 @@ case class LanceFetchPayloadExec(
                 val row = rows.next()
                 val queryIndex =
                   if (queryIndexPosition >= 0) row.getInt(queryIndexPosition) else -1
-                collected += ((row.getLong(rowIdPosition), row.getFloat(distancePosition), queryIndex))
+                collected += ((
+                  row.getLong(rowIdPosition),
+                  row.getFloat(distancePosition),
+                  queryIndex))
               }
               collected.iterator
             }
@@ -166,7 +169,9 @@ case class LanceFetchPayloadExec(
               // over that row's bytes. These winners outlive the iteration, so copy them.
               val values = narrowIndexes.zipWithIndex.map { case (position, index) =>
                 if (row.isNullAt(position)) null
-                else LancePayloadFetcher.copyVariableLengthValue(row.get(position, narrowTypes(index)), narrowTypes(index))
+                else LancePayloadFetcher.copyVariableLengthValue(
+                  row.get(position, narrowTypes(index)),
+                  narrowTypes(index))
               }.toArray[Any]
               new GenericInternalRow(values): InternalRow
             }
@@ -193,7 +198,8 @@ case class LanceFetchPayloadExec(
     // would read latest. Handing the fetcher a copy with the pinned ref is what puts the payload
     // read on the same snapshot the ranking saw; the fetcher itself refuses an unpinned source.
     val pinnedSource = source.withReadOptions(pinned)
-    val schema = StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable, a.metadata)))
+    val schema =
+      StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable, a.metadata)))
     val fetcher =
       new LancePayloadFetcher(
         pinnedSource,

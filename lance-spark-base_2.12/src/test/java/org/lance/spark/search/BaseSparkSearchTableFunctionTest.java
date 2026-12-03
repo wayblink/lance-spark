@@ -13,13 +13,14 @@
  */
 package org.lance.spark.search;
 
+import org.lance.spark.LanceDataset;
+import org.lance.spark.utils.Utils;
+
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
-import org.lance.spark.LanceDataset;
-import org.lance.spark.utils.Utils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
@@ -251,8 +252,7 @@ public abstract class BaseSparkSearchTableFunctionTest {
 
     spark.conf().set("spark.sql.lance.search.hybrid.payload.carry.strings", "true");
     Dataset<Row> carried = spark.sql(narrow);
-    assertFalse(
-        carried.queryExecution().executedPlan().toString().contains("LanceFetchPayload"));
+    assertFalse(carried.queryExecution().executedPlan().toString().contains("LanceFetchPayload"));
     assertEquals(2, carried.collectAsList().size());
 
     String mixedCall =
@@ -289,12 +289,30 @@ public abstract class BaseSparkSearchTableFunctionTest {
               // each plan is free to pick a different two and the row-by-row comparison would be
               // checking an arbitrary tie-break rather than the index segment handling.
               + " SELECT /*+ COALESCE(1) */ * FROM VALUES "
-              + "(" + base + ", '" + repeated("alpha", 3 * base + 1) + " beta', "
-              + "array_repeat(CAST(" + base + " AS FLOAT),8)), "
-              + "(" + (base + 1) + ", '" + repeated("alpha", 3 * base + 2) + " beta', "
-              + "array_repeat(CAST(" + (base + 1) + " AS FLOAT),8)), "
-              + "(" + (base + 2) + ", '" + repeated("alpha", 3 * base + 3) + " beta', "
-              + "array_repeat(CAST(" + (base + 2) + " AS FLOAT),8)) "
+              + "("
+              + base
+              + ", '"
+              + repeated("alpha", 3 * base + 1)
+              + " beta', "
+              + "array_repeat(CAST("
+              + base
+              + " AS FLOAT),8)), "
+              + "("
+              + (base + 1)
+              + ", '"
+              + repeated("alpha", 3 * base + 2)
+              + " beta', "
+              + "array_repeat(CAST("
+              + (base + 1)
+              + " AS FLOAT),8)), "
+              + "("
+              + (base + 2)
+              + ", '"
+              + repeated("alpha", 3 * base + 3)
+              + " beta', "
+              + "array_repeat(CAST("
+              + (base + 2)
+              + " AS FLOAT),8)) "
               + "AS t(id,body,vector)");
     }
     spark.sql(

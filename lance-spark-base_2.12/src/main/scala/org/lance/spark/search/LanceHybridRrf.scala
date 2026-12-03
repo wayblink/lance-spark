@@ -142,7 +142,6 @@ final private[spark] class LanceHybridRrf(candidates: Int, k: Int, offset: Int, 
 
 private[spark] object LanceHybridRrf {
 
-
   private case class Candidate(rowId: Long, metric: Option[Float], payload: Seq[Any])
 
   case class Result(

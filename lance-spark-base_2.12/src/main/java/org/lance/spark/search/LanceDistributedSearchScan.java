@@ -236,9 +236,9 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   /**
    * Validates index/column/metric selection without planning or caching task partitions.
    *
-   * <p>Hybrid planning uses this before it commits to distributed execution. Partition planning must
-   * stay lazy until Spark schedules the scan, when executor hosts are visible; otherwise an early
-   * {@code EXPLAIN} can freeze an empty affinity list for every later execution.
+   * <p>Hybrid planning uses this before it commits to distributed execution. Partition planning
+   * must stay lazy until Spark schedules the scan, when executor hosts are visible; otherwise an
+   * early {@code EXPLAIN} can freeze an empty affinity list for every later execution.
    */
   public void validateSelection() {
     try (Dataset dataset =

@@ -29,7 +29,6 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.TaskContext;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
-import org.apache.spark.unsafe.types.UTF8String;
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
@@ -37,6 +36,7 @@ import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnVector;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
+import org.apache.spark.unsafe.types.UTF8String;
 import org.apache.spark.util.TaskCompletionListener;
 
 import java.io.IOException;
@@ -684,7 +684,6 @@ public final class LancePayloadFetcher implements Serializable {
     };
   }
 
-
   private OnHeapColumnVector[] narrowVectors(InternalRow[] winners, int start, int count) {
     OnHeapColumnVector[] vectors = OnHeapColumnVector.allocateColumns(count, narrowFields);
     try {
@@ -695,11 +694,11 @@ public final class LancePayloadFetcher implements Serializable {
             vectors[column].putNull(row);
           } else if (narrowFields[column].dataType().equals(DataTypes.FloatType)) {
             vectors[column].putFloat(row, winner.getFloat(column));
-          } else if (narrowFields[column].dataType().equals(DataTypes.LongType) ||
-              narrowFields[column].dataType().equals(DataTypes.TimestampType)) {
+          } else if (narrowFields[column].dataType().equals(DataTypes.LongType)
+              || narrowFields[column].dataType().equals(DataTypes.TimestampType)) {
             vectors[column].putLong(row, winner.getLong(column));
-          } else if (narrowFields[column].dataType().equals(DataTypes.IntegerType) ||
-              narrowFields[column].dataType().equals(DataTypes.DateType)) {
+          } else if (narrowFields[column].dataType().equals(DataTypes.IntegerType)
+              || narrowFields[column].dataType().equals(DataTypes.DateType)) {
             vectors[column].putInt(row, winner.getInt(column));
           } else if (narrowFields[column].dataType().equals(DataTypes.DoubleType)) {
             vectors[column].putDouble(row, winner.getDouble(column));

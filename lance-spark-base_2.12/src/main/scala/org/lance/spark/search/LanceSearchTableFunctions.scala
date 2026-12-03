@@ -674,7 +674,8 @@ object LanceSearchTableFunctions {
       resultColumns)
     val ranked = if (fetchedFields.isEmpty) winners
     else {
-      val width = LancePayloadDeferral.estimatedPayloadWidth(fullSchema, fetchedFields.map(_.name).toSeq)
+      val width =
+        LancePayloadDeferral.estimatedPayloadWidth(fullSchema, fetchedFields.map(_.name).toSeq)
       val fetchSlices = math.max(
         1L,
         (query.getK.toLong + PayloadRowsPerFetchTask - 1L) / PayloadRowsPerFetchTask)
@@ -734,7 +735,7 @@ object LanceSearchTableFunctions {
       val fts = indices.find { index =>
         val indexType = Option(index.getIndexType).getOrElse("")
         (indexType.equalsIgnoreCase("inverted") || indexType.equalsIgnoreCase("fts")) &&
-          Option(index.getColumns).exists(_.asScala.exists(_.equalsIgnoreCase(column)))
+        Option(index.getColumns).exists(_.asScala.exists(_.equalsIgnoreCase(column)))
       }
       if (fts.isEmpty) return Left(s"no full-text index covers column '$column'")
       val index = fts.get

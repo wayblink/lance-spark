@@ -118,15 +118,15 @@ case class LanceFetchPayloadExec(
     val narrow = narrowIndexes.map(child.output(_).name)
     if (narrow != narrowColumns) {
       throw new IllegalStateException(
-        "A deferred vector search expects the narrow columns " + narrowColumns.mkString(
+        "A deferred search expects the narrow columns " + narrowColumns.mkString(
           "[",
           ", ",
           "]") +
           " below the payload fetch, but got " + narrow.mkString("[", ", ", "]"))
     }
-    val distanceIndex = narrow.indexWhere(_ == rankingColumn)
+    val rankingIndex = narrow.indexWhere(_ == rankingColumn)
     val rowIdIndex = narrow.indexWhere(_ == LancePayloadFetcher.ROW_ID_COLUMN)
-    if (distanceIndex < 0 || rowIdIndex < 0) {
+    if (rankingIndex < 0 || rowIdIndex < 0) {
       throw new IllegalStateException(
         "A deferred search needs " + rankingColumn + " and _rowid below the payload fetch, but " +
           "got " + narrow.mkString("[", ", ", "]"))
@@ -135,7 +135,7 @@ case class LanceFetchPayloadExec(
     val compactWinners: Option[Array[(Long, Float, Int)]] =
       if (hybrid) None
       else {
-        val distancePosition = narrowIndexes(distanceIndex)
+        val rankingPosition = narrowIndexes(rankingIndex)
         val rowIdPosition = narrowIndexes(rowIdIndex)
         val queryIndexIndex = narrow.indexWhere(_ == LanceSearchProjection.QUERY_INDEX)
         val queryIndexPosition =
@@ -151,7 +151,7 @@ case class LanceFetchPayloadExec(
                   if (queryIndexPosition >= 0) row.getInt(queryIndexPosition) else -1
                 collected += ((
                   row.getLong(rowIdPosition),
-                  row.getFloat(distancePosition),
+                  row.getFloat(rankingPosition),
                   queryIndex))
               }
               collected.iterator
@@ -215,31 +215,30 @@ case class LanceFetchPayloadExec(
     // several requests, so a single query with winners = k is no longer one serial task just
     // because k <= chunkRows.
     val rowsPerRequest = math.max(chunkRows, 1)
+    val rowsPerTask =
+      if (rangeGrouping) {
+        val partitions = math.max(1, math.min(math.max(fetchTasks, 1), winnerCount))
+        ((winnerCount.toLong + partitions - 1L) / partitions).toInt
+      } else rowsPerRequest
     compactWinners match {
       case Some(winners) =>
         val slices: Seq[Array[(Long, Float, Int)]] =
-          if (rangeGrouping) {
-            val partitions = math.max(1, math.min(math.max(fetchTasks, 1), winners.length))
-            val rowsPerTask = math.max(1, (winners.length + partitions - 1) / partitions)
-            winners.grouped(rowsPerTask).toSeq
-          } else {
-            winners.grouped(rowsPerRequest).toSeq
-          }
+          winners.grouped(rowsPerTask).toSeq
         sc.parallelize(slices, slices.length).mapPartitions { sliceIterator =>
           sliceIterator.flatMap { slice =>
             slice.grouped(rowsPerRequest).flatMap { chunk =>
               val rowIds = new Array[Long](chunk.length)
-              val distances = new Array[Float](chunk.length)
+              val rankingValues = new Array[Float](chunk.length)
               val queryIndexes = new Array[Int](chunk.length)
               var i = 0
               while (i < chunk.length) {
                 val winner = chunk(i)
                 rowIds(i) = winner._1
-                distances(i) = winner._2
+                rankingValues(i) = winner._2
                 queryIndexes(i) = winner._3
                 i += 1
               }
-              fetcher.fetch(rowIds, distances, queryIndexes).asScala
+              fetcher.fetch(rowIds, rankingValues, queryIndexes).asScala
             }
           }
         }
@@ -247,13 +246,7 @@ case class LanceFetchPayloadExec(
         val winners = genericWinners.get
         val rowIdIndex = narrow.indexWhere(_ == LancePayloadFetcher.ROW_ID_COLUMN)
         val slices: Seq[Array[InternalRow]] =
-          if (rangeGrouping) {
-            val partitions = math.max(1, math.min(math.max(fetchTasks, 1), winners.length))
-            val rowsPerTask = math.max(1, (winners.length + partitions - 1) / partitions)
-            winners.grouped(rowsPerTask).toSeq
-          } else {
-            winners.grouped(rowsPerRequest).toSeq
-          }
+          winners.grouped(rowsPerTask).toSeq
         sc.parallelize(slices, slices.length).mapPartitions { sliceIterator =>
           sliceIterator.flatMap { slice =>
             slice.grouped(rowsPerRequest).flatMap { chunk =>
@@ -306,5 +299,16 @@ case class LanceFetchPayloadExec(
   }
 
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
-    copy(child = newChild)
+    LanceFetchPayloadExec(
+      newChild,
+      columns,
+      fetched,
+      narrowColumns,
+      rankingColumn,
+      isBatch,
+      source,
+      chunkRows,
+      fetchTasks,
+      rangeGrouping,
+      pin)
 }

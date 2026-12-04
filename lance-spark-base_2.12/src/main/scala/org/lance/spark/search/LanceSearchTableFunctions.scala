@@ -618,7 +618,9 @@ object LanceSearchTableFunctions {
       .version(pinned.getRef.getVersionNumber.get)
       // `_rowid` is a virtual column: it comes from withRowId, never from the projection. Asking
       // for it as a data column too returns a second, per-fragment row id in the same response.
-      .outputColumns(carried.map(_.name).toSeq.asJava)
+      // Keep an explicit projection even without carried payload: an empty list means all columns
+      // to the native scanner and would undo payload deferral for every vector candidate.
+      .outputColumns((carried.map(_.name).toSeq :+ DistanceMetricColumn).asJava)
       .withRowId(true).build()
     val vectorSchema = StructType(Seq(
       StructField(RowIdColumn, DataTypes.LongType, nullable = false),

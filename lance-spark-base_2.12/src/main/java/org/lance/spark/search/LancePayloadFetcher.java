@@ -111,10 +111,10 @@ public final class LancePayloadFetcher implements Serializable {
   public static final long ChunkBytes = 16L * 1024 * 1024;
 
   /** Nominal width charged for a variable-width payload column when sizing a request. */
-  private static final long VariableWidthNominal = 128L;
+  private static final long VARIABLE_WIDTH_NOMINAL_BYTES = 128L;
 
   /** Nominal width charged for a nested or collection payload column when sizing a request. */
-  private static final long NestedNominal = 1024L;
+  private static final long NESTED_NOMINAL_BYTES = 1024L;
 
   private final LanceFetchPayloadSource source;
   private final StructType schema;
@@ -204,7 +204,7 @@ public final class LancePayloadFetcher implements Serializable {
 
   private static long fieldWidth(Field field) {
     if (field == null) {
-      return NestedNominal;
+      return NESTED_NOMINAL_BYTES;
     }
     ArrowType type = field.getType();
     if (type instanceof ArrowType.Int) {
@@ -238,17 +238,17 @@ public final class LancePayloadFetcher implements Serializable {
       return 8L;
     }
     if (type instanceof ArrowType.Utf8 || type instanceof ArrowType.Binary) {
-      return VariableWidthNominal;
+      return VARIABLE_WIDTH_NOMINAL_BYTES;
     }
     if (type instanceof ArrowType.FixedSizeList) {
       long size = ((ArrowType.FixedSizeList) type).getListSize();
       long element =
           field.getChildren().isEmpty()
-              ? VariableWidthNominal
+              ? VARIABLE_WIDTH_NOMINAL_BYTES
               : fieldWidth(field.getChildren().get(0));
       return Math.max(1L, size * element);
     }
-    return NestedNominal;
+    return NESTED_NOMINAL_BYTES;
   }
 
   /**
@@ -257,13 +257,13 @@ public final class LancePayloadFetcher implements Serializable {
    * dataset is opened once per chunk and closed when the iterator is exhausted.
    */
   public Iterator<ColumnarBatch> fetch(
-      final long[] rowIds, final float[] distances, final int[] queryIndexes) {
-    if (rowIds.length != distances.length || !isQueryIndexConsistent(rowIds, queryIndexes)) {
+      final long[] rowIds, final float[] rankingValues, final int[] queryIndexes) {
+    if (rowIds.length != rankingValues.length || !isQueryIndexConsistent(rowIds, queryIndexes)) {
       throw new IllegalStateException(
           "deferred payload fetch received mismatched winner arrays: rowIds="
               + rowIds.length
-              + ", distances="
-              + distances.length
+              + ", rankingValues="
+              + rankingValues.length
               + ", queryIndexes="
               + queryIndexes.length);
     }
@@ -273,7 +273,7 @@ public final class LancePayloadFetcher implements Serializable {
       for (int column = 0; column < narrowFields.length; column++) {
         String name = narrowFields[column].name();
         if (name.equals(rankingColumn)) {
-          values[column] = distances[row];
+          values[column] = rankingValues[row];
         } else if (ROW_ID_COLUMN.equals(name)) {
           values[column] = rowIds[row];
         } else if (LanceSearchProjection.QUERY_INDEX.equals(name)) {

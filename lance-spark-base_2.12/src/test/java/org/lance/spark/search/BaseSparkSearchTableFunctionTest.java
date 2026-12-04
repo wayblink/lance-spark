@@ -13,6 +13,7 @@
  */
 package org.lance.spark.search;
 
+import org.lance.ipc.ScanOptions;
 import org.lance.spark.LanceDataset;
 import org.lance.spark.utils.Utils;
 
@@ -21,6 +22,9 @@ import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
+import org.apache.spark.sql.connector.read.InputPartition;
+import org.apache.spark.sql.execution.SparkPlan;
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import scala.collection.JavaConverters;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -216,6 +221,44 @@ public abstract class BaseSparkSearchTableFunctionTest {
             .sql("SELECT _relevance_score AS relevance" + from + " ORDER BY relevance DESC LIMIT 1")
             .first()
             .getFloat(0));
+  }
+
+  @Test
+  public void hybridWithoutCarriedPayloadKeepsTheNativeVectorProjectionNarrow() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String table = createHybridTable();
+    spark.conf().set("spark.sql.adaptive.enabled", "false");
+    Dataset<Row> result =
+        spark.sql(
+            "SELECT body FROM HYBRID_SEARCH(table => '"
+                + table
+                + "', query_vector => array(0.0,0.0,0.0,0.0), query => 'lance', "
+                + "search_columns => array('body'), columns => array('body'), "
+                + "candidates => 3, k => 2, bypass_vector_index => true)");
+    int vectorScans = 0;
+    for (SparkPlan leaf :
+        JavaConverters.seqAsJavaList(result.queryExecution().executedPlan().collectLeaves())) {
+      if (leaf instanceof BatchScanExec
+          && ((BatchScanExec) leaf).scan() instanceof LanceDistributedSearchScan) {
+        vectorScans++;
+        LanceDistributedSearchScan scan =
+            (LanceDistributedSearchScan) ((BatchScanExec) leaf).scan();
+        InputPartition[] partitions = scan.planInputPartitions();
+        assertTrue(partitions.length > 0);
+        for (InputPartition partition : partitions) {
+          ScanOptions options =
+              LanceDistributedSearchColumnarPartitionReader.buildScanOptions(
+                  (LanceDistributedSearchInputPartition) partition);
+          assertEquals(
+              Collections.singletonList("_distance"),
+              options.getColumns().orElse(Collections.emptyList()),
+              "an empty native projection reads all payload columns before the deferred fetch");
+          assertTrue(options.isWithRowId());
+        }
+      }
+    }
+    assertEquals(1, vectorScans);
+    assertEquals(2, result.collectAsList().size());
   }
 
   @Test

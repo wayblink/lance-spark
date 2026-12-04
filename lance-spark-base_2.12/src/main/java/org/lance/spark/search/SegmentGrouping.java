@@ -32,8 +32,8 @@ import java.util.UUID;
  * <p>A segment-per-task plan turns every segment into its own Spark task, so a table whose segment
  * count exceeds the slots one executor has runs the index in several scheduling waves: a task can
  * only start once the scheduler frees a slot, and the tasks of the last wave still pay the locality
- * wait and the cold index load. Grouping instead plans the segments host by host, so the whole
- * index runs in one wave and every task reads the segments its own host has cached.
+ * wait and the cold index load. Grouping reduces the number of tasks by combining segments on their
+ * preferred host. Actual placement and available slots still depend on Spark's scheduler.
  *
  * <p>One task per host would be too coarse: the segments of a host would be searched by a single
  * core one after another, which is slower than the scheduling waves it removes. Each host therefore

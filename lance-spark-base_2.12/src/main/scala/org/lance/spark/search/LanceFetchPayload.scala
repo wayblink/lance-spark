@@ -49,7 +49,18 @@ case class LanceFetchPayload(
   override def output: Seq[Attribute] = columns
 
   override protected def withNewChildInternal(newChild: LogicalPlan): LanceFetchPayload =
-    copy(child = newChild)
+    LanceFetchPayload(
+      newChild,
+      columns,
+      fetched,
+      narrowColumns,
+      rankingColumn,
+      isBatch,
+      source,
+      chunkRows,
+      fetchTasks,
+      rangeGrouping,
+      pin)
 
   /** Plan text names the columns and the chunk size only: no credentials, no object identity. */
   override def simpleString(maxFields: Int): String =

@@ -538,7 +538,10 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
   private SearchPlanCache<PlanSnapshot> metadataCache() {
     int entries = 0;
     try {
-      entries = SearchPlanCache.effectiveEntries(SparkSession.active());
+      SparkSession spark = planningSession();
+      if (spark != null) {
+        entries = SearchPlanCache.effectiveEntries(spark);
+      }
     } catch (RuntimeException e) {
       LOG.warn(
           "Lance search metadata cache disabled: invalid cache configuration ({})", e.getMessage());
@@ -628,9 +631,10 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
    * <p>Grouping is a placement fix, not a batching one: affinity pins each segment to a host, but
    * Spark only honours that while the host has a free slot, so a table with more segments per host
    * than cores runs part of the index cold on another executor. Rolling a host's segments into
-   * {@code min(cores, segments)} chunks plans exactly one task per slot, so every task starts on
-   * the host whose cache should hold its segments. A batch search already shares one scan across
-   * its queries and cuts it for memory, so it keeps the segment-per-task shape.
+   * {@code min(cores, segments)} chunks reduces task count while preserving preferred hosts.
+   * Available slots and actual placement remain subject to Spark scheduling. A batch search already
+   * shares one scan across its queries and cuts it for memory, so it keeps the segment-per-task
+   * shape.
    */
   private boolean shouldGroupSegments(
       LanceSearchQuery indexedQuery, List<UUID> liveSegments, List<String> hosts) {
@@ -656,20 +660,32 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
     List<SegmentGrouping.Group> groups =
         SegmentGrouping.byHost(segments, hosts, slots, segmentBytes);
     List<LanceDistributedSearchInputPartition> units = new ArrayList<>(groups.size());
-    long maxHostBytes = 0L;
     for (SegmentGrouping.Group group : groups) {
-      long groupBytes = 0L;
-      for (UUID segmentUuid : group.segmentUuids()) {
-        groupBytes += segmentBytes.getOrDefault(segmentUuid, 0L);
-      }
-      maxHostBytes = Math.max(maxHostBytes, groupBytes);
       units.add(
           LanceDistributedSearchInputPartition.forIndexSegments(
                   schema, indexedQuery, group.segmentUuids(), batchChunkPlan, scanId, leaseSettings)
               .withPreferredHosts(new String[] {group.host()}));
     }
-    logGroupingCoverage(liveSegments.size(), groups.size(), slots, hosts.size(), maxHostBytes);
+    logGroupingCoverage(
+        liveSegments.size(),
+        groups.size(),
+        slots,
+        hosts.size(),
+        maxHostBytes(groups, segmentBytes));
     return units;
+  }
+
+  /** Largest planned host working set, independent of how many tasks split its segments. */
+  static long maxHostBytes(List<SegmentGrouping.Group> groups, Map<UUID, Long> segmentBytes) {
+    Map<String, Long> hostBytes = new HashMap<>();
+    for (SegmentGrouping.Group group : groups) {
+      long groupBytes = 0L;
+      for (UUID segmentUuid : group.segmentUuids()) {
+        groupBytes += segmentBytes.getOrDefault(segmentUuid, 0L);
+      }
+      hostBytes.merge(group.host(), groupBytes, Long::sum);
+    }
+    return hostBytes.values().stream().mapToLong(Long::longValue).max().orElse(0L);
   }
 
   /** Whether grouping is switched on, read from the active session like the affinity switch. */
@@ -734,7 +750,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
         String.format(Locale.ROOT, "%.2f", (double) maxHostBytes / (double) budget));
     if (maxHostBytes > budget) {
       LOG.warn(
-          "Lance distributed vector search grouping: a host's chunk holds {} bytes but the index "
+          "Lance distributed vector search grouping: a host's segments hold {} bytes but the index "
               + "cache budget is {} bytes, so its segments cannot all stay resident; expect cold "
               + "reads between queries",
           maxHostBytes,
@@ -752,11 +768,12 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
       return Math.max(1, groupingSlotsOverride);
     }
     try {
+      SparkSession spark = planningSession();
+      if (spark == null) {
+        return DEFAULT_GROUPING_SLOTS;
+      }
       String cores =
-          SparkSession.active()
-              .conf()
-              .get(EXECUTOR_CORES_CONF, String.valueOf(DEFAULT_GROUPING_SLOTS))
-              .trim();
+          spark.conf().get(EXECUTOR_CORES_CONF, String.valueOf(DEFAULT_GROUPING_SLOTS)).trim();
       return Math.max(1, Integer.parseInt(cores));
     } catch (RuntimeException e) {
       return DEFAULT_GROUPING_SLOTS;
@@ -802,12 +819,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
    * session instead of silently planning unplaced.
    */
   private static SparkSession planningSession() {
-    scala.Option<SparkSession> active = SparkSession.getActiveSession();
-    if (active.isDefined()) {
-      return active.get();
-    }
-    scala.Option<SparkSession> fallback = SparkSession.getDefaultSession();
-    return fallback.isDefined() ? fallback.get() : null;
+    return Utils.getActiveOrDefaultSparkSession();
   }
 
   /**

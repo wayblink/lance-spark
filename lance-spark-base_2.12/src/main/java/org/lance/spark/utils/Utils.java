@@ -29,9 +29,11 @@ import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.LanceSparkWriteOptions;
 
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.expressions.MetadataAttribute;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import scala.Option;
 
 import java.time.Instant;
 import java.util.Arrays;
@@ -40,6 +42,16 @@ import java.util.List;
 import java.util.Map;
 
 public class Utils {
+
+  /** Finds the planning session, or null, without relying on version-specific exceptions. */
+  public static SparkSession getActiveOrDefaultSparkSession() {
+    Option<SparkSession> active = SparkSession.getActiveSession();
+    if (active.isDefined()) {
+      return active.get();
+    }
+    Option<SparkSession> fallback = SparkSession.getDefaultSession();
+    return fallback.isDefined() ? fallback.get() : null;
+  }
 
   public static boolean isScoreMetadataColumn(StructField field) {
     return field.name().equals(LanceConstant.SCORE) && isMetadataColumn(field);

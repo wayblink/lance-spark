@@ -485,7 +485,7 @@ public class LanceScanBuilderTest {
       LanceScanBuilder localBuilder = createFtsScoreBuilder(null);
       assertFalse(localBuilder.pushTopN(new SortOrder[] {scoreDescending}, k));
     } finally {
-      spark.close();
+      spark.stop();
     }
   }
 

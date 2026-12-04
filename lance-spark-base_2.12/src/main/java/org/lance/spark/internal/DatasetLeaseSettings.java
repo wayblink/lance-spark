@@ -13,6 +13,8 @@
  */
 package org.lance.spark.internal;
 
+import org.lance.spark.utils.Utils;
+
 import org.apache.spark.sql.SparkSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,10 +71,8 @@ public final class DatasetLeaseSettings implements Serializable {
 
   /** Reads the settings from the active session, or the defaults when there is none. */
   public static DatasetLeaseSettings fromActiveSession() {
-    SparkSession spark;
-    try {
-      spark = SparkSession.active();
-    } catch (RuntimeException e) {
+    SparkSession spark = Utils.getActiveOrDefaultSparkSession();
+    if (spark == null) {
       LOG.debug("No active Spark session; using the default search dataset lease settings");
       return DEFAULTS;
     }

@@ -45,6 +45,27 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LanceDistributedSearchScanTest {
   @Test
+  void cacheCoverageIncludesEveryTaskAssignedToTheSameHost() {
+    UUID first = UUID.randomUUID();
+    UUID second = UUID.randomUUID();
+    UUID third = UUID.randomUUID();
+    List<SegmentGrouping.Group> groups =
+        Arrays.asList(
+            new SegmentGrouping.Group(
+                "host-a", Collections.singletonList(first), Collections.emptyList()),
+            new SegmentGrouping.Group(
+                "host-a", Collections.singletonList(second), Collections.emptyList()),
+            new SegmentGrouping.Group(
+                "host-b", Collections.singletonList(third), Collections.emptyList()));
+    Map<UUID, Long> bytes = new HashMap<>();
+    bytes.put(first, 600L);
+    bytes.put(second, 600L);
+    bytes.put(third, 900L);
+    assertEquals(1200L, LanceDistributedSearchScan.maxHostBytes(groups, bytes));
+    assertEquals(0L, LanceDistributedSearchScan.maxHostBytes(Collections.emptyList(), bytes));
+  }
+
+  @Test
   void readingDriverMetricsDoesNotOpenTheDataset() {
     LanceDistributedSearchScan scan = scanForPlanning("file:/missing-metrics-only-dataset");
     Map<String, Long> metrics = driverMetrics(scan);

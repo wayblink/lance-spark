@@ -53,11 +53,11 @@ public final class SegmentAffinity {
    * Whether planning groups the segments of a host into one task per executor core instead of one
    * task per segment.
    *
-   * <p>Affinity alone is advisory: when a host's cores are busy the scheduler runs the task
-   * somewhere else and that executor loads the segment cold. Grouping plans exactly one task per
-   * core, so every task finds a free slot on the host whose cache should hold its segments and no
-   * task has to wait for another wave. It needs {@link #ENABLED_CONF} and a visible executor host;
-   * otherwise the segment-per-task plan stays.
+   * <p>Grouping reduces scheduling overhead by capping tasks at the configured per-host slot
+   * budget. Placement remains advisory: concurrent queries and native scan threading affect actual
+   * concurrency, and host locality does not identify a particular executor JVM's cache. Grouping
+   * implies affinity but still needs a visible executor host; otherwise the segment-per-task plan
+   * stays.
    */
   public static final String GROUPING_ENABLED_CONF =
       "spark.sql.lance.search.vector.grouping.enabled";

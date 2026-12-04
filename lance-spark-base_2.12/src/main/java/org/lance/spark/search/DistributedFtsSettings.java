@@ -13,6 +13,8 @@
  */
 package org.lance.spark.search;
 
+import org.lance.spark.utils.Utils;
+
 import org.apache.spark.sql.SparkSession;
 
 /** Reads the switches that control how full-text search is planned and cached. */
@@ -118,9 +120,13 @@ public final class DistributedFtsSettings {
 
   /** Whether the driver should plan one task per host instead of one task per FTS segment. */
   public static boolean segmentGroupingEnabled() {
+    SparkSession spark = Utils.getActiveOrDefaultSparkSession();
+    if (spark == null) {
+      return DEFAULT_SEGMENT_GROUPING_ENABLED;
+    }
     try {
       return SegmentAffinity.booleanConf(
-          SparkSession.active(),
+          spark,
           SEGMENT_GROUPING_ENABLED_CONF,
           LEGACY_SEGMENT_GROUPING_ENABLED_CONF,
           DEFAULT_SEGMENT_GROUPING_ENABLED);
@@ -135,9 +141,12 @@ public final class DistributedFtsSettings {
   }
 
   private static boolean booleanConf(String key, boolean defaultValue) {
+    SparkSession spark = Utils.getActiveOrDefaultSparkSession();
+    if (spark == null) {
+      return defaultValue;
+    }
     try {
-      return Boolean.parseBoolean(
-          SparkSession.active().conf().get(key, String.valueOf(defaultValue)).trim());
+      return Boolean.parseBoolean(spark.conf().get(key, String.valueOf(defaultValue)).trim());
     } catch (RuntimeException e) {
       return defaultValue;
     }

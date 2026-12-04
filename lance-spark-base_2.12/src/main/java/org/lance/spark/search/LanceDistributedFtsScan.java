@@ -373,8 +373,12 @@ public class LanceDistributedFtsScan implements Scan, Batch {
     if (affinityHostsOverride != null) {
       return affinityHostsOverride;
     }
+    SparkSession spark = Utils.getActiveOrDefaultSparkSession();
+    if (spark == null) {
+      return Collections.emptyList();
+    }
     try {
-      return SegmentAffinity.executorHosts(SparkSession.active().sparkContext());
+      return SegmentAffinity.executorHosts(spark.sparkContext());
     } catch (RuntimeException e) {
       return Collections.emptyList();
     }
@@ -409,13 +413,13 @@ public class LanceDistributedFtsScan implements Scan, Batch {
     if (groupingSlotsOverride != null) {
       return Math.max(1, groupingSlotsOverride);
     }
+    SparkSession spark = Utils.getActiveOrDefaultSparkSession();
+    if (spark == null) {
+      return DEFAULT_EXECUTOR_CORES;
+    }
     try {
       return Math.max(
-          1,
-          SparkSession.active()
-              .sparkContext()
-              .getConf()
-              .getInt(EXECUTOR_CORES_CONF, DEFAULT_EXECUTOR_CORES));
+          1, spark.sparkContext().getConf().getInt(EXECUTOR_CORES_CONF, DEFAULT_EXECUTOR_CORES));
     } catch (RuntimeException e) {
       return DEFAULT_EXECUTOR_CORES;
     }

@@ -197,7 +197,7 @@ cost, so both are paid once per executor rather than once per task:
   on by default), so a later query on the same version finds the segment warm in that host's cache.
   The preference is advisory: Spark still moves the task when the host is busy, and the rows are
   identical either way.
-- with `spark.sql.lance.search.fts.segment.grouping.enabled=true` the driver groups the segments by
+- with `spark.sql.lance.search.fts.grouping.enabled=true` the driver groups the segments by
   the host each of them prefers, splits each host's segments into
   `min(spark.executor.cores, segments on that host)` balanced chunks and plans one task per chunk.
   That keeps every core of the host busy while each task searches only a few segments in one native

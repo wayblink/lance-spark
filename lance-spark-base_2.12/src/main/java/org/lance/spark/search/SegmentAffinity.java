@@ -16,11 +16,15 @@ package org.lance.spark.search;
 import org.apache.spark.SparkContext;
 import org.apache.spark.SparkExecutorInfo;
 import org.apache.spark.sql.SparkSession;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Maps a distributed-search unit to the executor host that should run it.
@@ -31,7 +35,12 @@ import java.util.TreeSet;
  * elsewhere when the host is busy, and it never changes which rows a task returns.
  */
 public final class SegmentAffinity {
-  public static final String ENABLED_CONF = "spark.sql.lance.search.segment.affinity.enabled";
+  public static final String ENABLED_CONF = "spark.sql.lance.search.vector.affinity.enabled";
+
+  /** The name this switch shipped with; still read, and warned about once per JVM. */
+  public static final String LEGACY_ENABLED_CONF =
+      "spark.sql.lance.search.segment.affinity.enabled";
+
   public static final boolean DEFAULT_ENABLED = false;
 
   /**
@@ -45,22 +54,52 @@ public final class SegmentAffinity {
    * otherwise the segment-per-task plan stays.
    */
   public static final String GROUPING_ENABLED_CONF =
+      "spark.sql.lance.search.vector.grouping.enabled";
+
+  /** The name this switch shipped with; still read, and warned about once per JVM. */
+  public static final String LEGACY_GROUPING_ENABLED_CONF =
       "spark.sql.lance.search.segment.grouping.enabled";
 
   public static final boolean DEFAULT_GROUPING_ENABLED = false;
+
+  private static final Logger LOG = LoggerFactory.getLogger(SegmentAffinity.class);
+
+  /** Keys already reported as deprecated, so a hot path logs each one once. */
+  private static final Set<String> LEGACY_WARNED = ConcurrentHashMap.newKeySet();
 
   private SegmentAffinity() {}
 
   /** Whether planning should pin units to hosts. */
   public static boolean enabled(SparkSession spark) {
-    return Boolean.parseBoolean(
-        spark.conf().get(ENABLED_CONF, String.valueOf(DEFAULT_ENABLED)).trim());
+    return booleanConf(spark, ENABLED_CONF, LEGACY_ENABLED_CONF, DEFAULT_ENABLED);
   }
 
   /** Whether planning should group a host's segments into one task per executor core. */
   public static boolean groupingEnabled(SparkSession spark) {
-    return Boolean.parseBoolean(
-        spark.conf().get(GROUPING_ENABLED_CONF, String.valueOf(DEFAULT_GROUPING_ENABLED)).trim());
+    return booleanConf(
+        spark, GROUPING_ENABLED_CONF, LEGACY_GROUPING_ENABLED_CONF, DEFAULT_GROUPING_ENABLED);
+  }
+
+  /**
+   * Reads a switch under its current name, falling back to the name it shipped with. The vector and
+   * full-text families are spelled alike ({@code vector.*} and {@code fts.*}); the older {@code
+   * segment.*} keys still work so an existing deployment does not change behaviour on upgrade, but
+   * they are warned about once.
+   */
+  static boolean booleanConf(
+      SparkSession spark, String key, String legacyKey, boolean defaultValue) {
+    String configured = spark.conf().get(key, null);
+    if (configured != null) {
+      return Boolean.parseBoolean(configured.trim());
+    }
+    String legacy = spark.conf().get(legacyKey, null);
+    if (legacy != null) {
+      if (LEGACY_WARNED.add(legacyKey)) {
+        LOG.warn("{} is deprecated; use {} instead", legacyKey, key);
+      }
+      return Boolean.parseBoolean(legacy.trim());
+    }
+    return defaultValue;
   }
 
   /**

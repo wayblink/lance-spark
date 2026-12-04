@@ -72,6 +72,10 @@ public final class DistributedFtsSettings {
    * because the best chunking depends on the deployment and should be measured there.
    */
   public static final String SEGMENT_GROUPING_ENABLED_CONF =
+      "spark.sql.lance.search.fts.grouping.enabled";
+
+  /** The name this switch shipped with; still read, and warned about once per JVM. */
+  public static final String LEGACY_SEGMENT_GROUPING_ENABLED_CONF =
       "spark.sql.lance.search.fts.segment.grouping.enabled";
 
   public static final boolean DEFAULT_SEGMENT_GROUPING_ENABLED = false;
@@ -114,7 +118,15 @@ public final class DistributedFtsSettings {
 
   /** Whether the driver should plan one task per host instead of one task per FTS segment. */
   public static boolean segmentGroupingEnabled() {
-    return booleanConf(SEGMENT_GROUPING_ENABLED_CONF, DEFAULT_SEGMENT_GROUPING_ENABLED);
+    try {
+      return SegmentAffinity.booleanConf(
+          SparkSession.active(),
+          SEGMENT_GROUPING_ENABLED_CONF,
+          LEGACY_SEGMENT_GROUPING_ENABLED_CONF,
+          DEFAULT_SEGMENT_GROUPING_ENABLED);
+    } catch (RuntimeException e) {
+      return DEFAULT_SEGMENT_GROUPING_ENABLED;
+    }
   }
 
   /** Whether the distributed full-text scan measures and logs its own planning/execution cost. */

@@ -111,6 +111,44 @@ public abstract class BaseSparkDistributedVectorSearchTest {
   }
 
   @Test
+  public void legacyAffinityAndGroupingNamesStillWork() {
+    // The vector switches were renamed from segment.* to vector.* so the vector and full-text
+    // families read alike. An old configuration must keep its meaning, with one deprecation log.
+    String[] canonical = {
+      SegmentAffinity.ENABLED_CONF,
+      SegmentAffinity.GROUPING_ENABLED_CONF,
+      DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF
+    };
+    String[] legacy = {
+      SegmentAffinity.LEGACY_ENABLED_CONF,
+      SegmentAffinity.LEGACY_GROUPING_ENABLED_CONF,
+      DistributedFtsSettings.LEGACY_SEGMENT_GROUPING_ENABLED_CONF
+    };
+    String[] previous = new String[canonical.length];
+    for (int i = 0; i < canonical.length; i++) {
+      previous[i] = spark.conf().get(canonical[i], null);
+      spark.conf().unset(canonical[i]);
+      spark.conf().set(legacy[i], "true");
+    }
+    try {
+      assertTrue(SegmentAffinity.enabled(spark), "the old affinity name must still be read");
+      assertTrue(
+          SegmentAffinity.groupingEnabled(spark),
+          "the old vector grouping name must still be read");
+      assertTrue(
+          DistributedFtsSettings.segmentGroupingEnabled(),
+          "the old FTS grouping name must still be read");
+    } finally {
+      for (int i = 0; i < canonical.length; i++) {
+        spark.conf().unset(legacy[i]);
+        if (previous[i] != null) {
+          spark.conf().set(canonical[i], previous[i]);
+        }
+      }
+    }
+  }
+
+  @Test
   void unsetDistributedSwitchPrefersTheDistributedPlan() {
     assumeNamedArguments();
     String fullName = createFiveFragmentTable();
@@ -328,10 +366,10 @@ public abstract class BaseSparkDistributedVectorSearchTest {
             + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 5)";
 
     spark.conf().set("spark.sql.lance.search.distributed.enabled", "true");
-    spark.conf().set("spark.sql.lance.search.segment.affinity.enabled", "false");
+    spark.conf().set("spark.sql.lance.search.vector.affinity.enabled", "false");
     List<Row> unpinned = spark.sql(sql).collectAsList();
 
-    spark.conf().set("spark.sql.lance.search.segment.affinity.enabled", "true");
+    spark.conf().set("spark.sql.lance.search.vector.affinity.enabled", "true");
     List<Row> pinned = spark.sql(sql).collectAsList();
 
     assertEquals(unpinned.size(), pinned.size(), "affinity must not change the row count");

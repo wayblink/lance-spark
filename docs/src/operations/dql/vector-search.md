@@ -270,10 +270,10 @@ inside each query with a bounded per-query merge before the top-k cut, so every 
 
 ### Segment placement and grouping
 
-With `spark.sql.lance.search.segment.affinity.enabled=true` each index segment prefers the executor
+With `spark.sql.lance.search.vector.affinity.enabled=true` each index segment prefers the executor
 host that searched it before, so a later query on the same version finds it in that host's index
 cache. The preference is advisory: when the host's cores are busy, Spark runs the task on another
-executor and that segment is read cold. `spark.sql.lance.search.segment.grouping.enabled=true`
+executor and that segment is read cold. `spark.sql.lance.search.vector.grouping.enabled=true`
 closes that gap for single-query searches: the driver groups the segments by the host each of them
 prefers and plans `min(spark.executor.cores, segments on that host)` tasks per host, each searching
 its chunk of segments through one native scan that names several segment uuids. The chunks are

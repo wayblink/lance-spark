@@ -56,9 +56,9 @@ import java.util.function.Supplier;
  * statistics the driver computed once, and lets Spark merge the per-segment top-k. The scores are
  * therefore identical to a scan over the whole index.
  *
- * <p>With {@code spark.sql.lance.search.fts.segment.grouping.enabled} the scan plans the segments
- * host by host instead, at most one task per executor core, and each task searches its chunk of the
- * host's segments in one native scan.
+ * <p>With {@code spark.sql.lance.search.fts.grouping.enabled} the scan plans the segments host by
+ * host instead, at most one task per executor core, and each task searches its chunk of the host's
+ * segments in one native scan.
  */
 public class LanceDistributedFtsScan implements Scan, Batch {
   private static final long serialVersionUID = -2982129340073669543L;

@@ -23,6 +23,7 @@ import org.lance.spark.search.LanceSearchQuery.SearchType;
 
 import org.apache.spark.sql.connector.metric.CustomMetric;
 import org.apache.spark.sql.connector.metric.CustomTaskMetric;
+import org.apache.spark.sql.execution.datasources.v2.LanceSearchExecutor;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
 
@@ -45,24 +46,30 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LanceDistributedSearchScanTest {
   @Test
-  void cacheCoverageIncludesEveryTaskAssignedToTheSameHost() {
+  void cacheCoverageIncludesEveryTaskAssignedToTheSameExecutor() {
     UUID first = UUID.randomUUID();
     UUID second = UUID.randomUUID();
     UUID third = UUID.randomUUID();
     List<SegmentGrouping.Group> groups =
         Arrays.asList(
             new SegmentGrouping.Group(
-                "host-a", Collections.singletonList(first), Collections.emptyList()),
+                new LanceSearchExecutor("1", "shared-host", 2),
+                Collections.singletonList(first),
+                Collections.emptyList()),
             new SegmentGrouping.Group(
-                "host-a", Collections.singletonList(second), Collections.emptyList()),
+                new LanceSearchExecutor("1", "shared-host", 2),
+                Collections.singletonList(second),
+                Collections.emptyList()),
             new SegmentGrouping.Group(
-                "host-b", Collections.singletonList(third), Collections.emptyList()));
+                new LanceSearchExecutor("2", "shared-host", 2),
+                Collections.singletonList(third),
+                Collections.emptyList()));
     Map<UUID, Long> bytes = new HashMap<>();
     bytes.put(first, 600L);
     bytes.put(second, 600L);
     bytes.put(third, 900L);
-    assertEquals(1200L, LanceDistributedSearchScan.maxHostBytes(groups, bytes));
-    assertEquals(0L, LanceDistributedSearchScan.maxHostBytes(Collections.emptyList(), bytes));
+    assertEquals(1200L, LanceDistributedSearchScan.maxExecutorBytes(groups, bytes));
+    assertEquals(0L, LanceDistributedSearchScan.maxExecutorBytes(Collections.emptyList(), bytes));
   }
 
   @Test
@@ -273,7 +280,7 @@ class LanceDistributedSearchScanTest {
                 LanceBatchChunkPlan.singleQuery(),
                 "test-scan",
                 DatasetLeaseSettings.defaults())
-            .withPreferredHosts(new String[] {"host-a"});
+            .withPreferredLocations(new String[] {"host-a"});
 
     assertArrayEquals(new String[] {"host-a"}, unit.preferredLocations());
 
@@ -310,7 +317,7 @@ class LanceDistributedSearchScanTest {
                 LanceBatchChunkPlan.singleQuery(),
                 "test-scan",
                 DatasetLeaseSettings.defaults())
-            .withPreferredHosts(new String[] {"host-a"});
+            .withPreferredLocations(new String[] {"host-a"});
 
     assertEquals(segmentUuids, unit.getIndexSegments(), "a grouped unit keeps its chunk in order");
     assertTrue(unit.getFragmentIds().isEmpty(), "an indexed unit carries no fragment restriction");

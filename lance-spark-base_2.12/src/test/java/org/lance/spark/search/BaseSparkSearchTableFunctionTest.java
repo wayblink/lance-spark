@@ -394,6 +394,13 @@ public abstract class BaseSparkSearchTableFunctionTest {
     assertTrue(plan.contains("LanceDistributedFtsScan"), plan);
     assertTrue(plan.contains("LanceHybridRrf"), plan);
     assertEquals(baseline, distributed.collectAsList());
+    // Grouping implies affinity on both branches and still preserves the global RRF result.
+    spark.conf().set(SegmentAffinity.ENABLED_CONF, "false");
+    spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "false");
+    spark.conf().set(SegmentAffinity.GROUPING_ENABLED_CONF, "true");
+    spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
+    Dataset<Row> grouped = spark.sql(call + ", index => 'hybrid_vec'" + order);
+    assertEquals(baseline, grouped.collectAsList());
   }
 
   @Test

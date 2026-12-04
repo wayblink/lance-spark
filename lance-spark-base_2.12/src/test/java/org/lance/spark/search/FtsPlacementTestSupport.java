@@ -13,25 +13,27 @@
  */
 package org.lance.spark.search;
 
+import org.apache.spark.sql.execution.datasources.v2.LanceSearchExecutor;
+
 import java.util.List;
 
 /**
  * Test bridge over the placement seam of {@link LanceDistributedFtsScan}.
  *
- * <p>Planning reads the executor hosts from the session, which a local-mode test does not have, so
- * the planned placement could not be observed. This hands planning an explicit host list instead of
- * widening the production surface.
+ * <p>Local mode has one executor process. An explicit snapshot exercises multiple executors and
+ * colocated processes without widening the production surface.
  */
 public final class FtsPlacementTestSupport {
 
   private FtsPlacementTestSupport() {}
 
-  /** Plans {@code scan}'s segments against {@code hosts} instead of the session's executors. */
-  public static void pinToHosts(LanceDistributedFtsScan scan, List<String> hosts) {
-    scan.pinToHostsForTest(hosts);
+  /** Plans {@code scan}'s segments against {@code executors} instead of the session's executors. */
+  public static void pinToExecutors(
+      LanceDistributedFtsScan scan, List<LanceSearchExecutor> executors) {
+    scan.pinToExecutorsForTest(executors);
   }
 
-  /** Groups {@code scan}'s segments into {@code slots} tasks per host, not executor cores. */
+  /** Groups {@code scan}'s segments into {@code slots} tasks per executor, not executor cores. */
   public static void pinGroupingSlots(LanceDistributedFtsScan scan, int slots) {
     scan.pinGroupingSlotsForTest(slots);
   }

@@ -31,14 +31,14 @@ import java.util.UUID;
  * once on the driver so the result matches a scan over the whole index.
  *
  * <p>A partition normally carries one segment. When segment grouping is on it carries one chunk of
- * a host's segments - at most one chunk per executor core - and the task searches the chunk in one
- * native scan.
+ * an executor's segments - capped by its task-slot capacity - and the task searches the chunk in
+ * one native scan.
  *
  * <p>The read options carry the version the driver planned against, and {@code
  * initialStorageOptions} are the storage options that same open fetched, so the task does not have
  * to resolve either again. The partition also carries what the task should not decide for itself:
- * the dataset lease settings the driver resolved, and the host the segments should run on so a
- * later query finds them in that host's index cache.
+ * the dataset lease settings the driver resolved, and the executor the segments prefer so a later
+ * query finds them in that executor's index cache.
  */
 public class LanceDistributedFtsInputPartition implements InputPartition {
   private static final long serialVersionUID = 6609257189277528734L;
@@ -54,8 +54,11 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
   private final List<String> outputColumns;
   private final DatasetLeaseSettings leaseSettings;
 
-  /** Host these segments prefer, or an empty array when placement is left to the scheduler. */
-  private final String[] preferredHosts;
+  /**
+   * Executor location these segments prefer, or an empty array when placement is left to the
+   * scheduler.
+   */
+  private final String[] preferredLocations;
 
   public LanceDistributedFtsInputPartition(
       StructType schema,
@@ -68,7 +71,7 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
       int limit,
       List<String> outputColumns,
       DatasetLeaseSettings leaseSettings,
-      String[] preferredHosts) {
+      String[] preferredLocations) {
     this.schema = schema;
     this.readOptions = readOptions;
     this.initialStorageOptions = initialStorageOptions;
@@ -82,14 +85,16 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
     this.limit = limit;
     this.outputColumns = outputColumns;
     this.leaseSettings = leaseSettings;
-    this.preferredHosts = preferredHosts == null ? new String[0] : preferredHosts.clone();
+    this.preferredLocations =
+        preferredLocations == null ? new String[0] : preferredLocations.clone();
   }
 
   /**
-   * The same segments, preferring {@code hosts}. An empty array leaves placement to the scheduler.
-   * Correlating segments to hosts happens on the driver, so a task never recomputes it.
+   * The same segments, preferring {@code locations}. An empty array leaves placement to the
+   * scheduler. Correlating segments to executors happens on the driver, so a task never recomputes
+   * it.
    */
-  public LanceDistributedFtsInputPartition withPreferredHosts(String[] hosts) {
+  public LanceDistributedFtsInputPartition withPreferredLocations(String[] locations) {
     return new LanceDistributedFtsInputPartition(
         schema,
         readOptions,
@@ -101,12 +106,12 @@ public class LanceDistributedFtsInputPartition implements InputPartition {
         limit,
         outputColumns,
         leaseSettings,
-        hosts);
+        locations);
   }
 
   @Override
   public String[] preferredLocations() {
-    return preferredHosts.clone();
+    return preferredLocations.clone();
   }
 
   public StructType getSchema() {

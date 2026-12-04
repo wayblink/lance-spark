@@ -45,7 +45,7 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
   private final DatasetLeaseSettings leaseSettings;
 
   /** Host this unit prefers, or an empty array when placement is left to the scheduler. */
-  private final String[] preferredHosts;
+  private final String[] preferredLocations;
 
   /**
    * The planning scan's tracing id, carried along so an executor log line can be tied back to the
@@ -62,7 +62,7 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
       LanceBatchChunkPlan batchChunkPlan,
       String scanId,
       DatasetLeaseSettings leaseSettings,
-      String[] preferredHosts) {
+      String[] preferredLocations) {
     this.schema = schema;
     this.query = query;
     this.fragmentIds = fragmentIds;
@@ -70,7 +70,8 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
     this.batchChunkPlan = batchChunkPlan;
     this.scanId = scanId;
     this.leaseSettings = leaseSettings;
-    this.preferredHosts = preferredHosts == null ? new String[0] : preferredHosts.clone();
+    this.preferredLocations =
+        preferredLocations == null ? new String[0] : preferredLocations.clone();
   }
 
   /** An indexed unit: search one segment of a vector index through {@code indexSegments(...)}. */
@@ -94,8 +95,8 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
 
   /**
    * An indexed unit that searches several segments of the same index in one scan: the plan groups
-   * the segments a host prefers and lets one task search its chunk through {@code
-   * indexSegments(...)}, so a segment is never loaded by a host that does not have it cached.
+   * the segments assigned to an executor and lets one task search its chunk through {@code
+   * indexSegments(...)}, while retaining the executor preference for the segment cache.
    */
   public static LanceDistributedSearchInputPartition forIndexSegments(
       StructType schema,
@@ -138,17 +139,24 @@ public class LanceDistributedSearchInputPartition implements InputPartition {
   }
 
   /**
-   * The same unit, preferring {@code hosts}. An empty array leaves placement to the scheduler.
-   * Correlating units to hosts happens on the driver, so a task never recomputes it.
+   * The same unit, preferring {@code locations}. An empty array leaves placement to the scheduler.
+   * Correlating units to executors happens on the driver, so a task never recomputes it.
    */
-  public LanceDistributedSearchInputPartition withPreferredHosts(String[] hosts) {
+  public LanceDistributedSearchInputPartition withPreferredLocations(String[] locations) {
     return new LanceDistributedSearchInputPartition(
-        schema, query, fragmentIds, indexSegments, batchChunkPlan, scanId, leaseSettings, hosts);
+        schema,
+        query,
+        fragmentIds,
+        indexSegments,
+        batchChunkPlan,
+        scanId,
+        leaseSettings,
+        locations);
   }
 
   @Override
   public String[] preferredLocations() {
-    return preferredHosts.clone();
+    return preferredLocations.clone();
   }
 
   public StructType getSchema() {

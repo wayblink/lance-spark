@@ -37,6 +37,7 @@ import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.PartitionReader;
+import org.apache.spark.sql.execution.datasources.v2.LanceSearchExecutor;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.MetadataBuilder;
@@ -143,25 +144,29 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
    * segments cold on another executor.
    */
   @Test
-  void groupedPlanSearchesEverySegmentOnceOnItsHost() throws Exception {
+  void groupedPlanSearchesEverySegmentOnceOnItsExecutor() throws Exception {
     String table = createTable("idx_grouping_plan", 4);
     List<Index> segments = buildSegmentPerFragment(table, fragmentIds(table));
     List<UUID> segmentUuids = new ArrayList<>();
     for (Index segment : segments) {
       segmentUuids.add(segment.uuid());
     }
-    List<String> hosts = Arrays.asList("host-a", "host-b");
+    List<LanceSearchExecutor> executors =
+        Arrays.asList(
+            new LanceSearchExecutor("1", "shared-host", 2),
+            new LanceSearchExecutor("2", "shared-host", 2));
     int slots = 2;
     spark.conf().set(SegmentAffinity.GROUPING_ENABLED_CONF, "true");
+    spark.conf().set(SegmentAffinity.ENABLED_CONF, "false");
     try {
       LanceDistributedSearchScan scan = scanForExecution(table, 5);
-      scan.pinToHostsForTest(hosts);
+      scan.pinToExecutorsForTest(executors);
       scan.pinGroupingSlotsForTest(slots);
       InputPartition[] grouped = scan.planInputPartitions();
 
       Map<String, Integer> segmentsOfHost = new LinkedHashMap<>();
       for (UUID uuid : segmentUuids) {
-        String host = SegmentAffinity.preferredHost(uuid.toString(), hosts)[0];
+        String host = SegmentAffinity.preferredExecutor(uuid.toString(), executors)[0];
         segmentsOfHost.merge(host, 1, Integer::sum);
       }
       int expectedTasks = 0;
@@ -185,7 +190,7 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
         for (UUID uuid : unit.getIndexSegments()) {
           assertEquals(
               host,
-              SegmentAffinity.preferredHost(uuid.toString(), hosts)[0],
+              SegmentAffinity.preferredExecutor(uuid.toString(), executors)[0],
               "a task only searches segments of its own host");
           assertTrue(planned.add(uuid), "segment " + uuid + " must be searched exactly once");
         }
@@ -194,8 +199,15 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
           new LinkedHashSet<>(segmentUuids),
           planned,
           "grouping must not drop or duplicate a segment");
+      scan.pinToExecutorsForTest(Collections.emptyList());
+      InputPartition[] unplaced = scan.planInputPartitions();
+      assertEquals(segmentUuids.size(), unplaced.length, "missing topology keeps every segment");
+      for (InputPartition partition : unplaced) {
+        assertEquals(0, partition.preferredLocations().length);
+      }
     } finally {
       spark.conf().set(SegmentAffinity.GROUPING_ENABLED_CONF, "false");
+      spark.conf().unset(SegmentAffinity.ENABLED_CONF);
     }
   }
 
@@ -215,7 +227,10 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
     spark.conf().set(SegmentAffinity.GROUPING_ENABLED_CONF, "true");
     try {
       LanceDistributedSearchScan scan = scanForExecution(table, k);
-      scan.pinToHostsForTest(Arrays.asList("host-a", "host-b"));
+      scan.pinToExecutorsForTest(
+          Arrays.asList(
+              new LanceSearchExecutor("1", "shared-host", 1),
+              new LanceSearchExecutor("2", "shared-host", 1)));
       // One task per host forces each task to search several segments in one scan.
       scan.pinGroupingSlotsForTest(1);
       InputPartition[] grouped = scan.planInputPartitions();

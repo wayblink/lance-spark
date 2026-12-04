@@ -270,25 +270,30 @@ inside each query with a bounded per-query merge before the top-k cut, so every 
 
 ### Segment placement and grouping
 
-Segment placement is on by default: each index segment prefers the executor host that searched it
-before (`spark.sql.lance.search.vector.affinity.enabled`, default `true`), so a later query on the
-same version finds it in that host's index cache. The preference is advisory: when the host's cores are busy, Spark runs the task on another
-executor and that segment is read cold. `spark.sql.lance.search.vector.grouping.enabled=true`
-closes that gap for single-query searches: the driver groups the segments by the host each of them
-prefers and plans `min(spark.executor.cores, segments on that host)` tasks per host, each searching
-its chunk of segments through one native scan that names several segment uuids. The chunks are
-balanced by the bytes each segment reports, not by segment count, so a host whose segments differ
-in size does not finish one core early and leave another with the large segment. The plan runs in
-one scheduling wave instead of one per free slot, and no task waits out `spark.locality.wait`. The
-result is unchanged: a task returns at most its local top `num_results + offset` rows, which is all
-the global merge needs. Batch searches keep one task per segment because they already share one
-scan across their queries, and unindexed fragments keep one task each either way.
+Segment placement is on by default (`spark.sql.lance.search.vector.affinity.enabled=true`).
+Each segment is assigned to an executor ID using stable rendezvous hashing; host is only part of
+Spark's executor-location encoding. Two executors sharing a host retain independent ownership and
+process-local caches. Spark may run a task elsewhere when the preferred executor is unavailable or
+busy; affinity does not guarantee cache residency or exclusive execution.
 
-The driver logs one `Lance distributed vector search grouping` line per grouped plan: how many
-chunks the busiest host got, the largest chunk's bytes, and the coverage against the index cache
-budget lance-core reads from `LANCE_INDEX_CACHE_SIZE` (omitted when the driver does not carry it).
-A coverage above 1 means the host's working set cannot stay resident, so its segments are re-read
-between queries and grouping cannot make them warm; check that number before blaming the plan.
+Set `spark.sql.lance.search.vector.grouping.enabled=true` to combine an executor's assigned
+segments into `min(reported task slots, assigned segments)` native scans. Spark's live capacity
+accounts for task CPUs and resource limits. Chunks are contiguous and balanced by reported segment
+bytes; unknown sizes weigh one. Grouping implies affinity, including when the affinity switch is
+false. Batch searches keep one task per segment; unindexed fragments keep one task each.
+
+Topology is discovered during partition planning. The driver is excluded by executor ID in a
+cluster; in local mode it is the actual executor. Missing topology or capacity leaves all segments
+in unplaced segment-per-task partitions. New queries discover current executors; an already
+planned scan retains its pinned snapshot and partitions, and Spark handles unavailable preferred
+executors. Adding an executor only moves segments assigned to it; removing one only moves its
+previous segments among the remaining executors.
+
+The driver logs `executors`, total `taskSlots`, and `maxExecutorSegmentBytes` for grouped vector
+plans. The byte figure sums all groups assigned to each executor before taking the maximum. It is
+a planning estimate, excluding FTS and other catalog workloads, and does not measure actual resident
+cache bytes. Grouping can reduce scheduling overhead and candidate traffic, but concurrent queries
+and native scan threading still determine throughput and scheduling waves.
 
 Distributed execution treats `nprobes` as an exact probe count. A namespace server can instead
 forward it as a lower bound and let the search probe further, in which case the two paths reach

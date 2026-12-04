@@ -107,9 +107,23 @@ For an eligible query, vector and text segment tasks feed one global `LanceHybri
 locality determine their actual overlap. The merge retains at most `candidates` distinct row ids
 per side before assigning ranks, regardless of the number of segments.
 
-Each side orders candidates by its metric, then `_rowid` ascending. Fusion orders by its
+Both branches use executor-ID affinity and per-executor grouping, controlled by the corresponding
+`search.vector.*` and `search.fts.*` options. Grouping implies affinity on each branch. Executors
+on the same host are independent cache owners; host is used only for Spark location encoding.
+The branches share an executor's CPU and catalog cache, so their reported capacities are not two
+independent resource reservations. Grouping reduces candidates per branch while global top-C and
+RRF ranks are still computed after both branches converge. See [vector placement](vector-search.md#segment-placement-and-grouping).
+
+
+The merge orders received candidates on each side by its metric, then `_rowid` ascending. Fusion orders by its
 double-precision score descending, best side rank ascending, then row id ascending; the returned
 `_relevance_score` is a float. The default candidate window remains `k + offset`.
+
+The row-ID tie-break applies to candidates emitted by native searches. A native local top-C cut
+can discard tied rows before Spark sees them; a later merge cannot recover those rows. Changing
+grouping can therefore change candidate membership at a tied cutoff. This is not a guarantee of
+identical tied membership across physical plans; compare recall as well as latency when tuning.
+
 
 Payload is selected per column. Numeric, date/time and boolean columns can travel with the
 candidates while their combined nominal width stays at or below 64 bytes. Variable-length string

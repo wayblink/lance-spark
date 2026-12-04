@@ -48,30 +48,14 @@ public final class DistributedFtsSettings {
 
   public static final boolean DEFAULT_VOCABULARY_ENABLED = true;
 
-  /**
-   * Whether each FTS segment task prefers the executor host that ran the same segment before.
-   *
-   * <p>The preference is advisory - Spark still moves a task when the preferred host is busy, and
-   * the rows a task returns never depend on where it ran - so it is on by default. A segment
-   * searches its own postings, so pinning it to one host lets that host's index cache keep it
-   * across queries instead of reloading it wherever the scheduler happened to place the task.
-   * {@code false} leaves placement entirely to Spark.
-   */
+  /** Prefer the cache-owning executor process for each FTS segment; placement is advisory. */
   public static final String AFFINITY_ENABLED_CONF = "spark.sql.lance.search.fts.affinity.enabled";
 
   public static final boolean DEFAULT_AFFINITY_ENABLED = true;
 
   /**
-   * Whether the driver groups the FTS segments by the host each of them prefers, planning at most
-   * one task per executor core instead of one per segment.
-   *
-   * <p>The driver splits each host's segments into {@code min(spark.executor.cores, segments on the
-   * host)} balanced chunks, and each chunk is one task that searches its segments in one native
-   * scan. The index then runs in one scheduling wave instead of one per free slot, every task reads
-   * the segments its own host already has cached, and the host's cores all stay busy - one task per
-   * host would leave all but one core idle. It requires {@link #AFFINITY_ENABLED_CONF}: without a
-   * host there is nothing to group by, so planning keeps one task per segment. Off by default,
-   * because the best chunking depends on the deployment and should be measured there.
+   * Group each executor's FTS segments into at most its reported task-slot capacity in chunks.
+   * Grouping implies affinity. If topology/capacity is unavailable, keep one task per segment.
    */
   public static final String SEGMENT_GROUPING_ENABLED_CONF =
       "spark.sql.lance.search.fts.grouping.enabled";
@@ -113,12 +97,12 @@ public final class DistributedFtsSettings {
     return sidecarEnabled() && booleanConf(VOCABULARY_ENABLED_CONF, DEFAULT_VOCABULARY_ENABLED);
   }
 
-  /** Whether a segment task should prefer the host that searched the same segment before. */
+  /** Whether a segment task should prefer the executor assigned to the segment. */
   public static boolean affinityEnabled() {
     return booleanConf(AFFINITY_ENABLED_CONF, DEFAULT_AFFINITY_ENABLED);
   }
 
-  /** Whether the driver should plan one task per host instead of one task per FTS segment. */
+  /** Whether the driver should plan bounded tasks per executor instead of one per FTS segment. */
   public static boolean segmentGroupingEnabled() {
     SparkSession spark = Utils.getActiveOrDefaultSparkSession();
     if (spark == null) {

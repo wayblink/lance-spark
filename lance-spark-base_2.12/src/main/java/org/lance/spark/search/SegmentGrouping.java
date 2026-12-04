@@ -13,6 +13,8 @@
  */
 package org.lance.spark.search;
 
+import org.apache.spark.sql.execution.datasources.v2.LanceSearchExecutor;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -23,26 +25,10 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Groups index segments by the executor host that should search them, and splits each host's
- * segments into one task per core the host runs.
- *
- * <p>Both search paths that plan one unit per index segment and pin it to a host use this: the
- * distributed full-text scan, and the distributed vector scan.
- *
- * <p>A segment-per-task plan turns every segment into its own Spark task, so a table whose segment
- * count exceeds the slots one executor has runs the index in several scheduling waves: a task can
- * only start once the scheduler frees a slot, and the tasks of the last wave still pay the locality
- * wait and the cold index load. Grouping reduces the number of tasks by combining segments on their
- * preferred host. Actual placement and available slots still depend on Spark's scheduler.
- *
- * <p>One task per host would be too coarse: the segments of a host would be searched by a single
- * core one after another, which is slower than the scheduling waves it removes. Each host therefore
- * gets {@code min(cores, segments on that host)} tasks, balanced contiguous chunks of its segment
- * list, so the host's slots are all busy and every task still only searches a few segments.
- *
- * <p>The grouping is a pure function of the segment list, the host list and the slot budget: the
- * same input always produces the same groups, a segment never moves to another host, and no segment
- * is dropped or planned twice.
+ * Groups index segments within the executor that owns their cache affinity. Each executor receives
+ * at most its reported task-slot capacity in non-empty, contiguous chunks. Native search still
+ * returns a local top-C per chunk; grouping never drops or duplicates segments or changes
+ * ownership. Actual task placement and concurrency remain subject to Spark scheduling.
  */
 public final class SegmentGrouping {
 
@@ -65,21 +51,21 @@ public final class SegmentGrouping {
     }
   }
 
-  /** One task: a contiguous chunk of one host's segments, and the fragments they cover. */
+  /** One task: a contiguous chunk of one executor's segments, and the fragments they cover. */
   public static final class Group {
-    private final String host;
+    private final LanceSearchExecutor executor;
     private final List<UUID> segmentUuids;
     private final List<Integer> fragmentIds;
 
-    Group(String host, List<UUID> segmentUuids, List<Integer> fragmentIds) {
-      this.host = host;
+    Group(LanceSearchExecutor executor, List<UUID> segmentUuids, List<Integer> fragmentIds) {
+      this.executor = executor;
       this.segmentUuids = segmentUuids;
       this.fragmentIds = fragmentIds;
     }
 
-    /** The host this task is pinned to. */
-    public String host() {
-      return host;
+    /** The executor this task prefers. */
+    public LanceSearchExecutor executor() {
+      return executor;
     }
 
     /** The segments the task searches, in the order the index listed them. */
@@ -95,64 +81,48 @@ public final class SegmentGrouping {
 
   private SegmentGrouping() {}
 
-  /**
-   * Groups {@code segments} by the host {@link SegmentAffinity#preferredHost} picks for each of
-   * them, then splits each host's segments into at most {@code slotsPerHost} balanced contiguous
-   * chunks. The plan order is preserved both between and inside the groups.
-   *
-   * <p>{@code hosts} must not be empty: without a host there is nothing to group by, and returning
-   * no group would silently drop segments. The caller plans one task per segment instead.
-   */
-  public static List<Group> byHost(List<Segment> segments, List<String> hosts, int slotsPerHost) {
-    return byHost(segments, hosts, slotsPerHost, Collections.emptyMap());
+  /** Groups segments within their cache-owning executors, using each executor's task slots. */
+  public static List<Group> byExecutor(
+      List<Segment> segments, List<LanceSearchExecutor> executors) {
+    return byExecutor(segments, executors, Collections.emptyMap());
   }
 
-  /**
-   * Groups like {@link #byHost(List, List, int)}, but splits each host's segments by the bytes they
-   * hold instead of by count: a host's segments become {@code min(slots, segments)} contiguous
-   * chunks of roughly equal bytes, so a segment that holds far more data than its neighbours does
-   * not land alone in one task while the rest of the host's slots finish early.
-   *
-   * <p>This is the placement rule the cache budget already implies: a host can keep a bounded
-   * working set, so the chunk boundaries should follow the bytes that working set charges, not the
-   * number of segments. A segment with no known size counts as one unit, which keeps the split sane
-   * when the native metadata does not report a size.
-   */
-  public static List<Group> byHost(
-      List<Segment> segments,
-      List<String> hosts,
-      int slotsPerHost,
-      Map<UUID, Long> bytesOfSegment) {
-    if (hosts == null || hosts.isEmpty()) {
-      throw new IllegalArgumentException(
-          "Grouping FTS segments needs at least one executor host to group them by");
+  /** As above, with contiguous chunks balanced by known segment bytes (unknown sizes weigh one). */
+  public static List<Group> byExecutor(
+      List<Segment> segments, List<LanceSearchExecutor> executors, Map<UUID, Long> bytesOfSegment) {
+    if (executors == null || executors.isEmpty()) {
+      throw new IllegalArgumentException("Grouping segments needs at least one executor");
     }
-    Map<String, List<Segment>> segmentsByHost = new LinkedHashMap<>();
+    Map<LanceSearchExecutor, List<Segment>> segmentsByExecutor = new LinkedHashMap<>();
     for (Segment segment : segments) {
-      String host = SegmentAffinity.preferredHost(segment.uuid().toString(), hosts)[0];
-      segmentsByHost.computeIfAbsent(host, key -> new ArrayList<>()).add(segment);
+      LanceSearchExecutor executor =
+          SegmentAffinity.executorFor(segment.uuid().toString(), executors);
+      segmentsByExecutor.computeIfAbsent(executor, key -> new ArrayList<>()).add(segment);
     }
-    int slots = Math.max(1, slotsPerHost);
     List<Group> groups = new ArrayList<>();
-    for (Map.Entry<String, List<Segment>> entry : segmentsByHost.entrySet()) {
-      groups.addAll(chunks(entry.getKey(), entry.getValue(), slots, bytesOfSegment));
+    for (Map.Entry<LanceSearchExecutor, List<Segment>> entry : segmentsByExecutor.entrySet()) {
+      groups.addAll(
+          chunks(entry.getKey(), entry.getValue(), entry.getKey().taskSlots(), bytesOfSegment));
     }
     return groups;
   }
 
   /**
-   * Splits one host's ordered segments into {@code min(slots, segments)} contiguous chunks whose
-   * byte weights are as even as the segment order allows. Every chunk takes at least one segment,
-   * and the split never reorders segments: the plan order is the index's order.
+   * Splits one executor's ordered segments into {@code min(slots, segments)} contiguous chunks
+   * whose byte weights are as even as the segment order allows. Every chunk takes at least one
+   * segment, and the split never reorders segments: the plan order is the index's order.
    */
   private static List<Group> chunks(
-      String host, List<Segment> hostSegments, int slots, Map<UUID, Long> bytesOfSegment) {
-    int size = hostSegments.size();
+      LanceSearchExecutor executor,
+      List<Segment> executorSegments,
+      int slots,
+      Map<UUID, Long> bytesOfSegment) {
+    int size = executorSegments.size();
     int count = Math.min(slots, size);
     long[] weight = new long[size];
     long total = 0L;
     for (int i = 0; i < size; i++) {
-      long bytes = bytesOfSegment.getOrDefault(hostSegments.get(i).uuid(), 0L);
+      long bytes = bytesOfSegment.getOrDefault(executorSegments.get(i).uuid(), 0L);
       // An unknown size still costs one unit, so no chunk can be starved of a segment.
       weight[i] = Math.max(1L, bytes);
       total += weight[i];
@@ -181,11 +151,11 @@ public final class SegmentGrouping {
       }
       List<UUID> uuids = new ArrayList<>(end - from);
       Set<Integer> fragments = new LinkedHashSet<>();
-      for (Segment segment : hostSegments.subList(from, end)) {
+      for (Segment segment : executorSegments.subList(from, end)) {
         uuids.add(segment.uuid());
         fragments.addAll(segment.fragmentIds());
       }
-      groups.add(new Group(host, uuids, new ArrayList<>(fragments)));
+      groups.add(new Group(executor, uuids, new ArrayList<>(fragments)));
       consumed += chunkWeight;
       from = end;
     }

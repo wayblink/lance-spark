@@ -193,22 +193,19 @@ cost, so both are paid once per executor rather than once per task:
   pinned version already open on its executor reuses that open - and the index cache behind it -
   instead of reading the manifest again. The `spark.sql.lance.search.dataset.lease.*` options tune
   it.
-- each segment prefers the host that searched it before (`spark.sql.lance.search.fts.affinity.enabled`,
-  on by default), so a later query on the same version finds the segment warm in that host's cache.
-  The preference is advisory: Spark still moves the task when the host is busy, and the rows are
-  identical either way.
-- with `spark.sql.lance.search.fts.grouping.enabled=true` the driver groups the segments by
-  the host each of them prefers, splits each host's segments into
-  `min(spark.executor.cores, segments on that host)` balanced chunks and plans one task per chunk.
-  That keeps every core of the host busy while each task searches only a few segments in one native
-  scan, so a table with more segments than free executor slots runs the index in one scheduling wave
-  instead of one per slot, and every task reads the segments its own host has cached. For a 100M
-  table with 317 segments on 36 executors and 4 cores each this is about 144 tasks of 2-3 segments
-  instead of 317 tasks in three waves. `spark.executor.cores` is read on the driver; anything it
-  cannot answer falls back to `4`, which only makes the chunks slightly coarser or finer. The switch
-  is off by default because the best chunking depends on the deployment, so measure it there.
-  Affinity off, or no executor visible at planning time, leaves no host to group by, and the
-  segment-per-task plan stays; grouping never drops a segment.
+- each segment prefers its assigned executor ID (`spark.sql.lance.search.fts.affinity.enabled`,
+  on by default). Executors sharing a host remain separate cache owners. Assignment is stable across
+  discovery order and only affected segments move when executors are added or removed.
+- `spark.sql.lance.search.fts.grouping.enabled=true` groups within each assigned executor into
+  `min(reported task slots, assigned segments)` balanced chunks, each searched in one native scan.
+  Spark reports task capacity using CPU/resource requirements. Grouping implies affinity even if the
+  affinity switch is false. Missing topology/capacity preserves one unplaced task per segment.
+  Placement is advisory; concurrent queries and native scan threading affect actual concurrency.
+  Compare cold/warm latency and cache hit rates before enabling grouping for a workload.
+
+Host is only used to encode Spark's executor location. The driver is excluded by ID in cluster
+mode and retained as the actual executor in local mode. A new query refreshes topology; an already
+planned scan keeps its snapshot and Spark can reschedule work after executor loss.
 
 Planning caches the segment coverage per dataset version on the driver. Corpus vocabulary is
 persisted when the FTS index is built, under

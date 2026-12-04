@@ -13,8 +13,10 @@
  */
 package org.lance.spark.search;
 
+import org.apache.spark.sql.execution.datasources.v2.LanceSearchExecutor;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -25,52 +27,64 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SegmentAffinityTest {
+  private static final List<LanceSearchExecutor> EXECUTORS =
+      Arrays.asList(
+          new LanceSearchExecutor("1", "shared-host", 2),
+          new LanceSearchExecutor("2", "shared-host", 4),
+          new LanceSearchExecutor("3", "other-host", 1));
 
   @Test
-  void theSameUnitAndHostListAlwaysPickTheSameHost() {
-    List<String> hosts = Arrays.asList("host-a", "host-b", "host-c");
-    String first = SegmentAffinity.preferredHost("2a3c5e6f-segment", hosts)[0];
-    for (int i = 0; i < 100; i++) {
-      assertEquals(
-          first,
-          SegmentAffinity.preferredHost("2a3c5e6f-segment", hosts)[0],
-          "the mapping is pure and stable across calls");
-    }
-  }
-
-  @Test
-  void differentUnitsSpreadOverTheHosts() {
-    List<String> hosts = Arrays.asList("host-a", "host-b", "host-c");
+  void sharedHostExecutorsMustRemainSeparateTargets() {
     Set<String> picked = new HashSet<>();
-    for (int i = 0; i < 100; i++) {
-      picked.add(SegmentAffinity.preferredHost("segment-" + i, hosts)[0]);
+    for (int i = 0; i < 1000; i++) {
+      picked.add(SegmentAffinity.preferredExecutor("segment-" + i, EXECUTORS)[0]);
     }
-    assertTrue(picked.size() > 1, "pinning must not send every segment to one host");
-    assertTrue(hosts.containsAll(picked), "a unit only prefers a host that runs an executor");
+    assertEquals(
+        new HashSet<>(
+            Arrays.asList(
+                "executor_shared-host_1", "executor_shared-host_2", "executor_other-host_3")),
+        picked);
   }
 
   @Test
-  void theDriverHostIsNotAnExecutorHost() {
-    assertEquals(
-        Arrays.asList("host-a", "host-b"),
-        SegmentAffinity.hostsFor(
-            Arrays.asList("host-a", "svc.ns.svc", "host-b", "svc.ns.svc"), "svc.ns.svc"),
-        "a unit pinned to the driver host can never run where it was planned");
-    assertEquals(
-        Collections.emptyList(),
-        SegmentAffinity.hostsFor(Collections.singletonList("svc.ns.svc"), "svc.ns.svc"),
-        "without executors nothing is preferred rather than everything pinned to the driver");
+  void ownershipDependsOnExecutorIdRatherThanHostCapacityOrDiscoveryOrder() {
+    List<LanceSearchExecutor> changed =
+        Arrays.asList(
+            new LanceSearchExecutor("3", "new-address", 9),
+            new LanceSearchExecutor("2", "new-address", 1),
+            new LanceSearchExecutor("1", "new-address", 6));
+    for (int i = 0; i < 1000; i++) {
+      String key = "segment-" + i;
+      assertEquals(
+          SegmentAffinity.executorFor(key, EXECUTORS).executorId(),
+          SegmentAffinity.executorFor(key, changed).executorId());
+    }
   }
 
   @Test
-  void aUnitPrefersExactlyOneHost() {
-    assertEquals(
-        1, SegmentAffinity.preferredHost("segment", Arrays.asList("host-a", "host-b")).length);
+  void additionOnlyMovesOwnershipToTheNewExecutorAndRemovalOnlyMovesItsUnits() {
+    LanceSearchExecutor added = new LanceSearchExecutor("4", "shared-host", 2);
+    List<LanceSearchExecutor> expanded = new ArrayList<>(EXECUTORS);
+    expanded.add(added);
+    List<LanceSearchExecutor> reduced = EXECUTORS.subList(1, EXECUTORS.size());
+    int moved = 0;
+    for (int i = 0; i < 1000; i++) {
+      String key = "segment-" + i;
+      String before = SegmentAffinity.executorFor(key, EXECUTORS).executorId();
+      String after = SegmentAffinity.executorFor(key, expanded).executorId();
+      if (!before.equals(after)) {
+        moved++;
+        assertEquals("4", after);
+      }
+      String removed = SegmentAffinity.executorFor(key, reduced).executorId();
+      if (!before.equals("1")) assertEquals(before, removed);
+    }
+    assertTrue(moved > 0 && moved < 1000);
   }
 
   @Test
-  void nothingIsPreferredWithoutAHostList() {
-    assertEquals(0, SegmentAffinity.preferredHost("segment", Collections.emptyList()).length);
-    assertEquals(0, SegmentAffinity.preferredHost(null, Arrays.asList("host-a")).length);
+  void nothingIsPreferredWithoutTopologyOrAUnitKey() {
+    assertEquals(0, SegmentAffinity.preferredExecutor("segment", Collections.emptyList()).length);
+    assertEquals(0, SegmentAffinity.preferredExecutor(null, EXECUTORS).length);
   }
 }

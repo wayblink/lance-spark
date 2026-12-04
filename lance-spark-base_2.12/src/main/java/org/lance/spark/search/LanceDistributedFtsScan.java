@@ -30,6 +30,7 @@ import org.apache.spark.sql.connector.read.Batch;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.PartitionReaderFactory;
 import org.apache.spark.sql.connector.read.Scan;
+import org.apache.spark.sql.execution.datasources.v2.LanceSearchExecutor;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.slf4j.Logger;
@@ -56,20 +57,15 @@ import java.util.function.Supplier;
  * statistics the driver computed once, and lets Spark merge the per-segment top-k. The scores are
  * therefore identical to a scan over the whole index.
  *
- * <p>With {@code spark.sql.lance.search.fts.grouping.enabled} the scan plans the segments host by
- * host instead, at most one task per executor core, and each task searches its chunk of the host's
- * segments in one native scan.
+ * <p>With {@code spark.sql.lance.search.fts.grouping.enabled} the scan plans the segments by
+ * executor instead, capped by its reported task capacity; each task searches its chunk of the
+ * executor's segments in one native scan.
  */
 public class LanceDistributedFtsScan implements Scan, Batch {
   private static final long serialVersionUID = -2982129340073669543L;
   private static final ObjectMapper MAPPER = new ObjectMapper();
   private static final Logger LOG = LoggerFactory.getLogger(LanceDistributedFtsScan.class);
   private static final long NANOS_PER_MILLI = 1_000_000L;
-
-  /** The Spark conf that states how many FTS tasks one host should run at a time. */
-  static final String EXECUTOR_CORES_CONF = "spark.executor.cores";
-
-  static final int DEFAULT_EXECUTOR_CORES = 4;
 
   private final StructType schema;
   private final LanceSparkReadOptions readOptions;
@@ -84,13 +80,10 @@ public class LanceDistributedFtsScan implements Scan, Batch {
   private final boolean profileEnabled;
 
   /**
-   * The hosts segments are pinned to instead of the executors the session reports; {@code null}
-   * means "ask the session". Package-private so a test can plan placement without a cluster.
+   * Executor identities used instead of the live topology; {@code null} means "ask the session".
+   * Package-private so a test can plan placement without a cluster.
    */
-  private List<String> affinityHostsOverride;
-
-  /** Slots per host the grouping uses; {@code null} means "ask the session's executor cores". */
-  private Integer groupingSlotsOverride;
+  private List<LanceSearchExecutor> affinityExecutorsOverride;
 
   /**
    * Where planning publishes the snapshot it pinned, for the deferred payload fetch that runs after
@@ -272,9 +265,9 @@ public class LanceDistributedFtsScan implements Scan, Batch {
       long statsNs = profileEnabled ? System.nanoTime() - statsStart : 0L;
       JsonNode segments = root.path("segments");
       // Both decisions are resolved once on the driver: an executor cannot read the SQL conf, and
-      // the host list is only meaningful while planning.
+      // the executor snapshot is only meaningful while planning.
       DatasetLeaseSettings leaseSettings = DatasetLeaseSettings.fromActiveSession();
-      List<String> hosts = affinityHosts();
+      List<LanceSearchExecutor> executors = affinityExecutors();
       List<SegmentGrouping.Segment> planned = new ArrayList<>(segments.size());
       for (JsonNode segment : segments) {
         List<Integer> fragments = new ArrayList<>();
@@ -288,13 +281,13 @@ public class LanceDistributedFtsScan implements Scan, Batch {
         throw new IllegalArgumentException(
             "Distributed full-text search found no FTS index segments for column '" + column + "'");
       }
-      // Without a host there is nothing to group by - affinity is off, no executor is visible yet,
+      // Without executor capacity there is nothing to group by - no executor is visible yet,
       // or planning runs outside a session - so the segment-per-task shape stays.
-      boolean grouped = DistributedFtsSettings.segmentGroupingEnabled() && !hosts.isEmpty();
-      int slotsPerHost = grouped ? groupingSlots() : 0;
+      boolean grouped = DistributedFtsSettings.segmentGroupingEnabled() && !executors.isEmpty();
+      int taskSlots = executors.stream().mapToInt(LanceSearchExecutor::taskSlots).sum();
       List<InputPartition> partitions = new ArrayList<>();
       if (grouped) {
-        for (SegmentGrouping.Group group : SegmentGrouping.byHost(planned, hosts, slotsPerHost)) {
+        for (SegmentGrouping.Group group : SegmentGrouping.byExecutor(planned, executors)) {
           partitions.add(
               new LanceDistributedFtsInputPartition(
                   schema,
@@ -307,7 +300,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                   limit,
                   outputColumns,
                   leaseSettings,
-                  new String[] {group.host()}));
+                  new String[] {group.executor().preferredLocation()}));
         }
       } else {
         for (SegmentGrouping.Segment segment : planned) {
@@ -323,23 +316,23 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                   limit,
                   outputColumns,
                   leaseSettings,
-                  SegmentAffinity.preferredHost(segment.uuid().toString(), hosts)));
+                  SegmentAffinity.preferredExecutor(segment.uuid().toString(), executors)));
         }
       }
       if (LOG.isDebugEnabled()) {
         LOG.debug(
-            "Lance distributed FTS plan: column={}, segments={}, partitions={}, affinityHosts={},"
-                + " grouped={}",
+            "Lance distributed FTS plan: column={}, segments={}, partitions={}, "
+                + "affinityExecutors={}, grouped={}",
             column,
             planned.size(),
             partitions.size(),
-            hosts.size(),
+            executors.size(),
             grouped);
       }
       if (profileEnabled) {
         LOG.warn(
             "FTS_PLAN_METRICS plan_ms={} open_ms={} segments_ms={} stats_ms={} partitions={}"
-                + " version={} stats_source={} grouped={} slots_per_host={}",
+                + " version={} stats_source={} grouped={} task_slots={}",
             (System.nanoTime() - planStart) / NANOS_PER_MILLI,
             openNs / NANOS_PER_MILLI,
             segmentsNs / NANOS_PER_MILLI,
@@ -352,7 +345,7 @@ public class LanceDistributedFtsScan implements Scan, Batch {
                 vocabularyBefore,
                 FtsVocabularySidecar.stats()),
             grouped,
-            slotsPerHost);
+            taskSlots);
       }
       return partitions.toArray(new InputPartition[0]);
     } catch (IOException e) {
@@ -360,28 +353,19 @@ public class LanceDistributedFtsScan implements Scan, Batch {
     }
   }
 
-  /**
-   * Hosts to pin segments to: the hosts the session's executors run on while affinity is on, none
-   * when it is off, when no executor is visible yet, or when planning happens outside a session (a
-   * unit test). Empty simply means "let Spark place the task", which is also the answer when a
-   * preference cannot be computed.
-   */
-  private List<String> affinityHosts() {
-    if (!DistributedFtsSettings.affinityEnabled()) {
+  /** Grouping implies executor affinity; unavailable topology leaves all segments unplaced. */
+  private List<LanceSearchExecutor> affinityExecutors() {
+    if (!DistributedFtsSettings.affinityEnabled()
+        && !DistributedFtsSettings.segmentGroupingEnabled()) {
       return Collections.emptyList();
     }
-    if (affinityHostsOverride != null) {
-      return affinityHostsOverride;
+    if (affinityExecutorsOverride != null) {
+      return affinityExecutorsOverride;
     }
     SparkSession spark = Utils.getActiveOrDefaultSparkSession();
-    if (spark == null) {
-      return Collections.emptyList();
-    }
-    try {
-      return SegmentAffinity.executorHosts(spark.sparkContext());
-    } catch (RuntimeException e) {
-      return Collections.emptyList();
-    }
+    return spark == null
+        ? Collections.emptyList()
+        : SegmentAffinity.executors(spark.sparkContext());
   }
 
   /**
@@ -393,36 +377,19 @@ public class LanceDistributedFtsScan implements Scan, Batch {
     this.versionPin = pin;
   }
 
-  /** Plans placement against {@code hosts} instead of the executors. Only tests use it. */
-  void pinToHostsForTest(List<String> hosts) {
-    this.affinityHostsOverride = hosts;
+  /** Tests only: an explicit executor snapshot. */
+  void pinToExecutorsForTest(List<LanceSearchExecutor> executors) {
+    this.affinityExecutorsOverride = executors;
   }
 
-  /** Groups against {@code slots} instead of the session's executor cores. Only tests use it. */
+  /** Tests only: overrides the capacities in an explicit snapshot. */
   void pinGroupingSlotsForTest(int slots) {
-    this.groupingSlotsOverride = slots;
-  }
-
-  /**
-   * How many grouped tasks one host should run at a time: its executor cores. Grouping needs the
-   * number on the driver while planning, and the executor size is a static Spark conf, so it is
-   * read here instead of from a live executor. Anything unreadable falls back to the default, which
-   * only makes the tasks slightly coarser or finer - never incorrect.
-   */
-  int groupingSlots() {
-    if (groupingSlotsOverride != null) {
-      return Math.max(1, groupingSlotsOverride);
+    List<LanceSearchExecutor> adjusted = new ArrayList<>();
+    for (LanceSearchExecutor executor : affinityExecutorsOverride) {
+      adjusted.add(
+          new LanceSearchExecutor(executor.executorId(), executor.host(), Math.max(1, slots)));
     }
-    SparkSession spark = Utils.getActiveOrDefaultSparkSession();
-    if (spark == null) {
-      return DEFAULT_EXECUTOR_CORES;
-    }
-    try {
-      return Math.max(
-          1, spark.sparkContext().getConf().getInt(EXECUTOR_CORES_CONF, DEFAULT_EXECUTOR_CORES));
-    } catch (RuntimeException e) {
-      return DEFAULT_EXECUTOR_CORES;
-    }
+    pinToExecutorsForTest(adjusted);
   }
 
   /**

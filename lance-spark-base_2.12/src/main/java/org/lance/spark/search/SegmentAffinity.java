@@ -14,25 +14,22 @@
 package org.lance.spark.search;
 
 import org.apache.spark.SparkContext;
-import org.apache.spark.SparkExecutorInfo;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.execution.datasources.v2.LanceSearchExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Maps a distributed-search unit to the executor host that should run it.
+ * Maps a distributed-search unit to the executor that should run it.
  *
  * <p>A later query on the same table version searches the same index segments, so pinning each
- * segment to one host lets that host's index cache hold the segment instead of reloading it on
- * whichever executor the scheduler picked. The preference is advisory: Spark still runs the task
- * elsewhere when the host is busy, and it never changes which rows a task returns.
+ * segment to one executor lets that executor's index cache hold the segment instead of reloading it
+ * on whichever executor the scheduler picked. The preference is advisory: Spark still runs the task
+ * elsewhere when the executor is busy, and it never changes which rows a task returns.
  */
 public final class SegmentAffinity {
   public static final String ENABLED_CONF = "spark.sql.lance.search.vector.affinity.enabled";
@@ -41,23 +38,17 @@ public final class SegmentAffinity {
   public static final String LEGACY_ENABLED_CONF =
       "spark.sql.lance.search.segment.affinity.enabled";
 
-  /**
-   * On by default, like the full-text path's affinity. Pinning is advisory and never changes which
-   * rows a task returns, so the only thing the default trades is a cold segment on the first query
-   * against the locality wait a busy preferred host can cost; measured on the 100M table the cache
-   * reuse is worth far more than that wait. Set it to {@code false} to leave placement to Spark.
-   */
+  /** Process-local preference is advisory and can be disabled to leave placement to Spark. */
   public static final boolean DEFAULT_ENABLED = true;
 
   /**
-   * Whether planning groups the segments of a host into one task per executor core instead of one
-   * task per segment.
+   * Whether planning groups an executor's segments into one task per available task slot instead of
+   * one task per segment.
    *
-   * <p>Grouping reduces scheduling overhead by capping tasks at the configured per-host slot
+   * <p>Grouping reduces scheduling overhead by capping tasks at the configured per-executor slot
    * budget. Placement remains advisory: concurrent queries and native scan threading affect actual
-   * concurrency, and host locality does not identify a particular executor JVM's cache. Grouping
-   * implies affinity but still needs a visible executor host; otherwise the segment-per-task plan
-   * stays.
+   * concurrency, and executor locality targets the cache-owning JVM. Grouping implies affinity but
+   * still needs a visible executor; otherwise the segment-per-task plan stays.
    */
   public static final String GROUPING_ENABLED_CONF =
       "spark.sql.lance.search.vector.grouping.enabled";
@@ -75,12 +66,12 @@ public final class SegmentAffinity {
 
   private SegmentAffinity() {}
 
-  /** Whether planning should pin units to hosts. */
+  /** Whether planning should prefer executor processes. */
   public static boolean enabled(SparkSession spark) {
     return booleanConf(spark, ENABLED_CONF, LEGACY_ENABLED_CONF, DEFAULT_ENABLED);
   }
 
-  /** Whether planning should group a host's segments into one task per executor core. */
+  /** Whether planning should group an executor's segments within its task-slot capacity. */
   public static boolean groupingEnabled(SparkSession spark) {
     return booleanConf(
         spark, GROUPING_ENABLED_CONF, LEGACY_GROUPING_ENABLED_CONF, DEFAULT_GROUPING_ENABLED);
@@ -108,47 +99,57 @@ public final class SegmentAffinity {
     return defaultValue;
   }
 
-  /**
-   * Hosts of the executors the application currently knows about, sorted and de-duplicated so the
-   * mapping does not depend on the order the status tracker reports them. Empty when no executor is
-   * visible, which leaves every unit unpreferred.
-   */
-  public static List<String> executorHosts(SparkContext sparkContext) {
-    List<String> reported = new ArrayList<>();
-    for (SparkExecutorInfo info : sparkContext.statusTracker().getExecutorInfos()) {
-      reported.add(info.host());
-    }
-    // The status tracker also lists the driver. Its host (`spark.driver.host`, e.g.
-    // `<service>.<ns>.svc`) has no executor behind it, so a unit pinned there waits out
-    // spark.locality.wait on every query and then reads its segment cold somewhere else.
-    String driverHost = sparkContext.getConf().get("spark.driver.host", "");
-    return hostsFor(reported, driverHost);
+  /** Live executor identities and task capacities, including colocated executors. */
+  public static List<LanceSearchExecutor> executors(SparkContext sparkContext) {
+    return LanceSearchExecutor.discover(sparkContext);
   }
 
-  /** Sorted, de-duplicated executor hosts, with the driver's own host filtered out. */
-  static List<String> hostsFor(List<String> reportedHosts, String driverHost) {
-    TreeSet<String> hosts = new TreeSet<>();
-    for (String host : reportedHosts) {
-      if (host == null || host.isEmpty()) {
-        continue;
-      }
-      if (driverHost != null && !driverHost.isEmpty() && driverHost.equals(host)) {
-        continue;
-      }
-      hosts.add(host);
-    }
-    return Collections.unmodifiableList(new ArrayList<>(hosts));
+  /** The executor-specific soft preference, or none when topology is unavailable. */
+  public static String[] preferredExecutor(String unitKey, List<LanceSearchExecutor> executors) {
+    LanceSearchExecutor executor = executorFor(unitKey, executors);
+    return executor == null ? new String[0] : new String[] {executor.preferredLocation()};
   }
 
   /**
-   * The one host a unit prefers, or an empty array when there is nothing to prefer. The unit key is
-   * the segment UUID, or the fallback fragment id, and {@link String#hashCode()} is specified by
-   * Java, so the same key always lands on the same host for the same host list.
+   * Rendezvous assignment by unit key and executor ID. Host and slot count never affect ownership.
+   * Adding an executor only moves units to it; removing one only moves its units. An ID tie uses
+   * lexical order, so discovery order never changes the plan.
    */
-  public static String[] preferredHost(String unitKey, List<String> hosts) {
-    if (unitKey == null || hosts.isEmpty()) {
-      return new String[0];
+  public static LanceSearchExecutor executorFor(
+      String unitKey, List<LanceSearchExecutor> executors) {
+    if (unitKey == null || executors.isEmpty()) {
+      return null;
     }
-    return new String[] {hosts.get(Math.floorMod(unitKey.hashCode(), hosts.size()))};
+    LanceSearchExecutor winner = null;
+    long best = 0L;
+    for (LanceSearchExecutor executor : executors) {
+      long score = affinityScore(unitKey, executor.executorId());
+      int order = Long.compareUnsigned(score, best);
+      if (winner == null
+          || order > 0
+          || (order == 0 && executor.executorId().compareTo(winner.executorId()) < 0)) {
+        winner = executor;
+        best = score;
+      }
+    }
+    return winner;
+  }
+
+  private static long affinityScore(String unitKey, String executorId) {
+    // Length-prefix the unit key to separate the two strings without delimiter ambiguity.
+    long hash = 0xcbf29ce484222325L;
+    for (int shift = 0; shift < Integer.SIZE; shift += Byte.SIZE) {
+      hash = (hash ^ ((unitKey.length() >>> shift) & 0xff)) * 0x100000001b3L;
+    }
+    for (int i = 0; i < unitKey.length(); i++) {
+      hash = (hash ^ unitKey.charAt(i)) * 0x100000001b3L;
+    }
+    for (int i = 0; i < executorId.length(); i++) {
+      hash = (hash ^ executorId.charAt(i)) * 0x100000001b3L;
+    }
+    // Avalanche the FNV state so short, consecutive executor IDs distribute across the full range.
+    hash = (hash ^ (hash >>> 33)) * 0xff51afd7ed558ccdL;
+    hash = (hash ^ (hash >>> 33)) * 0xc4ceb9fe1a85ec53L;
+    return hash ^ (hash >>> 33);
   }
 }

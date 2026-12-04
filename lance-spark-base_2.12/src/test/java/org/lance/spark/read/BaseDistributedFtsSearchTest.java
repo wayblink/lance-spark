@@ -55,6 +55,7 @@ import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.connector.read.PartitionReaderFactory;
 import org.apache.spark.sql.execution.SparkPlan;
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec;
+import org.apache.spark.sql.execution.datasources.v2.LanceSearchExecutor;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
@@ -108,9 +109,15 @@ public abstract class BaseDistributedFtsSearchTest {
           + "\"lower_case\":true,\"stem\":false,\"remove_stop_words\":false,"
           + "\"ascii_folding\":false,\"with_position\":true}";
 
-  /** Three hosts pinned onto the planner so grouping can be observed without a cluster. */
-  private static final List<String> GROUPING_HOSTS =
-      java.util.Arrays.asList("host-a", "host-b", "host-c");
+  /**
+   * Three executors (two sharing a host) supplied to the planner so grouping can be observed
+   * without a cluster.
+   */
+  private static final List<LanceSearchExecutor> GROUPING_EXECUTORS =
+      Arrays.asList(
+          new LanceSearchExecutor("1", "shared-host", 2),
+          new LanceSearchExecutor("2", "shared-host", 2),
+          new LanceSearchExecutor("3", "other-host", 2));
 
   private static SparkSession spark;
   private static Path namespaceRoot;
@@ -658,14 +665,16 @@ public abstract class BaseDistributedFtsSearchTest {
   }
 
   @Test
-  void everySegmentPrefersAStableHost() {
+  void everySegmentPrefersAStableExecutor() {
     String table = "dist_fts_affinity";
     createTextTable(table);
     LanceDistributedFtsScan scan = scanOf(table);
-    List<String> hosts = java.util.Arrays.asList("host-a", "host-b", "host-c");
+    List<LanceSearchExecutor> executors = GROUPING_EXECUTORS;
+    List<String> locations =
+        executors.stream().map(LanceSearchExecutor::preferredLocation).collect(Collectors.toList());
     spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "true");
     try {
-      FtsPlacementTestSupport.pinToHosts(scan, hosts);
+      FtsPlacementTestSupport.pinToExecutors(scan, executors);
       InputPartition[] first = scan.planInputPartitions();
       assertTrue(first.length > 1, "the fixture must plan more than one segment");
       InputPartition[] second = scan.planInputPartitions();
@@ -676,7 +685,7 @@ public abstract class BaseDistributedFtsSearchTest {
         assertEquals(left.getSegmentUuids(), right.getSegmentUuids(), "segment " + i);
         String[] preferred = left.preferredLocations();
         assertEquals(1, preferred.length, "affinity pins a segment to exactly one host");
-        assertTrue(hosts.contains(preferred[0]), "a segment only prefers an executor host");
+        assertTrue(locations.contains(preferred[0]), "a segment only prefers an executor host");
         assertEquals(
             preferred[0],
             right.preferredLocations()[0],
@@ -684,11 +693,12 @@ public abstract class BaseDistributedFtsSearchTest {
       }
 
       // A different executor set still places every segment, deterministically.
-      FtsPlacementTestSupport.pinToHosts(scan, Collections.singletonList("host-z"));
+      FtsPlacementTestSupport.pinToExecutors(
+          scan, Collections.singletonList(new LanceSearchExecutor("4", "host-z", 1)));
       InputPartition[] resized = scan.planInputPartitions();
       for (int i = 0; i < resized.length; i++) {
         assertEquals(
-            "host-z",
+            "executor_host-z_4",
             ((LanceDistributedFtsInputPartition) resized[i]).preferredLocations()[0],
             "segment " + i + " must follow the executor set");
       }
@@ -713,7 +723,7 @@ public abstract class BaseDistributedFtsSearchTest {
    * segments' fragments. Each host gets one task per core, capped by its segment count.
    */
   @Test
-  void groupingPlansOneTaskPerHostPerCoreCoveringEverySegment() {
+  void groupingPlansOneTaskPerExecutorPerSlotCoveringEverySegment() {
     String table = "dist_fts_grouping_plan";
     createTextTable(table);
     spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
@@ -722,7 +732,7 @@ public abstract class BaseDistributedFtsSearchTest {
     try {
       spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
       LanceDistributedFtsScan scan = scanOf(table);
-      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      FtsPlacementTestSupport.pinToExecutors(scan, GROUPING_EXECUTORS);
       FtsPlacementTestSupport.pinGroupingSlots(scan, slots);
       InputPartition[] perSegment = scan.planInputPartitions();
       assertTrue(perSegment.length > 1, "the fixture must plan more than one segment");
@@ -811,7 +821,7 @@ public abstract class BaseDistributedFtsSearchTest {
     spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
     try {
       LanceDistributedFtsScan scan = scanOf(table);
-      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      FtsPlacementTestSupport.pinToExecutors(scan, GROUPING_EXECUTORS);
       InputPartition[] perSegment = scan.planInputPartitions();
       Map<String, Integer> segmentsPerHost = new LinkedHashMap<>();
       for (InputPartition partition : perSegment) {
@@ -861,7 +871,7 @@ public abstract class BaseDistributedFtsSearchTest {
     spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
     try {
       LanceDistributedFtsScan scan = scanOf(table);
-      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      FtsPlacementTestSupport.pinToExecutors(scan, GROUPING_EXECUTORS);
       // Two slots per host force multi-segment tasks, which is the shape the switch exists for.
       FtsPlacementTestSupport.pinGroupingSlots(scan, 2);
       List<Row> perSegment = readPartitions(scan, scan.planInputPartitions(), 3);
@@ -890,7 +900,7 @@ public abstract class BaseDistributedFtsSearchTest {
     spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
     try {
       LanceDistributedFtsScan scan = scanOf(table);
-      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      FtsPlacementTestSupport.pinToExecutors(scan, GROUPING_EXECUTORS);
       // One slot per host: the six segments of this fixture fit in that budget, so every task owns
       // more than one segment and the per-task counters are what the grouping is measured by.
       FtsPlacementTestSupport.pinGroupingSlots(scan, 1);
@@ -939,20 +949,25 @@ public abstract class BaseDistributedFtsSearchTest {
    * planning keeps one task per segment and no segment is dropped.
    */
   @Test
-  void groupingWithoutAHostKeepsOneTaskPerSegment() {
+  void groupingWithoutAnExecutorKeepsOneTaskPerSegment() {
     String table = "dist_fts_grouping_no_host";
     createTextTable(table);
     spark.conf().set(DistributedFtsSettings.ENABLED_CONF, "true");
     spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");
     try {
       LanceDistributedFtsScan scan = scanOf(table);
-      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
-      int perSegment = scan.planInputPartitions().length;
+      FtsPlacementTestSupport.pinToExecutors(scan, GROUPING_EXECUTORS);
+      InputPartition[] original = scan.planInputPartitions();
+      int perSegment = original.length;
+      Set<String> owners = new LinkedHashSet<>();
+      for (InputPartition partition : original) {
+        owners.add(partition.preferredLocations()[0]);
+      }
       assertTrue(perSegment > 1, "the fixture must plan more than one segment");
 
       spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "true");
       // No executor visible at planning time: no host to group by.
-      FtsPlacementTestSupport.pinToHosts(scan, Collections.emptyList());
+      FtsPlacementTestSupport.pinToExecutors(scan, Collections.emptyList());
       InputPartition[] withoutHost = scan.planInputPartitions();
       assertEquals(perSegment, withoutHost.length, "every segment keeps its own task");
       for (InputPartition partition : withoutHost) {
@@ -962,10 +977,16 @@ public abstract class BaseDistributedFtsSearchTest {
             "there is no host to prefer");
       }
 
-      // Affinity off leaves placement to the scheduler, so grouping has no host either.
-      FtsPlacementTestSupport.pinToHosts(scan, GROUPING_HOSTS);
+      // Grouping implies affinity even when the independent affinity switch is off.
+      FtsPlacementTestSupport.pinToExecutors(scan, GROUPING_EXECUTORS);
+      FtsPlacementTestSupport.pinGroupingSlots(scan, 1);
       spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "false");
-      assertEquals(perSegment, scan.planInputPartitions().length, "affinity off must not group");
+      InputPartition[] grouped = scan.planInputPartitions();
+      assertEquals(owners.size(), grouped.length, "one group per owning executor at one slot");
+      for (InputPartition partition : grouped) {
+        assertEquals(
+            1, partition.preferredLocations().length, "grouping implies executor affinity");
+      }
     } finally {
       spark.conf().set(DistributedFtsSettings.AFFINITY_ENABLED_CONF, "true");
       spark.conf().set(DistributedFtsSettings.SEGMENT_GROUPING_ENABLED_CONF, "false");

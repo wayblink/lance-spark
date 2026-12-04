@@ -580,12 +580,12 @@ VACUUM lance.default.docs;
 | `spark.sql.lance.search.distributed.enabled` | `true` | 向量检索由 Spark executor 分布式执行；`false` 改回 driver 侧 namespace `queryTable` |
 | `spark.sql.lance.search.fts.distributed.enabled` | `true` | 简单 FTS 查询走段级分布式执行；不满足条件或显式 `false` 时走 namespace/本地融合扫描 |
 | `spark.sql.lance.search.vector.affinity.enabled` | `true` | 向量段优先回到上次执行的 executor，利用本地索引缓存（与 FTS 侧默认一致）；`false` 交由调度器放置 |
-| `spark.sql.lance.search.vector.grouping.enabled` | `false` | 向量单查询按 host 分组段，每 core 一个 task；依赖 affinity |
+| `spark.sql.lance.search.vector.grouping.enabled` | `false` | 向量单查询按 executor ID 分组段，以 Spark 报告的任务槽位限制组数；隐含开启 affinity |
 | `spark.sql.lance.search.fts.affinity.enabled` | `true` | FTS 段优先回到上次执行的 executor |
-| `spark.sql.lance.search.fts.grouping.enabled` | `false` | FTS 按 host 分组段，每 core 一个 task；依赖 FTS affinity |
+| `spark.sql.lance.search.fts.grouping.enabled` | `false` | FTS 按 executor ID 分组段，以 Spark 报告的任务槽位限制组数；隐含开启 affinity |
 | `spark.sql.lance.search.fts.profile.enabled` | `false` | 输出 FTS 规划、task、缓存命中和耗时指标 |
 
-段亲和只是偏好，不保证一定落在原 host。grouping 需要 driver 能看到 executor host；看不到时保持一段一 task。
+段亲和以 executor ID 为归属键，同 host 的多个 executor 不合并。host 仅参与 Spark 位置编码；实际调度保持软亲和。grouping 使用 Spark 报告的 executor 任务容量（含 task CPU/资源限制）；拓扑或容量不可用时保持一段一 task。扩缩容采用稳定分配，只迁移受影响的段。
 
 ### 8.2 延迟取数
 
@@ -670,7 +670,7 @@ lease 不会跨版本、凭证或 namespace 复用，也不会为 `latest` 缓�
 3. **保持完整覆盖.** 分布式 FTS 要求索引覆盖全部 fragment；部分覆盖会安全退回普通读取，可能更慢。追加数据后先 `SHOW INDEXES`，再 `REFRESH INDEX`；依赖分数阈值时，先确保 `indexed_percent=100`。
 4. **给 top-k 留出下推空间.** `ORDER BY _score DESC LIMIT k` 是最有利的形状。额外过滤、模糊查询、多列 `multi_match`、聚合、branch/tag 或同分稳定排序要求，可能让查询回到默认路径。
 5. **按实际段密度调延迟取数窗口.** 默认 `[25, 200]` 只是校准起点。段密度和 payload 宽度都会改变 fused 与回表之间的成本边界；差异很大时，用 `off`/`force` 做 A/B，而不是全局盲开。
-6. **稳定工作负载再开 grouping.** affinity 默认开启；grouping 默认关闭。先确认缓存确实驻留，再比较一段一 task 与每 core 一组段的 p50/p95 和读取字节。
+6. **稳定工作负载再开 grouping.** affinity 默认开启；grouping 默认关闭。先确认缓存确实驻留，再比较一段一 task 与按 executor 任务槽位分组的 p50/p95 和读取字节。
 7. **避免无界 FTS 查询.** 没有受支持的 top-k 下推时，所有匹配行都会返回。交互式检索应始终带合理的 `LIMIT`。
 
 ### 9.3 缓存与集群

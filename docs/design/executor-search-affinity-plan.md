@@ -27,7 +27,7 @@
 
 Use ./mvnw test -pl lance-spark-3.5_2.13 -am -Dtest=LanceSearchExecutorTest,SegmentAffinityTest,SegmentGroupingTest,LanceDistributedSearchScanTest,DistributedFtsSearchTest,SparkDistributedVectorSearchIndexTest,SparkSearchTableFunctionTest,SparkDeferredPayloadSearchTest -Dsurefire.failIfNoSpecifiedTests=false; repeat relevant suites for lance-spark-3.5_2.12 and lance-spark-4.1_2.13. Run ./mvnw spotless:check -pl lance-spark-base_2.12 and git diff --check.
 
-The user initially requested implementation without commits; on 2026-12-04 the user subsequently authorized merging the completed changes into dev and pushing origin/dev. Preserve earlier uncommitted review fixes. Cluster benchmarks are not available locally, so report behavioral evidence separately from performance hypotheses.
+The implementation was initially left uncommitted. On 2026-12-04 the user authorized merging the completed changes into dev and pushing origin/dev. Preserve earlier uncommitted review fixes. Cluster benchmarks are not available locally, so report behavioral evidence separately from performance hypotheses.
 
 ## Renewed hybrid logic analysis and independent review
 
@@ -69,3 +69,17 @@ Final targeted results (2026-12-04):
 | lance-spark-4.1_2.13 | 247 | 0 | 2 existing disabled structured-query cases |
 
 Each reactor's base module additionally passed 13 selected Scala tests. Logs: `/tmp/lance-executor-35.log`, `/tmp/lance-executor-212.log`, `/tmp/lance-executor-41.log`. Scala 2.12's first validation caught two overlong log-message literals; both were wrapped and the full target rerun passed. Spotless and `git diff --check` passed. A real local Spark run verifies executor-qualified task placement and CPU-aware slots; colocated multi-executor topology is injected into real Lance planning/reader regressions, not measured on a production multi-JVM cluster. Earlier uncommitted review fixes remain in place. At the time of this initial validation, no commits or pushes had been made.
+
+
+## Dev integration (2026-12-04)
+
+The user authorized merging and publishing the completed changes. Source commits `906b0818`
+(search review fixes) and `55038dcf` (executor affinity/grouping) were fast-forwarded into `dev`.
+Fresh pre-push verification on Spark 3.5 Scala 2.12/2.13 and Spark 4.1 Scala 2.13 completed:
+each target ran 247 tests with zero failures/errors and two existing skips; each base module
+additionally passed 13 tests. Spotless and diff checks passed. Logs are
+`/tmp/lance-merge-dev-35.log`, `/tmp/lance-merge-dev-212.log`, `/tmp/lance-merge-dev-41.log`
+and `/tmp/lance-merge-dev-spotless.log`. Push destination is `origin/dev`.
+
+The byte-partitioning improvement remains deferred based on the user's expectation of relatively
+uniform segment sizes; no additional splitting algorithm or RRF architecture change is included.

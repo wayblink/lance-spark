@@ -579,7 +579,7 @@ VACUUM lance.default.docs;
 |---|---|---|
 | `spark.sql.lance.search.distributed.enabled` | `true` | 向量检索由 Spark executor 分布式执行；`false` 改回 driver 侧 namespace `queryTable` |
 | `spark.sql.lance.search.fts.distributed.enabled` | `true` | 简单 FTS 查询走段级分布式执行；不满足条件或显式 `false` 时走 namespace/本地融合扫描 |
-| `spark.sql.lance.search.vector.affinity.enabled` | `false` | 向量段优先回到上次执行的 executor，利用本地索引缓存 |
+| `spark.sql.lance.search.vector.affinity.enabled` | `true` | 向量段优先回到上次执行的 executor，利用本地索引缓存（与 FTS 侧默认一致）；`false` 交由调度器放置 |
 | `spark.sql.lance.search.vector.grouping.enabled` | `false` | 向量单查询按 host 分组段，每 core 一个 task；依赖 affinity |
 | `spark.sql.lance.search.fts.affinity.enabled` | `true` | FTS 段优先回到上次执行的 executor |
 | `spark.sql.lance.search.fts.grouping.enabled` | `false` | FTS 按 host 分组段，每 core 一个 task；依赖 FTS affinity |

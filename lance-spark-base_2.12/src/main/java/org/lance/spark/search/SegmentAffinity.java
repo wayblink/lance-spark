@@ -41,7 +41,13 @@ public final class SegmentAffinity {
   public static final String LEGACY_ENABLED_CONF =
       "spark.sql.lance.search.segment.affinity.enabled";
 
-  public static final boolean DEFAULT_ENABLED = false;
+  /**
+   * On by default, like the full-text path's affinity. Pinning is advisory and never changes which
+   * rows a task returns, so the only thing the default trades is a cold segment on the first query
+   * against the locality wait a busy preferred host can cost; measured on the 100M table the cache
+   * reuse is worth far more than that wait. Set it to {@code false} to leave placement to Spark.
+   */
+  public static final boolean DEFAULT_ENABLED = true;
 
   /**
    * Whether planning groups the segments of a host into one task per executor core instead of one
